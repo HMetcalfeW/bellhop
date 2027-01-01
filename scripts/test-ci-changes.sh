@@ -151,10 +151,24 @@ for odd in $'Sources/Bellhop/a.swift\nPackage.swift' $'docs/a.md\nscripts.md' '"
   expect_script true "an oddly spelled path runs them: $(printf '%q' "$odd")" "$odd"
 done
 
-# The list above holds only while no stage of the macOS `scripts` group reads the app's sources or tests.
+# The list above holds only while no stage of the macOS `scripts` group reads the allowlisted files.
 # app_reads DIR reads the text of every script in DIR but the portable stages' and prints each non-comment
-# line naming Sources or Tests in a way not listed here. A tripwire: a read that names neither gets past it.
+# line naming Sources, Tests, docs, README or a root docs file in a way not listed here. A tripwire: a read
+# that spells none of those names (a glob such as *.md, a path built from parts) gets past it.
 cat > "$TMP/known-reads" <<'KNOWN'
+gate.sh: [ -d docs/screens ] || { echo "FAIL docs/screens is missing, so the renders cannot be compared"; fail_gate "docs/screens is missing"; }
+gate.sh: pngs docs/screens >"$out/committed.txt"
+make-icon.swift: let prev = root.appendingPathComponent("docs/icon-preview.png")
+test-gate.sh: mkdir -p "$repo/scripts" "$repo/docs/screens"
+test-gate.sh: rmdir "$repo/docs/screens"
+test-gate.sh: check "a missing docs/screens exits 1" test "$code" -eq 1
+test-gate.sh: check "a missing docs/screens says so" has "FAIL docs/screens is missing"
+test-gate.sh: check "a missing docs/screens shows no raw find error" lacks "find:"
+test-gate.sh: check "a missing docs/screens posts failure" posted_as failure "gate.sh: docs/screens is missing"
+test-gate.sh: check "a missing docs/screens fails a plain run the same way" test "$code" -eq 1
+test-gate.sh: check "a missing docs/screens says so in a plain run" has "FAIL docs/screens is missing"
+test-gate.sh: mkdir "$repo/docs/screens"
+test-gate.sh: mkdir -p "$loose/scripts" "$loose/docs/screens"
 test-hook.sh: claude_pr pr-mention "$PR_LINK" "$(record 42 created)" "rg 'gh pr create' Tests"
 test-hook.sh: check "models/rules: no file under Sources names auth.json" bash -c "! grep -rq 'auth\\.json' Sources"
 test-hook.sh: check "harness-config/rules: no source file names auth.json" bash -c "! grep -rq 'auth\\.json' Sources"
@@ -181,13 +195,13 @@ app_reads() {
           drop("Tests/$test_file"); drop("$fixture/Tests/BellhopTests"); drop("Tests/BellhopTests/FixtureTests.swift")
           if (line ~ /(^|[^A-Za-z0-9_])test_file=/ && $0 != "test_file=BellhopTests/IslandSurfaceTests.swift") { print name ": " $0; next }
         }
-        if (line ~ /(^|[^A-Za-z0-9_])(Sources|Tests)($|[^A-Za-z0-9_])/) print name ": " $0
+        if (line ~ /(^|[^A-Za-z0-9_])(Sources|Tests|docs|README|CONTRIBUTING|CODE_OF_CONDUCT|SECURITY|MAINTAINERS)($|[^A-Za-z0-9_])/) print name ": " $0
       }' "$f" || echo "$name: could not be read"
   done | grep -vxF -f "$TMP/known-reads" || true
 }
 got="$(app_reads "$ROOT/scripts")"
-if [ -z "$got" ]; then ok "no stage script reads the app's sources or tests"
-else bad "a script reads the app's sources or tests, so script_tests=false could hide a break: $got"; fi
+if [ -z "$got" ]; then ok "no stage script reads the allowlisted files"
+else bad "a script reads an allowlisted file, so script_tests=false could hide a break: $got"; fi
 
 # planted SCRIPT LINE: the tripwire reports LINE once it is in a copy of SCRIPT.
 planted() {
@@ -209,6 +223,13 @@ test-task-hook.py|SOURCE = open("Sources/Bellhop/App.swift").read()
 test-hook.sh|grep -q Island Sources/Bellhop/App.swift
 test-test-entry.sh|cat Tests/BellhopTests/SetupFlowTests.swift
 test-test-entry.sh|test_file=BellhopTests/SetupFlowTests.swift
+test-build.sh|grep -q Bellhop README.md
+test-build.sh|ls docs/screens/*.png
+test-build.sh|grep -q x docs/TODO.md
+test-build.sh|grep -q x CONTRIBUTING.md
+test-build.sh|grep -q x CODE_OF_CONDUCT.md
+test-build.sh|grep -q x SECURITY.md
+test-build.sh|grep -q x MAINTAINERS.md
 PLANTED
 if [ -z "$(planted test-relaunch.sh '# reads Sources/Bellhop and Tests/')" ]; then ok "the tripwire ignores a comment"
 else bad "the tripwire reports a comment"; fi

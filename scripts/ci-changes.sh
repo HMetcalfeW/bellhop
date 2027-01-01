@@ -7,7 +7,7 @@
 # It errs towards running: code=false only when the list is non-empty and every path is on the docs
 # allowlist. The workflow treats a non-zero exit as "run the suite".
 #
-# Keep a file OUT of the allowlist when a test or script reads it (README.md, docs/screens) or when it
+# Keep a file OUT of the docs allowlist when a test or script reads it (README.md, docs/screens) or when it
 # describes or drives the checks (AGENTS.md, ARCHITECTURE.md, .agents/, .github/, this script and its test).
 #
 # runner_tests is true for a path the test-entry or hang-guard stages read, and for an empty list or a path

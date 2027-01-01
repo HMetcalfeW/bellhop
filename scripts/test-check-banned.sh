@@ -770,6 +770,15 @@ expect pass "auth.json under Tests/ passes" "$(fresh_repo e6)" Tests/AppTests/Lo
 expect pass "auth.json under docs/ passes" "$(fresh_repo e7)" docs/readme.md "Bellhop never reads ~/.codex/$CREDS."
 expect pass "auth.json in a script passes" "$(fresh_repo e8)" scripts/build.sh "! grep -rq $CREDS Sources"
 expect pass "a name that only resembles auth.json passes" "$(fresh_repo e9)" Sources/App/Login.swift 'let p = "oauth_json authXjson auth.jso"'
+# Built by hand like s7. Its missing pins fail the check by themselves, so the label is what proves the rule.
+repo_e11="$TMP/e11"
+mkdir -p "$repo_e11/sources/App"
+git -C "$repo_e11" init -q
+git -C "$repo_e11" config core.ignorecase false
+echo "let p = \"$CREDS\"" > "$repo_e11/sources/App/Login.swift"
+git -C "$repo_e11" add -A
+expect_repo fail "auth.json under a lower-case 'sources/' directory fails (case-insensitive file systems)" "$repo_e11"
+if grep -q 'check-banned: auth.json named under Sources/' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - the lower-case directory is named as auth.json"; else FAIL=$((FAIL + 1)); echo "FAIL - no auth.json label for sources/ in: $(cat "$TMP/out.$n")"; fi
 
 # --- error handling --------------------------------------------------------------------------
 n=$((n + 1))
