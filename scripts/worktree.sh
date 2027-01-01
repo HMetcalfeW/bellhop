@@ -40,17 +40,24 @@ active_cwds() {
   printf '%s\n' "$cwds"
 }
 
-# is_active PATH: 0 if a process has cwd at or under PATH (resolved physically),
-# 1 if lsof succeeded and no process matched, 2 if lsof/awk failed or PATH could not be resolved.
-is_active() {
-  local target cwds rc=0
+# cwd_match PATH CWDS: 0 if a line of CWDS is at or under PATH (resolved physically), 1 if none is, 2 if CWDS
+# is empty (no usable snapshot), awk failed or PATH could not be resolved.
+cwd_match() {
+  local target rc=0
+  [ -n "$2" ] || return 2
   target="$(canonical_path "$1")" || return 2
-  cwds="$(active_cwds)" || return 2
-  TARGET_PATH="$target" awk 'BEGIN { p = ENVIRON["TARGET_PATH"] } $0 == p || index($0, p "/") == 1 { f = 1 } END { exit !f }' <<<"$cwds" || rc=$?
+  TARGET_PATH="$target" awk 'BEGIN { p = ENVIRON["TARGET_PATH"] } $0 == p || index($0, p "/") == 1 { f = 1 } END { exit !f }' <<<"$2" || rc=$?
   case "$rc" in
     0|1) return "$rc" ;;
     *) return 2 ;;
   esac
+}
+
+# is_active PATH: cwd_match against a snapshot taken now; 2 if lsof fails.
+is_active() {
+  local cwds
+  cwds="$(active_cwds)" || return 2
+  cwd_match "$1" "$cwds"
 }
 
 # landed_commit COMMIT: true when merging COMMIT into origin/main would change nothing
@@ -97,34 +104,56 @@ cmd_role() {
   echo "Created $dst (detached). Remove it when the $2 role is done: scripts/worktree.sh clean $1-$2 --apply"
 }
 
-cmd_list() {
-  git -C "$main" fetch --quiet origin main || echo "(fetch failed; 'landed' uses the last fetched origin/main)" >&2
-  local path phys flags active_rc
-  git -C "$main" worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r path; do
-    phys="$(canonical_path "$path" || printf '%s\n' "$path")"
-    [ "$phys" = "$main" ] && continue
-    if [ ! -d "$path" ]; then printf '%-60s prunable\n' "$path"; continue; fi
-    flags=""
-    [ -n "$(git -C "$phys" status --porcelain)" ] && flags+=" dirty"
-    active_rc=0
-    is_active "$phys" || active_rc=$?
-    case "$active_rc" in
-      0) flags+=" ACTIVE" ;;
-      1) ;;
-      *) flags+=" lsof-err" ;;
-    esac
-    landed "$phys" && flags+=" landed"
-    printf '%-60s %s %-32s%s\n' "$path" "$(git -C "$phys" rev-parse --short HEAD)" \
-      "$(git -C "$phys" symbolic-ref --short -q HEAD || echo '(detached)')" "$flags"
-  done
+# list_row PATH CWDS: the `list` line for one worktree; nothing for the main checkout.
+list_row() {
+  local path="$1" phys flags="" active_rc=0
+  phys="$(canonical_path "$path" || printf '%s\n' "$path")"
+  [ "$phys" != "$main" ] || return 0
+  if [ ! -d "$path" ]; then printf '%-60s prunable\n' "$path"; return 0; fi
+  [ -n "$(git -C "$phys" status --porcelain)" ] && flags+=" dirty"
+  cwd_match "$phys" "$2" || active_rc=$?
+  case "$active_rc" in
+    0) flags+=" ACTIVE" ;;
+    1) ;;
+    *) flags+=" lsof-err" ;;
+  esac
+  landed "$phys" && flags+=" landed"
+  printf '%-60s %s %-32s%s\n' "$path" "$(git -C "$phys" rev-parse --short HEAD)" \
+    "$(git -C "$phys" symbolic-ref --short -q HEAD || echo '(detached)')" "$flags"
 }
 
-# clean_one PATH SAVE APPLY: refuses the main checkout, install-main, an unregistered or locked worktree, one
+# Rows built at once. Small, because sessions share one per-user process limit.
+list_jobs=4
+list_tmp=""
+
+cmd_list() {
+  git -C "$main" fetch --quiet origin main || echo "(fetch failed; 'landed' uses the last fetched origin/main)" >&2
+  local paths path cwds n=0 rows=()
+  paths="$(git -C "$main" worktree list --porcelain | sed -n 's/^worktree //p')"
+  # Taken before any row starts: the git commands of a row run inside the worktree and would count as activity.
+  cwds="$(active_cwds)" || cwds=""
+  list_tmp="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-worktree-list.XXXXXXXX")"
+  trap 'rm -rf "$list_tmp"' EXIT
+  while IFS= read -r path; do
+    n=$((n + 1))
+    list_row "$path" "$cwds" >"$list_tmp/$n" &
+    rows+=("$list_tmp/$n")
+    if [ "${#rows[@]}" -ge "$list_jobs" ]; then
+      wait
+      cat "${rows[@]}"
+      rows=()
+    fi
+  done <<<"$paths"
+  wait
+  [ "${#rows[@]}" -eq 0 ] || cat "${rows[@]}"
+}
+
+# clean_one PATH SAVE APPLY DRY_CWDS: refuses the main checkout, install-main, an unregistered or locked worktree, one
 # with a running process or untracked files, and a HEAD that safe_head rejects. Local changes need SAVE=1.
 # Runs in a subshell, so `die` ends only this worktree's clean. Runs under `||`, where set -e is off, so every
-# step that can fail ends in `|| die`.
+# step that can fail ends in `|| die`. DRY_CWDS is the dry run's shared snapshot, unused when APPLY is 1.
 clean_one() {
-  local path="$1" save="$2" apply="$3" phys rec stamp wip active_rc untracked tracked_dirty
+  local path="$1" save="$2" apply="$3" dry_cwds="$4" phys rec stamp wip active_rc untracked tracked_dirty
   phys="$(canonical_path "$path")" || die "Could not resolve path: $path"
   [ "$phys" != "$main" ] && [ "$(basename "$phys")" != install-main ] && [ "$(basename "$path")" != install-main ] || die "Never cleaned: $path"
   rec="$(git -C "$main" worktree list --porcelain | TARGET_WT="worktree $phys" awk 'BEGIN { p = ENVIRON["TARGET_WT"] } $0==p{f=1} f&&/^$/{exit} f')"
@@ -136,7 +165,10 @@ clean_one() {
     *$'\n'locked$'\n'*|*$'\n'locked\ *) die "Locked: $path" ;;
   esac
   active_rc=0
-  is_active "$phys" || active_rc=$?
+  # A dry run removes nothing, so its names can share a snapshot. A removal needs a look taken for it.
+  if [ "$apply" = 0 ]; then cwd_match "$phys" "$dry_cwds" || active_rc=$?
+  else is_active "$phys" || active_rc=$?
+  fi
   case "$active_rc" in
     0) die "A process is running in $path (an agent session?). Leave it." ;;
     1) ;;
@@ -185,10 +217,11 @@ cmd_clean() {
     die "Worktree removal is denied inside the Codex sandbox. Run the dry run here; hand '--apply' to a host session."
   fi
   git -C "$main" fetch --quiet origin main
-  local failed=0 path
+  local failed=0 path dry_cwds=""
+  if [ "$apply" = 0 ]; then dry_cwds="$(active_cwds)" || dry_cwds=""; fi
   for n in "${names[@]}"; do
     case "$n" in /*) path="$n" ;; *) path="$root/$n" ;; esac
-    ( clean_one "$path" "$save" "$apply" ) || failed=$((failed + 1))
+    ( clean_one "$path" "$save" "$apply" "$dry_cwds" ) || failed=$((failed + 1))
   done
   [ "$apply" = 0 ] || git -C "$main" worktree prune
   [ "$failed" = 0 ] || die "$failed of ${#names[@]} not cleaned; see above."

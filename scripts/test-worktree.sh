@@ -298,6 +298,84 @@ wait "$sym_pid" 2>/dev/null || true
 wt_sym clean symbusy --apply
 check "symlinked worktree is cleaned once the process exits" test "$code" -eq 0 -a ! -e "$wts/symbusy"
 
+# list and the clean dry run remove nothing, so one lsof snapshot serves every worktree. --apply looks
+# again before each removal. The fake reports BUSY_CWD as a cwd, only once BUSY_ONCE_GONE is absent.
+mkdir -p "$dir/fake-lsof-script"
+cat > "$dir/fake-lsof-script/lsof" <<'STUB'
+#!/bin/bash
+[ -z "${LSOF_LOG:-}" ] || echo run >>"$LSOF_LOG"
+printf 'p1\nfcwd\nn/\n'
+if [ -n "${BUSY_CWD:-}" ] && [ ! -e "${BUSY_ONCE_GONE:-/nonexistent}" ]; then
+  printf 'p2\nfcwd\nn%s\n' "$BUSY_CWD"
+fi
+STUB
+chmod +x "$dir/fake-lsof-script/lsof"
+lsof_log="$dir/lsof.log"
+# wt_lsof ARGS... : wt with the scripted lsof, counting its runs.
+wt_lsof() {
+  rm -f "$lsof_log"
+  LSOF_LOG="$lsof_log" PATH="$dir/fake-lsof-script:$PATH" wt "$@"
+}
+# shellcheck disable=SC2329  # invoked through check
+lsof_runs() { [ "$(grep -c run "$lsof_log")" -eq "$1" ]; }
+# shellcheck disable=SC2329
+row_has() { grep -q " $2" <<<"$(grep -E "/$1 " <<<"$out")"; }
+# shellcheck disable=SC2329
+count_is() { [ "$(grep -c -- "$1" <<<"$out")" -eq "$2" ]; }
+# shellcheck disable=SC2329
+every_row_has() { local n; n="$(grep -c . <<<"$out")"; [ "$n" -ge 5 ] && count_is "$1" "$n"; }
+
+for n in act act-two act-three gone-first stays; do wt new "$n" "feat/$n"; done
+
+wt_lsof list
+check "list runs lsof exactly once for several worktrees" lsof_runs 1
+check "an idle list marks nothing ACTIVE" lacks " ACTIVE"
+BUSY_CWD="$wts/act" wt_lsof list
+check "ACTIVE is on the busy row" row_has act ACTIVE
+check "a busy worktree does not mark one whose name it prefixes" count_is " ACTIVE" 1
+BUSY_CWD="$wts/act-two/sub/dir" wt_lsof list
+check "a cwd below a worktree marks it ACTIVE" row_has act-two ACTIVE
+check "a worktree whose name is a prefix of the busy one stays idle" count_is " ACTIVE" 1
+
+PATH="$dir/fake-lsof-fail:$PATH" wt list
+check "a failing lsof marks every row lsof-err" every_row_has " lsof-err"
+check "a failing lsof marks no row ACTIVE" lacks " ACTIVE"
+PATH="$dir/fake-lsof-empty:$PATH" wt list
+check "an empty lsof marks every row lsof-err" every_row_has " lsof-err"
+check "an empty lsof marks no row ACTIVE" lacks " ACTIVE"
+
+# Rows keep git's order when an earlier one is the slowest, and no temp files are left behind.
+listed="$(git -C "$dir/proj" worktree list --porcelain | sed -n 's/^worktree //p' | grep -vxF "$dir/proj")"
+mkdir -p "$dir/fake-git-slow" "$dir/list-tmp"
+cat > "$dir/fake-git-slow/git" <<STUB
+#!/bin/bash
+[ "\${2:-} \${3:-}" != "$(head -n 1 <<<"$listed") status" ] || sleep 1
+exec "$real_git" "\$@"
+STUB
+chmod +x "$dir/fake-git-slow/git"
+TMPDIR="$dir/list-tmp" PATH="$dir/fake-git-slow:$PATH" wt list
+check "list keeps git's worktree order" test "$(awk '{print $1}' <<<"$out")" = "$listed"
+check "list leaves no temp files" test -z "$(ls -A "$dir/list-tmp")"
+
+wt_lsof clean act act-two act-three
+check "a multi-name dry run succeeds" test "$code" -eq 0
+check "a dry run verifies every name" count_is "^Verified " 3
+check "a multi-name dry run runs lsof exactly once" lsof_runs 1
+BUSY_CWD="$wts/act-two" wt_lsof clean act act-two act-three
+check "a dry run refuses the busy name" has "A process is running in $wts/act-two"
+check "a dry run refuses only the busy name" has "1 of 3 not cleaned"
+PATH="$dir/fake-lsof-fail:$PATH" wt clean act act-two
+check "a dry run fails closed on every name when lsof fails" count_is "lsof failed" 2
+PATH="$dir/fake-lsof-empty:$PATH" wt clean act act-two
+check "a dry run fails closed on every name when lsof prints no cwds" count_is "lsof failed" 2
+
+BUSY_CWD="$wts/stays" BUSY_ONCE_GONE="$wts/gone-first" wt_lsof clean gone-first stays --apply
+check "apply removes the earlier, idle worktree" absent "$wts/gone-first"
+check "apply refuses one that became active after an earlier name was checked" \
+  has "A process is running in $wts/stays"
+check "the newly active worktree is kept" exists "$wts/stays"
+check "apply runs lsof again for each name" lsof_runs 2
+
 wt bogus
 check "an unknown subcommand is a usage error" test "$code" -eq 2
 
