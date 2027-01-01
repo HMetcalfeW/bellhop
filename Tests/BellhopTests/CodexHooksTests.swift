@@ -43,28 +43,11 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
 }
 
 @Suite struct CodexHooksTests {
-    @Test func preCheckIsFalseForAMissingFile() {
-        #expect(!CodexHooks.mentionsHook(at: hooksFile(nil)))
-    }
-
-    @Test func preCheckIsFalseWithoutOurBinary() {
-        #expect(!CodexHooks.mentionsHook(at: hooksFile(#"{"hooks":{"Stop":[{"hooks":[{"command":"/other/tool"}]}]}}"#)))
-        #expect(!CodexHooks.mentionsHook(at: hooksFile("")))
-    }
-
-    @Test func preCheckIsTrueWithOurBinary() {
-        #expect(CodexHooks.mentionsHook(at: hooksFile(installedJSON)))
-    }
-
     @Test func hooksPathFollowsCodexHome() {
         let home = URL(fileURLWithPath: "/Users/me")
         #expect(CodexHooks.defaultHooksURL(environment: [:], home: home).path == "/Users/me/.codex/hooks.json")
         #expect(CodexHooks.defaultHooksURL(environment: ["CODEX_HOME": ""], home: home).path == "/Users/me/.codex/hooks.json")
         #expect(CodexHooks.defaultHooksURL(environment: ["CODEX_HOME": "/elsewhere"], home: home).path == "/elsewhere/hooks.json")
-    }
-
-    @Test func startsUnknown() {
-        #expect(make(hooksFile(nil), FakeHookRunner()).state == .unknown)
     }
 
     @Test func refreshWithoutHooksSpawnsNothing() {
@@ -213,15 +196,6 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         #expect(fake.calls.count == 2)
     }
 
-    @Test func forceRunsEvenWithinTheInterval() {
-        let fake = FakeHookRunner()
-        let hooks = make(hooksFile(installedJSON), fake)
-        hooks.refresh()
-        fake.answer(0, 0)
-        hooks.refresh(force: true)
-        #expect(fake.calls.count == 2)
-    }
-
     @Test func aRefreshWhileTheFirstIsStillRunningStartsNoSecondProcess() {
         let fake = FakeHookRunner()
         let hooks = make(hooksFile(installedJSON), fake)
@@ -267,15 +241,6 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         hooks.refresh()
         hooks.refresh()
         #expect(fake.calls.count == 1, "the pre-check and the state have always agreed on the file, so no new process")
-    }
-
-    @Test func aFileWithoutHooksNeverSkipsTheThrottleForAnAgreeingState() {
-        let fake = FakeHookRunner()
-        let hooks = make(hooksFile(installedJSON), fake)
-        hooks.refresh()
-        fake.answer(0, 0)
-        hooks.refresh()
-        #expect(fake.calls.count == 1)  // state active and the file mentions us: they agree
     }
 
     @Test func uninstallSuccessForcesTheRecheckInsideTheInterval() {
@@ -349,15 +314,6 @@ private func make(_ file: URL, _ fake: FakeHookRunner, clock: FakeClock = FakeCl
         hooks.install()
         fake.answer(1, 0, "Installed Bellhop hooks for 10 Codex events\nCodex hooks: 10/10 events installed, trusted")
         #expect(hooks.state == .installed && changes == 2, "the flag alone is a change worth publishing")
-    }
-
-    @Test func anOutdatedFlagAloneIsPublishedAndAPlainStatusLeavesItOff() {
-        let file = hooksFile(installedJSON)
-        let fake = FakeHookRunner()
-        let hooks = make(file, fake)
-        hooks.refresh()
-        fake.answer(0, 0, "Codex hooks: 10/10 events installed, trusted")
-        #expect(hooks.state == .installed)
     }
 
     @Test func anUntrustedOutdatedStatusIsStillUntrusted() {

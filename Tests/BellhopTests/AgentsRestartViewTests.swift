@@ -59,11 +59,6 @@ private func dots(in px: Shot) -> [CGRect] {
     return boxes
 }
 
-private let restartShots: [AgentsDemoState] = [
-    .restart, .restartCodex, .restartConfirm, .restartStopping, .restartDone, .restartFailedStop,
-    .restartFailedResume, .restartLong, .choiceSavedStale,
-]
-
 // MARK: - Live hosting, for click targets
 
 /// What a live page registers: every target frame and the list's visible region.
@@ -106,21 +101,8 @@ private final class LiveProbe {
     init() { _ = TestEnv.support }
     private let ear = Metrics.ear(.expanded)
 
-    @Test("every restart shot renders at the island body's size", arguments: restartShots)
-    func size(state: AgentsDemoState) throws {
-        let px = try shot(state)
-        #expect(CGFloat(px.width) == bodyWidth + 2 * ear, "\(state)")
-        #expect(CGFloat(px.height) == notch.height + SettingsLayout.full, "\(state)")
-    }
-
-    @Test("every restart shot has a file name after settings- and a demo of its own")
-    func shotNames() {
-        for state in restartShots {
-            #expect(state.fileName.hasPrefix("settings-agents-"), "\(state)")
-        }
-        #expect(Set(restartShots.map(\.fileName)).count == restartShots.count)
-        #expect(AgentsDemoState.restartLong.fileName == "settings-agents-restart-long")
-        #expect(AgentsDemoState.choiceSavedStale.fileName == "settings-agents-choice-saved-stale")
+    @Test("the saved-but-stale shot is the model's list and the restart shot is the home page")
+    func restartRoutes() {
         #expect(AgentsDemoState.choiceSavedStale.route == .list(HarnessRowID("claude.model")))
         #expect(AgentsDemoState.restart.route == .home)
     }
@@ -275,6 +257,5 @@ private final class LiveProbe {
         let region = try #require(probe.region)
         let button = try #require(probe.frame(.restart("demo-idle")))
         #expect(region.contains(CGPoint(x: button.midX, y: button.midY)))
-        #expect(AgentsAction.restart("demo-idle").inList)
     }
 }

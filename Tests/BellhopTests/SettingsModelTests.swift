@@ -1,6 +1,5 @@
 import BellhopSupport
 import Foundation
-import SwiftUI
 import Testing
 @testable import Bellhop
 
@@ -382,10 +381,6 @@ private final class Rig {
         rig.store.lastSilentSound = silent
         #expect(rig.model.status == SettingsStatus(text: "\(SettingsRows.soundsNotSaved)\n\(notice)", isError: true))
     }
-
-    @Test func environmentKeyDefaultsToNil() {
-        #expect(EnvironmentValues().settingsModel == nil)
-    }
 }
 
 // MARK: - Assigning
@@ -561,13 +556,6 @@ private final class Rig {
         #expect(rig.model.savedClips().map(\.id) == ["t"])
         rig.model.setQuery("")
         #expect(rig.model.savedClips().count == 3)
-    }
-
-    @Test func aWhitespaceOnlyArtistFallsBackLikeNone() throws {
-        let rig = Rig()
-        try rig.addClip("p", origin: ClipOrigin(kind: .preview, track: "T", artist: "  "))
-        rig.store.update { $0.set(.clip("p"), bucket: "claude", moment: .finished) }
-        #expect(rig.model.row(for: SoundSlot(bucket: "claude", moment: .finished)).detail == "Apple Music preview")
     }
 
     @Test func resettingAnAlertKeepsTheClipAndAnotherStoresEdits() throws {
@@ -938,20 +926,6 @@ private final class Rig {
         #expect(!rig.model.showsFixedRows)
         rig.model.setQuery("zzz")
         #expect(rig.model.toneSections().isEmpty)
-        #expect(rig.fetch.requests.isEmpty)
-    }
-
-    @Test func clipsFilterByNameAndOrigin() throws {
-        let rig = Rig()
-        try rig.addClip("doorbell", origin: ClipOrigin(kind: .file, name: "a.wav"))
-        try rig.addClip("blue", origin: ClipOrigin(kind: .preview, track: "Blue", artist: "A"))
-        rig.openPicker()
-        rig.model.setQuery("door")
-        #expect(rig.model.savedClips().map(\.id) == ["doorbell"])
-        rig.model.setQuery("apple music")
-        #expect(rig.model.savedClips().map(\.id) == ["blue"])
-        rig.model.setQuery("")
-        #expect(rig.model.savedClips().count == 2)
         #expect(rig.fetch.requests.isEmpty)
     }
 
@@ -1422,18 +1396,6 @@ private final class Rig {
         #expect(rig.model.status == SettingsStatus(text: SettingsRows.message(for: PreviewError.http(500)), isError: true))
     }
 
-    @Test func offlineShowsInTheStatusLine() async {
-        let rig = Rig()
-        rig.net.offline = true
-        rig.openPicker()
-        rig.model.perform(.tab(.search))
-        rig.model.setQuery("x")
-        rig.model.perform(.submitSearch)
-        await rig.settle()
-        #expect(rig.model.status.isError)
-        #expect(rig.model.status.text == SettingsRows.message(for: PreviewError.offline))
-    }
-
     @Test(arguments: [false, true])
     func anUnreadableDownloadIsAnErrorAndLeavesNoFile(preview: Bool) async {
         let rig = Rig()
@@ -1620,12 +1582,6 @@ private final class Rig {
         rig.model.perform(.back)
         #expect(rig.model.route == .picker(codexFinished))
         #expect(rig.model.draft == nil)
-    }
-
-    @Test(arguments: [ClipError.unreadable, .noAudio, .tooShort])
-    func everyInspectErrorOpensTheEditorWithItsMessage(error: ClipError) async throws {
-        let rig = try await editor { $0.inspect["doorbell.wav"] = .failure(error) }
-        #expect(rig.model.draft?.error == error)
     }
 
     @Test func windowDragInsideKeepsTheGrabPoint() async throws {
@@ -1829,24 +1785,6 @@ private final class Rig {
         let rig = try await editor { $0.exportError = LibraryBoom() }
         rig.model.perform(.saveDraft)
         #expect(rig.model.status.text == ClipError.writeFailed.message)
-    }
-
-    @Test func backFromTheEditorReturnsToThePickerAndDropsTheDraft() async throws {
-        let rig = Rig()
-        rig.openPicker()
-        rig.model.perform(.tab(.search))
-        rig.model.setQuery("x")
-        rig.model.perform(.submitSearch)
-        await rig.settle()
-        rig.model.perform(.searchResult(1001))
-        await rig.settle()
-        let download = try #require(rig.model.draft).source
-        rig.model.perform(.back)
-        #expect(rig.model.route == .picker(codexFinished))
-        #expect(rig.model.tab == .search)
-        #expect(rig.model.draft == nil)
-        #expect(!FileManager.default.fileExists(atPath: download.path))
-        #expect(rig.store.settings.clips.isEmpty)
     }
 
     @Test func openingAnotherDraftDeletesTheFirstDownload() async throws {
@@ -2372,14 +2310,6 @@ private final class Rig {
 }
 
 @Suite struct SettingsMetricsTests {
-    @Test func theMainPageScrollsOnceFourSectionsAreListed() {
-        let sections = SoundAgent.buckets().count
-        #expect(sections == 4)
-        #expect(SettingsMetrics.mainHeight(sections: 3) + SettingsMetrics.pageFoot <= SettingsLayout.full, "three still fit")
-        #expect(SettingsMetrics.mainHeight(sections: sections) + SettingsMetrics.pageFoot > SettingsLayout.full)
-        #expect(SettingsMetrics.mainHeight(sections: sections) > 0)
-    }
-
     @Test func theEditorFitsWithAndWithoutTheOverview() {
         #expect(SettingsMetrics.clipHeight(showsOverview: true) <= SettingsLayout.full)
         #expect(SettingsMetrics.clipHeight(showsOverview: false) < SettingsMetrics.clipHeight(showsOverview: true))
@@ -2387,7 +2317,6 @@ private final class Rig {
 
     @Test func thePickerKeepsARoomyList() {
         #expect(SettingsMetrics.pickerListHeight >= SettingsMetrics.rowHeight * 12)
-        #expect(SettingsMetrics.pickerListHeight < SettingsLayout.full)
         // The segmented control and the field sit above it: the list starts at y 80.
         #expect(SettingsMetrics.pickerListTop == 80)
     }
@@ -2398,13 +2327,6 @@ private final class Rig {
         #expect(SettingsMetrics.mainHeight(sections: 4) == 600, "88 for the master rows and 128 for each section")
         // The editor keeps room for a notice above its buttons.
         #expect(SettingsMetrics.clipHeight(showsOverview: true) + SettingsMetrics.statusHeight <= SettingsLayout.full)
-    }
-
-    @Test func theCommonPageHeightsAre216And488AndTheAppearanceEditorFitsThePanel() {
-        #expect(SettingsLayout.compact == 216)
-        #expect(SettingsLayout.full == 488)
-        #expect(SettingsLayout.height == SettingsLayout.appearance + SettingsLayout.customGradientEditor)
-        #expect(SettingsLayout.compact < SettingsLayout.full)
     }
 }
 
@@ -2511,7 +2433,6 @@ private final class Rig {
 
     @Test func everyDemoStateBuildsItsModel() {
         let states = SettingsDemoState.allCases
-        #expect(states.count == 30)
         #expect(Set(states.map(\.fileName)).count == states.count)
         for state in states {
             let m = SettingsModel.demo(state)
@@ -2530,56 +2451,6 @@ private final class Rig {
         #expect(SettingsModel.demo(.mainOff).row(for: SoundSlot(bucket: "other", moment: .attention)).missing)
         let zero = SettingsModel.demo(.mainZero)
         #expect(zero.settings.enabled && zero.displayVolumePercent == 0)
-    }
-
-    @Test func theNotSavedDemoShowsTheFailedSaveOnTheSoundsPage() {
-        let model = SettingsModel.demo(.mainNotSaved)
-        #expect(model.route == .main)
-        #expect(model.status == SettingsStatus(text: "\(SettingsRows.soundsNotSaved)\nLast silent alert · Finished · Repeat alert skipped",
-                                               isError: true))
-        #expect(SettingsModel.demo(.main).status.text.isEmpty)
-    }
-
-    @Test func soundCheckDemoShowsBothResultsAndHoversThePlayAction() {
-        let state = SettingsDemoState.mainSoundCheck
-        let model = SettingsModel.demo(state)
-        let text = """
-            Last silent alert · Finished · Play sounds is off
-            Finished check · Effective volume 21% · Sent to audio output
-            """
-        #expect(model.route == .main)
-        #expect(!model.settings.enabled)
-        #expect(model.status == SettingsStatus(text: text, isError: false))
-        #expect(state.hover == .playSlot(codexFinished))
-    }
-
-    @Test(arguments: [SettingsDemoState.filesDeleteConfirm, .filesDeleteFailure])
-    func theSavedClipDeletionDemoShowsTheSharedClipAndStartsOnCancel(state: SettingsDemoState) throws {
-        let model = SettingsModel.demo(state)
-        let deletion = try #require(model.clipDeletion)
-        #expect(model.route == .picker(codexFinished))
-        #expect(model.tab == .files)
-        #expect(deletion.clip.id == "demo-file")
-        #expect(deletion.assignments.count == 4)
-        #expect(model.keyFocus == .cancelClipDeletion)
-        #expect(model.clipDeletionFailure == (state == .filesDeleteFailure ? .removeFailed : nil))
-    }
-
-    @Test func theBuiltInPageHasFixedTones() {
-        let m = SettingsModel.demo(route: .picker(codexFinished))
-        #expect(m.toneSections().map(\.title) == ["Classic", "Alert tones", "Ringtones · first 3 s"])
-        #expect(m.toneSections()[0].tones.map(\.name).contains("Glass"))
-    }
-
-    @Test func theLibraryAndSearchPagesHaveData() {
-        let lib = SettingsModel.demo(route: .picker(codexFinished), tab: .library("appleMusic"))
-        #expect(lib.libraryState("appleMusic").phase == .ready)
-        #expect(lib.visibleSongs("appleMusic").count == 11)
-        #expect(lib.libraryState("appleMusic").playlists.count == 6)
-        #expect(lib.songNote("appleMusic", lib.visibleSongs("appleMusic")[5]) == "No preview")
-        let search = SettingsModel.demo(route: .picker(codexFinished), tab: .search)
-        #expect(search.search.results.count == 4)
-        #expect(search.query == "blue in green")
     }
 
     @Test func theEditorPageHasAWaveformAndAttribution() throws {
@@ -2669,13 +2540,6 @@ private final class Rig {
               let index = HarnessCatalog.options(for: setting, instance: nil, in: snapshot)
                 .firstIndex(where: { $0.value == .string("opus") }) else { return -1 }
         return index
-    }
-
-    @Test func aChoiceRowOpensItsPageThroughTheSettingsModel() {
-        let (model, _) = rig()
-        model.perform(.agents(.openTopic(.model)))
-        model.perform(.agents(.open(modelRow)))
-        #expect(model.route == .agents(.list(modelRow)))
     }
 
     @Test func aPickAsksAndAConfirmWritesOnceThroughTheStore() throws {

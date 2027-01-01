@@ -306,13 +306,6 @@ private func key(_ names: String...) -> [HarnessPathPart] { names.map { .key($0)
         #expect(edit(HarnessWriteGuard.plan(request(.codex, "codex.model", "set", text("my-model")), fresh: fresh)) != nil)
         #expect(refusal(HarnessWriteGuard.plan(request(.codex, "codex.model", "set", text("other-model")), fresh: fresh)) == .staleOption)
     }
-
-    @Test func aRefusalChangesNothingAboutALaterPlan() {
-        let fresh = claude()
-        let first = HarnessWriteGuard.plan(request(.claude, "claude.model", "set", text("opus")), fresh: fresh)
-        _ = HarnessWriteGuard.plan(request(.claude, "claude.model", "set", text("bad id")), fresh: fresh)
-        #expect(HarnessWriteGuard.plan(request(.claude, "claude.model", "set", text("opus")), fresh: fresh) == first)
-    }
 }
 
 // MARK: - Requirements

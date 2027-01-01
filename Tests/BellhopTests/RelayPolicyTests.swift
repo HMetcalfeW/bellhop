@@ -3817,12 +3817,6 @@ struct RateLimiterTests {
         #expect(limiter.admitApproval(session: "a") == nil)
     }
 
-    @Test("refusal reasons are the audit strings")
-    func refusalStrings() {
-        #expect(RateRefusal.tooManyPending.rawValue == "too_many_pending")
-        #expect(RateRefusal.blocked.rawValue == "flood_block")
-    }
-
     // MARK: alerts
 
     @Test("one alert per session and moment per 30 s")

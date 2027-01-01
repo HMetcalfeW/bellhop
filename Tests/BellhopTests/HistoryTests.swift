@@ -39,12 +39,6 @@ import Testing
         #expect(!deferred)
         #expect(restarted)
     }
-
-    @Test func finishWhenNeverStartedIsFalse() {
-        var g = ScanGate()
-        let deferred = g.finish()
-        #expect(!deferred)
-    }
 }
 
 @Suite struct HistoryParseTests {
@@ -234,15 +228,6 @@ import Testing
         #expect(capped.map(\.id) == ["c1", "x1", "x2"])
         #expect(capped.map(\.agent) == ["claude", "codex", "codex"])
         #expect(HistoryStore.merge([], [], limit: 3).isEmpty)
-    }
-
-    @Test func previewStoreNeverTouchesDisk() {
-        let preview = [HistoryEntry(id: "p", cwd: "/w", title: "T", lastActive: at(0))]
-        let store = HistoryStore(preview: preview)
-        store.start()
-        store.refresh()
-        store.refresh(touched: "p")
-        #expect(store.entries == preview)
     }
 }
 

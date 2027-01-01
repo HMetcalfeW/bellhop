@@ -431,15 +431,6 @@ import Testing
         #expect(rig.secret.data == stored)
     }
 
-    @Test func togglingAClaudeMomentStillWritesTheRecord() throws {
-        let rig = try Rig(paired: true)
-        let before = try #require(rig.secret.data)
-        rig.act(.moments(.claude))
-        rig.act(.toggleMoment(.claude, .finished))
-        #expect(rig.secret.data != before)
-        #expect(rig.phone.preferences?.alertEnabled(bucket: "claude", moment: .finished) == false)
-    }
-
     @Test func aDimmedAgentIsNeitherAKeyNorARouteNorAWrite() throws {
         let rig = try Rig(paired: true, roster: AgentDescriptor.all
                           + [Self.future(phoneAlerts: .unsupported("not offered for Future yet"))])
@@ -481,10 +472,6 @@ import Testing
         let future = AgentID(rawValue: "future")
         let row = try #require(rig.phone.alertRows.first { $0.id == future })
         #expect(row.unavailable == "Not offered for Future yet")
-        #expect(!rig.model.keyRows.contains(.phone(.moments(future))))
-        let stored = try #require(rig.secret.data)
-        rig.act(.toggleMoment(future, .finished))
-        #expect(rig.secret.data == stored)
     }
 
     @Test func thePagePutsOneTargetOnEachLiveAgentRowAndNoneOnTheDimmedOne() async throws {
@@ -603,6 +590,7 @@ import Testing
         let content = SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count)
         #expect(content == 528, "488 for two agents and one more row of 40")
         #expect(content > SettingsLayout.full)
+        #expect(SettingsLayout.phoneConfigured(agentRows: 2) == SettingsLayout.full)
         #expect(SettingsLayout.height(for: .phone, phoneConfigured: true) == SettingsLayout.full)
         #expect(SettingsLayout.height(for: .phone, phoneConfigured: true, phoneAgentRows: 2) == SettingsLayout.full)
         #expect(SettingsLayout.height(for: .phone, phoneConfigured: true, phoneAgentRows: 1) < SettingsLayout.full,
@@ -610,18 +598,6 @@ import Testing
         #expect(SettingsLayout.height(for: .phone) == SettingsLayout.compact)
         let rig = try Rig(paired: true)
         #expect(rig.model.pageHeight == SettingsLayout.full)
-    }
-
-    @Test func eachAgentRowAddsOneRowOfHeight() {
-        #expect(SettingsLayout.phoneConfigured(agentRows: 3) - SettingsLayout.phoneConfigured(agentRows: 2)
-                == SettingsMetrics.playRowHeight)
-        #expect(SettingsLayout.phoneConfigured(agentRows: 2) == SettingsLayout.full)
-    }
-
-    @Test func withoutPairingThePageOnlyOffersSetup() throws {
-        let rig = try Rig()
-        #expect(rig.phone.preferences == nil)
-        #expect(rig.model.keyRows == [.phone(.setup)])
     }
 
     @Test(arguments: [true, false])

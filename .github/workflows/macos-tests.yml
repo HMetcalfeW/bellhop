@@ -30,6 +30,7 @@ jobs:
     outputs:
       code: ${{ steps.decide.outputs.code }}
       runner_tests: ${{ steps.decide.outputs.runner_tests }}
+      script_tests: ${{ steps.decide.outputs.script_tests }}
     steps:
       - name: Check out the merge commit
         if: github.event_name == 'pull_request'
@@ -61,7 +62,7 @@ jobs:
             exit 0
           fi
           # A failure here fails the job with no output, and the suite runs on a failed `changes`. The script also
-          # writes runner_tests. Without it every stage runs, as only the word false leaves any out.
+          # writes runner_tests and script_tests. Without them every stage runs, as only false leaves any out.
           scripts/ci-changes.sh --diff 'HEAD^1' HEAD | tee -a "$GITHUB_OUTPUT"
 
   # Two macOS jobs, as the account has few macOS slots and the Swift tests are the longest part. Their groups
@@ -143,8 +144,9 @@ jobs:
           ) < /dev/null > "$RUNNER_TEMP/release-build.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/release-build.pid"
       - name: Run tests
-        # !cancelled() so that a release build that did not start does not hide the stages' result.
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        # !cancelled() so that a release build that did not start does not hide the stages' result. The scripts
+        # part skips this only on a pull request whose changes none of its stages read. The Swift tests always run.
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && (matrix.group != 'scripts' || github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.script_tests != 'false') }}
         # test-entry and hang-guard are left out only on a pull request that changes nothing they read. The run
         # guard stops a silent stage after 300 s and names what hung, and the step limit leaves room for that
         # report. bash's pipefail keeps the step failing through tee.

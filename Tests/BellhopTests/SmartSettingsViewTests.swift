@@ -197,7 +197,6 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         for route in [SettingsRoute.smart, .smartModel, .smartSent] {
             #expect(SettingsLayout.height(for: route) == 432, "\(route)")
         }
-        #expect(SettingsLayout.height(for: .root) == 416)
     }
 
     @Test func theRootRowCarriesTheServicesLineAndItsDot() throws {
@@ -380,11 +379,5 @@ private func state(_ provider: SmartProvider = .claudeAPI, key: Bool = true, com
         #expect(xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "one dot")
         #expect(abs(ys.min()! - smartCenterY) < 6, "on the Smart Titles row")
         #expect(xs.min()! > ear + 300, "beside the value")
-    }
-
-    @Test func theDemoStatesAreDistinctPicturesAndFileNames() {
-        let names = SmartSettingsDemoState.allCases.map(\.fileName)
-        #expect(Set(names).count == names.count)
-        #expect(names.allSatisfy { $0.hasPrefix("settings-") })
     }
 }

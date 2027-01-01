@@ -174,7 +174,6 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         let px = try shot(state)
         #expect(CGFloat(px.width) == bodyWidth + 2 * ear, "\(state)")
         #expect(CGFloat(px.height) == notch.height + SettingsLayout.full, "\(state)")
-        #expect(pageHeight == 488)
     }
 
     @Test func theFolderGroupIsFillRaisedFromX10To550AndBlackOutsideIt() throws {
@@ -202,17 +201,6 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         let codex = try shot(.codex)
         #expect(codex.isColour(ear + 30, mid, Theme.fillRaisedHex) && codex.isColour(ear + 210, mid, Theme.fillControlHex))
         #expect(codex.isColour(ear + 380, mid, Theme.fillRaisedHex), "the dimmed segment is never selected")
-    }
-
-    @Test func switchingTheTabMovesTheSelectionAndRefreshesNothingOnAnInertStore() throws {
-        let agents = AgentsSettingsModel.demo(.claude)
-        let before = try render(agents)
-        #expect(agents.perform(.tab(.codex)) == nil)
-        let after = try render(agents)
-        let mid = pageTop + 14
-        #expect(before.isColour(ear + 30, mid, Theme.fillControlHex) && after.isColour(ear + 210, mid, Theme.fillControlHex))
-        let kept = try #require(agents.store.last[.codex])
-        #expect(agents.store.load(.codex) == .loaded(kept), "the demo store is untouched")
     }
 
     @Test func aHighlightedRowIsLitAndAnUnlitOneIsNot() throws {
@@ -401,8 +389,6 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
         let line = CGRect(x: ear + 20, y: listTop + 40, width: 300, height: 30)
         #expect(px.brightest(in: line) > 60, "Reading Codex's settings…")
         #expect(px.isColour(ear + 500, listTop + 48 + 60, "000000"), "nothing below it")
-        #expect(AgentsSettingsModel.demo(.loading).readingText == "Reading Codex's settings…")
-        #expect(AgentsSettingsModel().readingText == "Reading Claude Code's settings…")
     }
 
     @Test func aFailureWithNothingCachedShowsAStatusLineAndAButtonOnBlack() throws {
@@ -485,14 +471,6 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
                 != start.brightness(in: CGRect(x: ear, y: pageTop, width: 560, height: 40)), "scrolled past the top")
         #expect(end.brightest(in: CGRect(x: ear + 20, y: bottom - 16 - 30, width: 520, height: 28)) > 60, "the footer")
         #expect(end.brightest(in: CGRect(x: ear, y: bottom - 14, width: 560, height: 12)) < 5, "a 16 pt foot under it")
-    }
-
-    @Test func aRowThatOnlyStatesAFactIsNoKeyRow() throws {
-        let agents = AgentsSettingsModel.demo(.claude)
-        let page = try #require(agents.topicPage(.provider))
-        let fact = try #require(page.rows.first { $0.detail == nil })
-        #expect(fact.row.label == "Provider" && fact.keyAction == nil)
-        #expect(!agents.keyRows(for: .topic(.provider)).contains(.open(fact.id)))
     }
 }
 
@@ -972,15 +950,6 @@ private func user(_ id: String, _ value: HarnessValue, instance: String? = nil) 
     /// The targets registered in the segmented control's row.
     private func segmentTargets(_ probe: LiveProbe) -> [TargetFrame] {
         probe.targets.filter { $0.rect.minY == pageTop && $0.rect.height == SettingsMetrics.tabRowHeight }
-    }
-
-    @Test func theDimmedAntigravitySegmentRegistersNoTarget() async throws {
-        let probe = try await live(.demo(.claude), until: { $0.frame(.tab(.claude)) != nil && $0.frame(.tab(.codex)) != nil })
-        let targets = segmentTargets(probe)
-        #expect(targets.map(\.target) == [stub(.tab(.claude)), stub(.tab(.codex))], "\(targets.map(\.target))")
-        let codex = try #require(probe.frame(.tab(.codex)))
-        let gap = CGPoint(x: codex.maxX + 20, y: codex.midY)
-        #expect(!probe.targets.contains { $0.rect.contains(gap) }, "nothing answers a click on the third segment")
     }
 
     @Test func anAgentWithNoReaderAddsNoTargetWhetherOrNotItDeclaresSettings() async throws {

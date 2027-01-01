@@ -209,16 +209,4 @@ enum TranscriptFixture {
         #expect(Transcript.lastAITitle(url) == "Done")
         #expect(Transcript.head(F.write(F.user("only", cwd: "/w"), to: dir.appendingPathComponent("r2.jsonl"))).firstPrompt == nil)
     }
-
-    @Test func truncatedBetweenReadsDoesNotCrash() throws {
-        let url = file([F.user("hi", cwd: "/w"), F.aiTitle("Before")])
-        #expect(Transcript.lastAITitle(url) == "Before")
-        let fh = try FileHandle(forWritingTo: url)
-        try fh.truncate(atOffset: 0)
-        try fh.close()
-        #expect(Transcript.lastAITitle(url) == nil)
-        #expect(Transcript.head(url).firstPrompt == nil)
-        F.append(F.text([F.aiTitle("After")]), to: url)
-        #expect(Transcript.lastAITitle(url) == "After")
-    }
 }

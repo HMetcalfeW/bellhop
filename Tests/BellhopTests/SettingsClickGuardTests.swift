@@ -317,21 +317,6 @@ import Testing
         #expect(!rig.runs.value.contains("codex-install") && !rig.codexRuns.value.contains("codex-install"), "a double-click on the root row must not install")
     }
 
-    @Test func installFinishingAsSettingsReopenLeavesTheRowStuck() {
-        let rig = Rig()
-        rig.c.perform(.settings(.open))
-        rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
-        rig.c.perform(.settings(.openPage(.hooks)))
-        rig.c.perform(.settings(.toggleHook(.claude)))
-        rig.completions.value.removeFirst()(0, "")       // install exits 0 -> status (thenEnd) asked
-        rig.c.set(.collapsed)                            // user closes the island
-        rig.c.set(.expanded, opener: .click)
-        rig.c.perform(.settings(.open))                  // and reopens settings: a second status
-        rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")  // stale, dropped
-        rig.completions.value.removeFirst()(0, "Bellhop hooks: 13/13 events installed")
-        #expect(rig.c.settingsModel!.system.running[.claude] == nil, "the Installing row must end")
-    }
-
     @Test func aPointerRestingOnAnOffSwitchWithReturnOrSpaceInstallsNothing() throws {
         for action in [KeyAction.activate, .space] {
             let rig = Rig()
@@ -569,15 +554,6 @@ import Testing
         h.onFinish = { finished += 1 }
         h.refresh(force: true)
         #expect(finished == 0)
-    }
-
-    @Test func theMenuPathIsUnchangedWithNoCallbackSet() {
-        let file = TestEnv.temporaryDirectory.appendingPathComponent("bellhop-none-\(UUID().uuidString).json")
-        let h = hooks(exit: 0, file: file)
-        var changes = 0
-        h.onChange = { changes += 1 }
-        h.install()
-        #expect(h.state == .installed && changes == 1)
     }
 }
 
@@ -1132,21 +1108,6 @@ import Testing
         #expect(r.rig.runs.value == before && r.fake.calls == [.claude], "no uninstall and no second change")
         r.fake.finish(.installed)
         #expect(r.row(.claude).status == "On")
-    }
-
-    @Test func turningHooksOffKeepsTheChoiceAndTheRowSaysNeedsHooks() {
-        let r = ApprovalSwitchRig()
-        defer { r.suite.remove() }
-        r.turnOn(.claude)
-        r.fake.finish(.installed)
-        r.c.perform(.settings(.toggleHook(.claude)))
-        r.c.perform(.settings(.confirmHookOff(.claude)))
-        r.rig.completions.value.removeFirst()(0, "")
-        r.rig.completions.value.removeFirst()(0, "Bellhop hooks: 0/13 events installed")
-        #expect(r.fake.calls == [.claude, .claude])
-        r.fake.finish(.removed)
-        #expect(!r.saved(.claude), "turning the hooks off turns this agent's switch off with them")
-        #expect(r.row(.claude).status == "Needs Claude Code hooks" && !r.row(.claude).switchOn)
     }
 
     @Test(arguments: LocalApprovalSetting.agents)

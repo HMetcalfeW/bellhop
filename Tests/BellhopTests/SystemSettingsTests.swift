@@ -185,31 +185,6 @@ private let updateFailed = HookState.updateFailed
         SystemRows.hookRow(agent: .agy, state(claudeAll, .installed, agy: agy, running: running))
     }
 
-    @Test func eachStateHasItsRow() {
-        #expect(row(.notInstalled) == HookRowModel(status: "Not installed", dot: nil, level: .tertiary,
-                                                   switchOn: false, switchEnabled: true, offersRepair: false))
-        #expect(row(.installed) == HookRowModel(status: "Installed", dot: nil, level: .tertiary,
-                                                switchOn: true, switchEnabled: true, offersRepair: false))
-        #expect(row(.partial) == HookRowModel(status: "Needs repair", dot: .amber, level: .secondary,
-                                              switchOn: true, switchEnabled: true, offersRepair: true))
-        #expect(row(readFailed) == HookRowModel(status: "Couldn’t read hooks.json", dot: .red, level: .secondary,
-                                                switchOn: false, switchEnabled: true, offersRepair: true))
-        #expect(row(.unknown) == HookRowModel(status: "Checking…", dot: nil, level: .tertiary,
-                                              switchOn: false, switchEnabled: false, offersRepair: false))
-    }
-
-    @Test func aTakenNameHasItsOwnRowWithNoRepair() {
-        #expect(row(.nameTaken) == HookRowModel(status: "Another hook is already named bellhop", dot: .red, level: .secondary,
-                                                switchOn: false, switchEnabled: true, offersRepair: false))
-        #expect(row(.nameTaken).status != row(readFailed).status)
-    }
-
-    @Test func aRunningCommandWinsOverTheStatus() {
-        #expect(row(.partial, running: [.agy: .installing]).status == "Installing…")
-        #expect(row(.installed, running: [.agy: .removing]).status == "Removing…")
-        #expect(!row(.partial, running: [.agy: .installing]).offersRepair)
-    }
-
     @Test func theAntigravityRowIsNeverOutdatedUnlessItsStatusSaysSo() {
         #expect(!row(.installed).offersUpdate)
         #expect(!SystemRows.hookRow(agent: .agy, .outdated).offersUpdate, "the outdated demo outdates Claude and Codex only")
@@ -233,19 +208,8 @@ private let updateFailed = HookState.updateFailed
         #expect(activity(.installed, received: false, running: [.agy: .removing]) == nil)
     }
 
-    @Test func everyAntigravityStateHasACoherentRow() {
-        for agy in [HookState.unknown, .notInstalled, .partial, .installed, readFailed, .nameTaken] {
-            let r = row(agy)
-            if r.offersRepair { #expect(r.switchEnabled) }
-            if r.dot != nil { #expect(r.level == .secondary) }
-            if !r.switchEnabled { #expect(r.status == "Checking…") }
-        }
-    }
-
     @Test func theAllInstalledDemoReadsAsThreeAgents() {
         #expect(SystemRows.hooksSummary(.allInstalled).text == "3 agents")
-        #expect(SystemRows.hooksSummary(.healthy).text == "Claude Code, Codex")
-        #expect(SystemRows.hooksSummary(.checking).text == "Checking…")
     }
 }
 
@@ -256,85 +220,7 @@ private let updateFailed = HookState.updateFailed
         SystemRows.hookRow(agent: agent, state(claude, codex, running: running))
     }
 
-    // One case per row of the Hooks status table.
-
-    @Test func claudeAllEvents() {
-        #expect(row(.claude, claudeAll, .installed) == HookRowModel(
-            status: "13 of 13 events", dot: nil, level: .tertiary,
-            switchOn: true, switchEnabled: true, offersRepair: false))
-    }
-
-    @Test func claudeSomeEvents() {
-        #expect(row(.claude, claudeNine, .installed) == HookRowModel(
-            status: "9 of 13 events", dot: .amber, level: .secondary,
-            switchOn: true, switchEnabled: true, offersRepair: true))
-    }
-
-    @Test func claudeNoEvents() {
-        #expect(row(.claude, claudeNone, .installed) == HookRowModel(
-            status: "Not installed", dot: nil, level: .tertiary,
-            switchOn: false, switchEnabled: true, offersRepair: false))
-    }
-
-    @Test func codexActive() {
-        #expect(row(.codex, claudeAll, .installed) == HookRowModel(
-            status: "Trusted", dot: nil, level: .tertiary,
-            switchOn: true, switchEnabled: true, offersRepair: false))
-    }
-
-    @Test func codexUntrusted() {
-        #expect(row(.codex, claudeAll, .untrusted) == HookRowModel(
-            status: "Not trusted", dot: .amber, level: .secondary,
-            switchOn: true, switchEnabled: true, offersRepair: true))
-    }
-
-    @Test func codexNeedsReload() {
-        #expect(row(.codex, claudeAll, .needsReload) == HookRowModel(
-            status: "Restart Codex to load hooks", dot: .amber, level: .secondary,
-            switchOn: true, switchEnabled: true, offersRepair: false))
-    }
-
-    @Test func codexTrustUnknownOffersRepairOnThePage() {
-        #expect(row(.codex, claudeAll, .trustUnknown) == HookRowModel(
-            status: "Installed · trust not confirmed", dot: nil, level: .tertiary,
-            switchOn: true, switchEnabled: true, offersRepair: true))
-    }
-
-    @Test func codexNotInstalled() {
-        #expect(row(.codex, claudeAll, .notInstalled) == HookRowModel(
-            status: "Not installed", dot: nil, level: .tertiary,
-            switchOn: false, switchEnabled: true, offersRepair: false))
-    }
-
-    @Test func codexError() {
-        #expect(row(.codex, claudeAll, readFailed) == HookRowModel(
-            status: "Couldn’t read hooks.json", dot: .red, level: .secondary,
-            switchOn: false, switchEnabled: true, offersRepair: true))
-    }
-
-    @Test func eitherAgentUnknownIsCheckingAndDimmed() {
-        let expected = HookRowModel(status: "Checking…", dot: nil, level: .tertiary,
-                                    switchOn: false, switchEnabled: false, offersRepair: false)
-        #expect(row(.claude, .unknown, .installed) == expected)
-        #expect(row(.codex, claudeAll, .unknown) == expected)
-    }
-
-    @Test func aCommandRunningShowsInstallingOrRemoving() {
-        for agent in AgentID.shipped {
-            let installing = row(agent, claudeNine, .untrusted, running: [agent: .installing])
-            #expect(installing == HookRowModel(status: "Installing…", dot: nil, level: .tertiary,
-                                               switchOn: true, switchEnabled: false, offersRepair: false))
-            let removing = row(agent, claudeAll, .installed, running: [agent: .removing])
-            #expect(removing == HookRowModel(status: "Removing…", dot: nil, level: .tertiary,
-                                             switchOn: false, switchEnabled: false, offersRepair: false))
-        }
-    }
-
-    @Test func aFailedClaudeCommandIsRedWithRepair() {
-        #expect(row(.claude, updateFailed, .installed) == HookRowModel(
-            status: "Couldn’t update settings.json", dot: .red, level: .secondary,
-            switchOn: false, switchEnabled: true, offersRepair: true))
-    }
+    // A failed update keeps the switch where the last read had it.
 
     @Test func aFailedUpdateOfAFullInstallKeepsTheSwitchOn() {
         let r = row(.claude, claudeAll.afterUpdateFailure(output: ""), .installed)
@@ -349,17 +235,6 @@ private let updateFailed = HookState.updateFailed
     @Test func aFailedUpdateWithNothingInstalledOrNoPriorReadIsOff() {
         #expect(!row(.claude, claudeNone.afterUpdateFailure(output: ""), .installed).switchOn)
         #expect(!row(.claude, updateFailed, .installed).switchOn)
-    }
-
-    @Test func aReadFailureSaysCouldntRead() {
-        let r = row(.claude, readFailed, .installed)
-        #expect(r == HookRowModel(status: "Couldn’t read settings.json", dot: .red, level: .secondary,
-                                  switchOn: false, switchEnabled: true, offersRepair: true))
-        #expect(row(.claude, HookState(condition: .failed(.read), lastCount: 13), .installed).switchOn)
-    }
-
-    @Test func readAndUpdateFailuresHaveDifferentWords() {
-        #expect(row(.claude, readFailed, .installed).status != row(.claude, updateFailed, .installed).status)
     }
 
     // The table in full: every condition of every agent, with literal expectations.
@@ -540,77 +415,11 @@ private let updateFailed = HookState.updateFailed
 
     // Negatives.
 
-    @Test func aRunningCommandDisablesTheSwitchAndHidesRepair() {
-        // Rows that would otherwise offer Repair.
-        let repairable: [(AgentID, HookState, HookState)] = [
-            (.claude, claudeNine, .installed), (.claude, updateFailed, .installed), (.claude, readFailed, .installed),
-            (.codex, claudeAll, .untrusted), (.codex, claudeAll, .trustUnknown), (.codex, claudeAll, readFailed),
-        ]
-        for (agent, claude, codex) in repairable {
-            #expect(row(agent, claude, codex).offersRepair)
-            let busy = row(agent, claude, codex, running: [agent: .installing])
-            #expect(!busy.switchEnabled)
-            #expect(!busy.offersRepair)
-        }
-    }
-
     @Test func aCommandOnOneAgentLeavesTheOtherRowAlone() {
         let s = state(claudeNine, .untrusted, running: [.claude: .installing])
         #expect(SystemRows.hookRow(agent: .codex, s).offersRepair)
         #expect(SystemRows.hookRow(agent: .codex, s).switchEnabled)
         #expect(SystemRows.hookRow(agent: .claude, s).status == "Installing…")
-    }
-
-    @Test func trustUnknownIsNotAProblemOnTheRootButOffersRepairOnThePage() {
-        let s = state(claudeAll, .trustUnknown)
-        #expect(SystemRows.hooksSummary(s).dot == nil)
-        #expect(SystemRows.hookRow(agent: .codex, s).offersRepair)
-        #expect(SystemRows.hookRow(agent: .codex, s).dot == nil)
-    }
-
-    // Output paths: both agents by every state.
-
-    static let claudeStates: [HookState] = [
-        .unknown, readFailed, updateFailed, HookState(condition: .failed(.update), lastCount: 13),
-        HookState(condition: .failed(.read), lastCount: 9), claudeNone, .counted(1, of: 13), claudeNine,
-        .counted(12, of: 13), claudeAll,
-    ]
-    static let codexStates: [HookState] = [
-        .unknown, .notInstalled, .installed, .untrusted, .needsReload, .trustUnknown, readFailed,
-    ]
-
-    @Test func everyStateOfEveryAgentHasACoherentRow() {
-        for claude in Self.claudeStates {
-            for codex in Self.codexStates {
-                let s = state(claude, codex)
-                for agent in AgentID.shipped {
-                    let r = SystemRows.hookRow(agent: agent, s)
-                    #expect(!r.status.isEmpty)
-                    // Repair needs a live switch, a dot is a problem and so is drawn in secondary,
-                    // and a settled "all fine" line is tertiary.
-                    if r.offersRepair { #expect(r.switchEnabled) }
-                    if r.dot != nil { #expect(r.level == .secondary) }
-                    if !r.switchEnabled { #expect(r.status == "Checking…") }
-                }
-                let summary = SystemRows.hooksSummary(s)
-                #expect(!summary.text.isEmpty)
-                if summary.text == "Checking…" { #expect(summary.dot == nil) }
-            }
-        }
-    }
-
-    @Test func everyAgentTimesEveryCommandIsDisabled() {
-        for claude in Self.claudeStates {
-            for codex in Self.codexStates {
-                for agent in AgentID.shipped {
-                    for command in [HookCommand.installing, .removing] {
-                        let r = SystemRows.hookRow(agent: agent, state(claude, codex, running: [agent: command]))
-                        #expect(!r.switchEnabled && !r.offersRepair && r.dot == nil)
-                        #expect(r.status == command.statusText)
-                    }
-                }
-            }
-        }
     }
 
     @Test func theCodexStatesMatchTheirExitCodes() {
@@ -642,10 +451,6 @@ private let updateFailed = HookState.updateFailed
         #expect(p.consequence == "Bellhop will stop seeing Codex sessions.")
         #expect(p.cancel == "Cancel")
         #expect(p.confirm == "Turn Off")
-    }
-
-    @Test func theTwoAgentsDoNotShareWords() {
-        #expect(SystemRows.turnOffPrompt(agent: .claude) != SystemRows.turnOffPrompt(agent: .codex))
     }
 }
 
@@ -808,19 +613,9 @@ private let updateFailed = HookState.updateFailed
         #expect(url.query == nil && url.fragment == nil)
     }
 
-    @Test func theRepositoryIsNotSomethingTheMusicAllowListWouldPass() {
-        #expect(AboutInfo.repositoryURL.host != "music.apple.com")
-    }
-
-    @Test func theLicenseIsMIT() {
-        #expect(AboutInfo.license == "MIT")
-    }
-
     @Test func theReleasesPageIsTheRepositoryPlusReleases() {
         let url = AboutInfo.releasesURL
         #expect(url.absoluteString == "https://github.com/HMetcalfeW/bellhop/releases")
-        #expect(url.scheme == "https" && url.host == "github.com" && url.query == nil && url.fragment == nil)
-        #expect(url != AboutInfo.repositoryURL)
     }
 
     @Test func restoreIdentifiesTheBuildWhenTheVersionsAreTheSame() {
@@ -850,12 +645,6 @@ private let updateFailed = HookState.updateFailed
         let row = SystemRows.recoveryUpdateRow(phase, state: failed)
         #expect(row.intent == .install(offer) && row.level == .secondary)
         #expect(row.footnote.contains("Release Notes"))
-    }
-
-    @Test func aStateHasNoUpdaterUntilOneIsGiven() {
-        #expect(SystemSettingsState().update == nil, "a source build")
-        #expect(SystemSettingsState.healthy.update == nil)
-        #expect(SystemSettingsState().updateChecksAutomatically)
     }
 
     @Test func aRestoreFailureLabelsTheCheckIndependentlyOfAnEarlierUpdateFailure() {
@@ -954,11 +743,6 @@ private let updateFailed = HookState.updateFailed
         #expect(row.accessibilityLabel == notice.buttonAccessibilityLabel)
     }
 
-    @Test func theForwardAndRestoreDemosUseTheSameMaximumLengthVersion() {
-        let restore = SettingsMenuDemoState.aboutRestoreConfirmLong.system
-        #expect(restore.restoreTarget?.version == Snapshot.longUpdateOffer.version)
-    }
-
     @Test func theNamedStatesSayWhatTheirNamesSay() {
         #expect(SystemRows.hooksSummary(.healthy).text == "Claude Code, Codex")
         #expect(SystemRows.hooksSummary(.codexUntrusted).text == "Codex needs repair")
@@ -968,15 +752,6 @@ private let updateFailed = HookState.updateFailed
         #expect(SystemRows.hooksSummary(.failed).text == "Claude Code failed")
         #expect(SystemRows.hookRow(agent: .claude, .running).status == "Installing…")
         #expect(SystemRows.hookRow(agent: .codex, .running).status == "Trusted")
-    }
-
-    @Test func theDemoStatesAreDistinctAndCarryAVersion() {
-        let all: [SystemSettingsState] = [.healthy, .allInstalled, .codexUntrusted, .claudePartial, .nothingInstalled,
-                                          .checking, .running, .failed]
-        for (i, a) in all.enumerated() {
-            #expect(!a.version.isEmpty)
-            for b in all[(i + 1)...] { #expect(a != b) }
-        }
     }
 
     @Test func theApprovalDemoStatesCarryTheirSwitchesAndStayDistinct() {

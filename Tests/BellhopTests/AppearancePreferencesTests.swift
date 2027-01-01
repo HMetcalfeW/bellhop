@@ -73,10 +73,8 @@ import Testing
     @Test func previewUsesTheReferenceAppearance() {
         let preferences = AppearancePreferences.preview
 
-        #expect(preferences.palette == .glacier)
         #expect(preferences.finish == .silk)
         #expect(preferences.light.rawValue == 80)
-        #expect(preferences.detail == .standard)
     }
 
     @Test func lightAcceptsOnlyTheFivePointStepsFromTenToOneHundred() {

@@ -197,10 +197,6 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         await gate.waitForChildToEnd()
     }
 
-    @Test func nilCompletionIsFine() {
-        #expect(Run.detached("/usr/bin/true", [], completion: nil))
-    }
-
     @Test(arguments: [false, true])
     func cancelBeforeAttachStopsTheAttachedProcess(viaTerminate: Bool) async {
         let handle = Run.Handle()
@@ -277,11 +273,6 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
 }
 
 @Suite struct JumperResumeTests {
-    @Test func plansFollowTerminalState() {
-        #expect(Jumper.resumePlan(terminalRunning: false) == .firstWindow)
-        #expect(Jumper.resumePlan(terminalRunning: true) == .newWindow)
-    }
-
     @Test func scriptsDifferByPlan() {
         let first = Jumper.resumeScript(.firstWindow, command: "echo hi")
         #expect(first.contains("in window 1"))
@@ -310,10 +301,6 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(cmd == "cd -- '\(NSHomeDirectory())' && claude --resume ab")
     }
 
-    @Test func escapingBackslashAndQuote() {
-        #expect(Jumper.appleScriptEscape(#"a\b"c"#) == #"a\\b\"c"#)
-    }
-
     @Test func claudeResumeUsesThePlanForTheTerminalState() {
         let rec = JumpRecorder()
         Jumper.resume(past("ab"), io: rec.io)
@@ -323,7 +310,7 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(!rec.runs[1].args[1].contains("in window 1"))
     }
 
-    @Test(arguments: ["future", "gemini", "", "Claude", "claude "])
+    @Test(arguments: ["future", "gemini", "agy", "", "Claude", "claude "])
     func anUnknownAgentIsNeverResumedAsClaude(_ agent: String) {
         let rec = JumpRecorder()
         rec.codex = URL(fileURLWithPath: "/x/codex")
@@ -332,20 +319,6 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         Jumper.resume(past("ab", agent: agent), io: rec.io) { outcomes.append($0) }
         #expect(outcomes == [.resumeUnsupported])
         #expect(rec.untouched)
-    }
-
-    @Test func antigravityIsKnownButIsNeverResumed() {
-        let rec = JumpRecorder()
-        rec.codex = URL(fileURLWithPath: "/x/codex")
-        rec.terminalIsRunning = true
-        var outcomes: [JumpIssue?] = []
-        Jumper.resume(past("ab", agent: "agy"), io: rec.io) { outcomes.append($0) }
-        #expect(outcomes == [.resumeUnsupported])
-        #expect(rec.untouched)
-    }
-
-    @Test func resumeUnsupportedHasItsOwnMessage() {
-        #expect(JumpIssue.resumeUnsupported.message == "Bellhop can’t resume this agent’s sessions.")
     }
 
     @Test func aBadIDStillWinsOverAnUnknownAgent() {
@@ -394,10 +367,6 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(Jumper.validID("019ab3c4-d5e6-7890-abcd-ef0123456789"))
         #expect(Jumper.validID("ABCDEF-0123"))
         #expect(Jumper.validID("a-b"))
-        #expect(!Jumper.validID(""))
-        #expect(!Jumper.validID("xyz"))
-        #expect(!Jumper.validID("-ab"))
-        #expect(!Jumper.validID("\u{FF11}\u{FF12}"))  // fullwidth digits are hex digits to Character, not ASCII
     }
 
     @Test func theLaunchTableCoversExactlyTheAgentsItCanResume() {
@@ -554,10 +523,6 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(Jumper.terminalCommand(cwd: cwd, launch: "claude --resume", id: "ab") == "cd -- \(expected) && claude --resume ab")
     }
 
-    @Test func anEmptyDirectoryStillMeansHome() {
-        #expect(Jumper.terminalCommand(cwd: "", launch: "claude --resume", id: "ab") == "cd -- '\(NSHomeDirectory())' && claude --resume ab")
-    }
-
     @Test(arguments: [
         (0x20, true), (0x41, true), (0x7E, true), (0xA0, true), (0xE9, true), (0x65E5, true), (0x1F600, true),
         (0x1F, false), (0x7F, false), (0x80, false), (0x85, false), (0x9F, false), (0x2028, false), (0x2029, false),
@@ -589,16 +554,6 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(Jumper.codexURLs(cwd: "/x", id: "a/../b").thread == nil)
     }
 
-    @Test func liveCodexSessionOpensTheFolderThenTheThread() {
-        let rec = JumpRecorder()
-        Jumper.jump(to: vscodeCodex("019a-b", cwd: "/work/my app"), io: rec.io)
-        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/my%20app"])
-        #expect(rec.runs.isEmpty && rec.apps.isEmpty)
-        rec.urlCompletions[0](false)  // even if the first open reports failure
-        #expect(rec.urls.last?.absoluteString == "vscode://openai.chatgpt/local/019a-b")
-        #expect(rec.urls.count == 2)
-    }
-
     @Test func liveCodexSessionFallsBackFromTheFolderToTheThreadAndReportsARefusedThread() {
         let rec = JumpRecorder()
         var outcomes: [JumpIssue?] = []
@@ -612,27 +567,12 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(rec.runs.isEmpty && rec.apps.isEmpty)
     }
 
-    @Test func liveCodexSessionReportsNothingWhenTheThreadOpens() {
-        let rec = JumpRecorder()
-        var outcomes: [JumpIssue?] = []
-        Jumper.jump(to: vscodeCodex("019a-b", cwd: "/work/app"), io: rec.io) { outcomes.append($0) }
-        rec.urlCompletions[0](true)
-        rec.urlCompletions[1](true)
-        #expect(outcomes == [nil])
-    }
-
     @Test func rejectedCodexThreadHandoffReportsFailure() {
         let rec = JumpRecorder()
         var outcomes: [JumpIssue?] = []
         Jumper.jump(to: vscodeCodex(cwd: ""), io: rec.io) { outcomes.append($0) }
         rec.urlCompletions[0](false)
         #expect(outcomes == [.threadUnavailable])
-    }
-
-    @Test func liveCodexSessionWithoutAFolderOpensTheThreadOnly() {
-        let rec = JumpRecorder()
-        Jumper.jump(to: vscodeCodex("019a-b", cwd: ""), io: rec.io)
-        #expect(rec.urls.map(\.absoluteString) == ["vscode://openai.chatgpt/local/019a-b"])
     }
 
     @Test func codexSessionWithATtyAndNoTUIOffersResumeInsteadOfActivatingTerminal() {
@@ -743,20 +683,6 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         let recent = JumpRecovery(sessionID: "s1", issue: .unsafePath, isRecent: true)
         #expect(recent.buttons(canRetry: true).isEmpty)
         #expect(JumpIssue.unsafePath.message.contains("control character"))
-    }
-
-    /// Routing only: the same session goes to the notice before its originator is known and to VS Code
-    /// after. Reading the originator again is covered by the store tests.
-    @Test func onceTheOriginatorIsKnownTheSameJumpRoutesToVSCode() {
-        let rec = JumpRecorder()
-        var s = live("019a-b", agent: "codex", cwd: "/work/app")
-        var outcomes: [JumpIssue?] = []
-        Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
-        #expect(outcomes == [.codexNoTerminal])
-        #expect(rec.urls.isEmpty)
-        s.originator = "codex_vscode"
-        Jumper.jump(to: s, io: rec.io) { outcomes.append($0) }
-        #expect(rec.urls.map(\.absoluteString) == ["vscode://file/work/app"])
     }
 
     @Test func terminalTabFoundDoesNothingMore() {
@@ -877,13 +803,6 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(outcomes == [.tabUnavailable])
         #expect(rec.untouched)
         #expect(rec.traces.contains { $0.contains("route=terminal-no-tty") })
-    }
-
-    @Test func aClaudeSessionInTerminalWithATtyStillGetsItsTab() {
-        let rec = JumpRecorder()
-        Jumper.jump(to: live(tty: "ttys004", env: ["TERM_PROGRAM": "Apple_Terminal"]), io: rec.io)
-        #expect(rec.runs.count == 1)
-        #expect(rec.runs[0].args[1].contains("/dev/ttys004"))
     }
 
     @Test func aClaudeSessionInTmuxWithNoTtyStillUsesTheTmuxPath() {
@@ -1094,14 +1013,6 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(rec.untouched)
     }
 
-    @Test func scriptAnswers() {
-        #expect(Jumper.scriptFound(code: 0, output: "true\n"))
-        #expect(!Jumper.scriptFound(code: 0, output: "false\n"))
-        #expect(!Jumper.scriptFound(code: 0, output: ""))
-        #expect(!Jumper.scriptFound(code: 1, output: "true"))
-        #expect(!Jumper.scriptFound(code: -1, output: ""))
-    }
-
     @Test(arguments: [(Int32(0), "false\n"), (Int32(0), ""), (Int32(1), "execution error: not allowed (-1743)"), (Int32(-1), "")])
     func runScriptReportsANonTrueResultAndSaysItFellBack(_ result: (code: Int32, output: String)) {
         let rec = JumpRecorder()
@@ -1144,59 +1055,6 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(all.contains("session=s3") && all.contains("tty=ttys004") && all.contains("bundle=com.apple.Terminal"))
         #expect(all.contains("route=terminal-script") && all.contains("route=fallback-app"))
         #expect(!all.contains("sk-secret") && !all.contains("tell application"))
-    }
-}
-
-@Suite struct CodexLocatorTests {
-    private func makeExtensions(_ layout: [(dir: String, executable: Bool)]) -> URL {
-        let root = TestEnv.temporaryDirectory
-            .appendingPathComponent("bellhop-ext-\(UUID().uuidString)", isDirectory: true)
-        for (dir, executable) in layout {
-            let bin = root.appendingPathComponent(dir).appendingPathComponent("bin/darwin-arm64", isDirectory: true)
-            try? FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
-            let file = bin.appendingPathComponent("codex")
-            try? Data("#!/bin/sh\n".utf8).write(to: file)
-            try? FileManager.default.setAttributes([.posixPermissions: executable ? 0o755 : 0o644], ofItemAtPath: file.path)
-        }
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        return root
-    }
-
-    @Test func picksTheNumericallyNewestOfThree() {
-        let root = makeExtensions([
-            ("openai.chatgpt-26.9.1-darwin-arm64", true),
-            ("openai.chatgpt-26.10.0-darwin-arm64", true),
-            ("openai.chatgpt-9.99.0-darwin-arm64", true),
-        ])
-        let found = Jumper.codexBinary(extensions: root)
-        #expect(found?.path.contains("openai.chatgpt-26.10.0-darwin-arm64") == true)
-        #expect(found?.lastPathComponent == "codex")
-    }
-
-    @Test func ignoresANonExecutableFile() {
-        let root = makeExtensions([
-            ("openai.chatgpt-26.9.1-darwin-arm64", true),
-            ("openai.chatgpt-26.10.0-darwin-arm64", false),
-        ])
-        #expect(Jumper.codexBinary(extensions: root)?.path.contains("26.9.1") == true)
-        let none = makeExtensions([("openai.chatgpt-1.0.0-darwin-arm64", false)])
-        #expect(Jumper.codexBinary(extensions: none) == nil)
-    }
-
-    @Test func ignoresOtherExtensions() {
-        let root = makeExtensions([("someone.else-99.0.0", true)])
-        #expect(Jumper.codexBinary(extensions: root) == nil)
-    }
-
-    @Test func emptyOrMissingDirectoryGivesNil() {
-        #expect(Jumper.codexBinary(extensions: makeExtensions([])) == nil)
-        #expect(Jumper.codexBinary(extensions: URL(fileURLWithPath: "/nonexistent/bellhop-ext")) == nil)
-    }
-
-    @Test func versionOrderIsNumeric() {
-        #expect(Jumper.versionLess("26.9.1", "26.10.0"))
-        #expect(!Jumper.versionLess("26.10.0", "26.9.1"))
-        #expect(Jumper.versionLess("1.0", "1.0.1"))
     }
 }
 

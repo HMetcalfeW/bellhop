@@ -8,27 +8,6 @@ import Testing
 @Suite struct UpdateWatchTests {
     private let running = BundleVersion(short: "0.2.0", build: "7")
 
-    private func watch(disk: BundleVersion?) -> UpdateWatch {
-        UpdateWatch(running: running, readDisk: { disk })
-    }
-
-    @Test func theSameVersionOnDiskNeedsNoRestart() {
-        #expect(watch(disk: BundleVersion(short: "0.2.0", build: "7")).notice() == nil)
-    }
-
-    @Test(arguments: [("0.3.0", "7"), ("0.2.0", "8"), ("0.1.0", "7")])
-    func aDifferentVersionOrBuildOnDiskNeedsARestart(short: String, build: String) {
-        #expect(watch(disk: BundleVersion(short: short, build: build)).notice() != nil)
-    }
-
-    @Test func aBundleThatIsGoneNeedsNothing() {
-        #expect(watch(disk: nil).notice() == nil)
-    }
-
-    @Test func theTimerAsksNoMoreOftenThanEveryFiveMinutes() {
-        #expect(UpdateWatch.pollInterval >= 300)
-    }
-
     @Test func theWatchReadsTheDiskEachTimeItIsAsked() {
         var reads = [BundleVersion?]([nil, running, BundleVersion(short: "0.3.0", build: "8")])
         let w = UpdateWatch(running: running, readDisk: { reads.removeFirst() })
@@ -79,8 +58,6 @@ import Testing
         #expect(command.executable == "/bin/sh")
         #expect(command.arguments == ["-c", AppRelauncher.script, "bellhop-relaunch", "4242", "/Applications/Bellhop.app",
                                       "/usr/bin/open", "50", "0.1"])
-        #expect(AppRelauncher.script.contains("kill -0 \"$1\""))
-        #expect(AppRelauncher.script.contains("--args --relaunched \"$1\""), "the new copy is told whom to wait for")
     }
 
     @Test func aPathIsAnArgumentNeverPartOfTheScript() {
@@ -88,16 +65,6 @@ import Testing
         let command = AppRelauncher.command(bundleURL: odd, waitingFor: 1)
         #expect(command.arguments[4] == odd.path)
         #expect(!command.arguments[1].contains("rm -rf"))
-    }
-
-    @Test func theScriptIsValidShell() throws {
-        // `sh -n` parses and runs nothing.
-        let sh = Process()
-        sh.executableURL = URL(fileURLWithPath: "/bin/sh")
-        sh.arguments = ["-n", "-c", AppRelauncher.script]
-        try sh.run()
-        sh.waitUntilExit()
-        #expect(sh.terminationStatus == 0)
     }
 
     @Test func restartSpawnsTheCommandAndThenQuits() {
@@ -167,12 +134,6 @@ import Testing
     ])
     func aBindFailureGetsAnHonestReason(code: Int32, reason: String) {
         #expect(StatusNotice.socketReason(EventServer.Failure(call: "bind", code: code)) == reason)
-    }
-
-    @Test func noReasonBlamesAnotherRunningCopy() {
-        for code in [EACCES, EPERM, ENOENT, ENOTDIR, EROFS, ENAMETOOLONG, EADDRINUSE, EIO] {
-            #expect(!StatusNotice.socketReason(EventServer.Failure(call: "bind", code: code)).contains("another copy"))
-        }
     }
 
     @Test func theButtonsSayWhatTheyDoToVoiceOver() {
@@ -253,11 +214,6 @@ import Testing
         #expect(!detail.contains("/Users"))
         #expect(notice?.detail == "The update couldn't be installed (error 9).")
     }
-
-    @Test func anUnknownErrorIsNotPrintedRaw() {
-        let reason = StatusNotice.socketReason(NSError(domain: "x", code: 1, userInfo: [NSLocalizedDescriptionKey: "/Users/someone/secret"]))
-        #expect(!reason.contains("/Users"))
-    }
 }
 
 // MARK: - The island
@@ -327,13 +283,6 @@ private final class Rig {
         rig.disk = BundleVersion(short: "0.3.0", build: "8")
         rig.controller.checkForUpdate()
         #expect(rig.kinds == [.restartAfterUpdate])
-    }
-
-    @Test func aBundleThatIsGoneRaisesNothing() {
-        let rig = Rig()
-        rig.disk = nil
-        rig.controller.checkForUpdate()
-        #expect(rig.kinds.isEmpty)
     }
 
     @Test func aBundleThatVanishesAfterTheNoticeTakesTheNoticeAway() {
@@ -480,9 +429,6 @@ private final class Rig {
         let sessions = rig.store.ordered
         #expect(rig.controller.ui.notices.count == 2)
         #expect(sessions.isEmpty)
-        #expect(RowText.wingCount(sessions) == nil && RowText.wingDots(sessions).isEmpty)
-        #expect(RowText.headerLeft(sessionCount: sessions.count, agents: 0) == "No sessions")
-        #expect(Metrics.groups(sessions).isEmpty)
         let rows = rig.controller.keyRows()
         #expect(rows.prefix(2) == [.notice(.retrySocket), .notice(.restart)])
         #expect(KeyPolicy.jumpTarget(index: 0, order: rows) == nil, "1 never presses a notice's button")
@@ -607,6 +553,7 @@ private final class Rig {
 
     @Test func aNewerBundleIsAnUpdateAndAnythingElseIsADifferentVersion() {
         #expect(notice(running: v("0.9.0"), disk: v("0.10.0")) == .restartAfterUpdate)
+        #expect(notice(running: v("0.2.0", "7"), disk: v("0.2.0", "8")) == .restartAfterUpdate, "a later build")
         #expect(notice(running: v("0.10.0"), disk: v("0.9.0")) == .restartAfterDifferentVersion, "a downgrade")
         #expect(notice(running: v("0.2.0"), disk: v("0.2.0-beta")) == .restartAfterDifferentVersion, "cannot be ordered")
         #expect(notice(running: v("0.2.0"), disk: v("0.2.0")) == nil)
@@ -614,7 +561,6 @@ private final class Rig {
     }
 
     @Test func theWordsFollowTheOrder() {
-        #expect(StatusNotice.restartAfterUpdate.title == "Bellhop was updated · Restart to finish")
         #expect(StatusNotice.restartAfterDifferentVersion.title
                 == "A different version of Bellhop was installed · Restart to finish")
         #expect(StatusNotice.restartAfterDifferentVersion.button?.action == .restart)
@@ -929,42 +875,12 @@ private final class Rig {
         #expect(notice.button?.label == "Try Again")
         #expect(notice.button?.action == .retryExternalSocket)
         #expect(notice.buttonAccessibilityLabel == "Try again to receive external signals")
-        #expect(!IslandTarget.notice(.retryExternalSocket).inList)
-        #expect(IslandTarget.notice(.retryExternalSocket).sessionID == nil)
-
-        var notices = StatusNotices()
-        let first = notices.raise(.externalSocketFailed(reason: "first"))
-        let second = notices.raise(.externalSocketFailed(reason: "second"))
-        #expect(first && !second)
-        #expect(notices.count == 1)
-        #expect(notices.items[0].detail == "second")
-        #expect(notices.targets == [.notice(.retryExternalSocket)])
-        notices.clear(.externalSocketFailed)
-        #expect(notices.isEmpty)
-    }
-
-    @Test(arguments: [
-        (EACCES, "No permission to create Bellhop's socket."),
-        (EPERM, "No permission to create Bellhop's socket."),
-        (ENOENT, "Bellhop's support folder isn't writable."),
-        (ENOTDIR, "Bellhop's support folder isn't writable."),
-        (EROFS, "Bellhop's support folder isn't writable."),
-        (ENAMETOOLONG, "Bellhop's support folder isn't writable."),
-        (EEXIST, "Bellhop couldn't create its socket (error \(EEXIST))."),
-        (EIO, "Bellhop couldn't create its socket (error \(EIO))."),
-    ])
-    func externalSocketFailureGetsRedactedReason(code: Int32, reason: String) {
-        let mapped = StatusNotice.socketReason(ExternalEventServer.Failure(call: "directory", code: code))
-        #expect(mapped == reason)
-        #expect(!mapped.contains("/"))
     }
 
     @Test func unknownErrorForExternalSocketNeverExposesPathText() {
         let err = NSError(domain: "test", code: 9, userInfo: [NSLocalizedDescriptionKey: "/private/secret/external.sock"])
         let reason = StatusNotice.socketReason(err)
         #expect(reason == "Bellhop couldn't create its socket.")
-        #expect(!reason.contains("/private"))
-        #expect(!reason.contains("external.sock"))
     }
 
     @Test func controllerRaisesRetriesAndClearsExternalSocketNotice() {

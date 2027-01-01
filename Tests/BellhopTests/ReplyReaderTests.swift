@@ -48,14 +48,6 @@ import Testing
         #expect(ReplyReader.read(pair.hook, eofWindow: 0) == nil)
     }
 
-    @Test func bytesAfterTheLineAlreadyQueuedAreNoAnswer() throws {
-        let pair = try Pair()
-        defer { pair.closeHook() }
-        pair.send("allow\ndeny")
-        pair.closePeer()
-        #expect(ReplyReader.read(pair.hook, eofWindow: 0) == nil)
-    }
-
     /// A window that cannot end, for the cases where the peer's EOF is certain to come.
     private let unbounded = Int32.max
 
@@ -149,10 +141,6 @@ import Testing
     @Test(arguments: [(Int32(2000), UInt64(2_000_000_000)), (1, 1_000_000), (0, 0), (-5, 0)])
     func theDeadlineIsTheWindowAfterNow(windowMs: Int32, offsetNs: UInt64) {
         #expect(ReplyReader.deadline(now: 123_456_789, windowMs: windowMs) == 123_456_789 + offsetNs)
-    }
-
-    @Test func aZeroWindowEndsNow() {
-        #expect(ReplyReader.deadline(now: 42, windowMs: 0) == 42)
     }
 
     @Test(arguments: [

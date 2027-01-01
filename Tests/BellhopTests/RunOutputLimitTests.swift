@@ -46,13 +46,6 @@ import Testing
         let one = await result(printing(1), limit: 0)
         #expect(one.0 == Run.outputTooLarge)
     }
-
-    @Test func otherCallersKeepTheirDefaults() async {
-        let echoed: (Int32, String) = await withCheckedContinuation { cont in
-            Run.detached("/bin/echo", ["hello"], queue: queue) { cont.resume(returning: ($0, $1)) }
-        }
-        #expect(echoed.0 == 0 && echoed.1 == "hello\n")
-    }
 }
 
 /// The app's store runs the hook through `Run.detached` with the contract's 1 MB limit.

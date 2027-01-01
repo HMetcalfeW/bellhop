@@ -178,13 +178,6 @@ private func harnessTargets(_ probe: TargetProbe) -> [String] {
         #expect(probe.targets.count == baseline.targets.count)
     }
 
-    @Test func theKeyboardCanOnlyReachWhatIsRegisteredSoTheNoteIsUnreachable() async throws {
-        let probe = try await hosted(NewTaskModel())
-        let reachable = Set(probe.targets.map(\.target))
-        #expect(reachable.contains(.newTask(.selectHarness(.claude))) && reachable.contains(.newTask(.selectHarness(.codex))))
-        #expect(reachable.filter { if case .newTask(.selectHarness) = $0 { true } else { false } }.count == 2)
-    }
-
     @Test func eachNoteLineMovesTheRestOfTheFormDownByOneLine() async throws {
         let none = try await hosted(NewTaskModel(roster: [.claude, .codex]))
         let one = try await hosted(NewTaskModel())

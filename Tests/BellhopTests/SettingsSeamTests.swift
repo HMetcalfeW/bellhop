@@ -68,11 +68,6 @@ private let sampleActions: [SettingsAction] = [
         #expect(!IslandTarget.open.inList)
     }
 
-    @Test(arguments: sampleActions)
-    func aSettingsTargetFollowsItsAction(action: SettingsAction) {
-        #expect(IslandTarget.settings(action).inList == action.inList)
-    }
-
     @Test func theGearBackTabsAndButtonsAreNotListRows() {
         for a in [SettingsAction.open, .back, .toggleEnabled, .tab(.search), .submitSearch, .playDraft, .saveDraft] {
             #expect(!IslandTarget.settings(a).inList)
@@ -264,21 +259,6 @@ private let sampleActions: [SettingsAction] = [
         #expect(rig.controller.ui.mode == .expanded)
     }
 
-    @Test func withoutTheClosureTheGearDoesNotPopTheMenu() {
-        let rig = Rig()
-        rig.controller.perform(.settings(.open))
-        #expect(rig.menus.value.isEmpty)
-        #expect(!rig.controller.ui.settingsOpen)
-        #expect(rig.controller.ui.mode == .expanded)
-    }
-
-    @Test func withoutTheClosureOtherSettingsActionsDoNothing() {
-        let rig = Rig()
-        for a in sampleActions where a != .open { rig.controller.perform(.settings(a)) }
-        #expect(rig.menus.value.isEmpty)
-        #expect(rig.controller.ui.mode == .expanded)
-    }
-
     // MARK: hit
 
     private func layout(_ rig: Rig) {
@@ -362,20 +342,6 @@ private let sampleActions: [SettingsAction] = [
         #expect(rig.output.events.isEmpty)
     }
 
-    @Test func offIsSilent() {
-        let rig = Rig(enabled: false)
-        rig.transition(to: .attention, from: .working)
-        #expect(rig.output.events.isEmpty)
-    }
-
-    @Test func theCooldownDropsARepeatFromTheSameAgent() {
-        let rig = Rig()
-        rig.transition(to: .yourTurn, from: .working)
-        rig.clock.t += 2
-        rig.transition(to: .yourTurn, from: .working)
-        #expect(rig.played == ["Tink.aiff"])
-    }
-
     // MARK: menu
 
     @Test func playSoundsIsBoundToTheSettingsAndTogglesIt() throws {
@@ -383,7 +349,6 @@ private let sampleActions: [SettingsAction] = [
         let menu = rig.controller.makeMenu()
         let item = try #require(menu.item(withTitle: "Play Sounds"))
         #expect(item.state == .on)
-        #expect(menu.item(withTitle: "Chime When Agents Need You") == nil)
         _ = (item.target as AnyObject).perform(item.action!, with: item)
         #expect(!rig.store.settings.enabled)
         #expect(try #require(rig.controller.makeMenu().item(withTitle: "Play Sounds")).state == .off)

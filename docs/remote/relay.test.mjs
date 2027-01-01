@@ -31,6 +31,7 @@ import {
   sha256Hex,
   showLines,
   showNtfySteps,
+  showRequestScreen,
   sortData,
   signReply,
   toBase32,
@@ -648,6 +649,376 @@ test("relay.css keeps runs of spaces in a request's fields and text, and wraps t
   assert.match(html.match(/<[^>]+\bid="req-show"[^>]*>/)?.[0] ?? "", /\bclass="show"/);
 });
 
+// ---------- request screen ----------
+
+// Lets every pending promise step run. No test here waits on a clock.
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+const pending = () => {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
+
+const NOW = 1_796_000_000_000;
+const APPLIED = new Map([["A", "applied"]]);
+
+// The shared elements, a clock the test moves, and `open`, which shows a request the way the page
+// does: each screen retires the one before it. Sends and ack reads stay pending until the test
+// settles them.
+function requestPage() {
+  const elements = new Map();
+  const $ = (id) => {
+    if (!elements.has(id)) elements.set(id, { textContent: "", hidden: false, disabled: true });
+    return elements.get(id);
+  };
+  let now = NOW;
+  let shown = 0;
+  let timers = [];
+  const later = (fn, ms) => timers.push({ at: now + ms, fn });
+  const page = {
+    $,
+    // How far the clock moves each time the screen reads it.
+    creep: 0,
+    sends: [],
+    reads: [],
+    sleeping: () => timers.length,
+    leave: () => { shown += 1; },
+    async advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        timers.sort((a, b) => a.at - b.at);
+        if (!timers.length || timers[0].at > end) break;
+        const next = timers.shift();
+        now = next.at;
+        next.fn();
+        await settle();
+      }
+      now = end;
+    },
+    // Moves the clock without running timers, as when a phone has put the page to sleep.
+    jump: (ms) => { now += ms; },
+    // The scroll position stays across requests, as it does on the shared element.
+    open(rid, { lifetime = 60, scrollHeight = 300 } = {}) {
+      const mine = ++shown;
+      Object.assign($("req-show"), { clientHeight: 100, scrollHeight });
+      showRequestScreen({ rid, exp: NOW / 1000 + lifetime }, $, {
+        current: () => mine === shown,
+        send: (d) => {
+          const send = { rid, d, ...pending() };
+          page.sends.push(send);
+          return send.promise;
+        },
+        readAcks: () => {
+          const read = pending();
+          page.reads.push(read);
+          return read.promise;
+        },
+        later,
+        sleep: (ms) => new Promise((resolve) => later(resolve, ms)),
+        now: () => {
+          const read = now;
+          now += page.creep;
+          return read;
+        },
+        frame: (fn) => fn(),
+      });
+    },
+    scroll(top) {
+      $("req-show").scrollTop = top;
+      $("req-show").onscroll();
+    },
+    scrollToEnd() {
+      page.scroll(200);
+    },
+    async ready() {
+      page.scrollToEnd();
+      await page.advance(1500);
+    },
+    // A browser ignores a tap on a disabled button, so calling the handler is what shows that the
+    // attribute is not the only guard.
+    tap(id) {
+      $(id).onclick();
+    },
+    screen: () => ({
+      approve: $("approve").disabled,
+      deny: $("deny").disabled,
+      hint: $("req-hint").hidden,
+      countdown: $("req-countdown").textContent,
+      result: $("req-result").textContent,
+    }),
+  };
+  return page;
+}
+
+test("request screen: allow waits for both the end of the text and the wait, then sends once", async () => {
+  const page = requestPage();
+  page.open("A");
+  assert.deepEqual(page.screen(), { approve: true, deny: false, hint: false, countdown: "1:00 left", result: "" });
+  await page.advance(1500);
+  assert.equal(page.$("approve").disabled, true);
+  page.scrollToEnd();
+  assert.equal(page.$("approve").disabled, false);
+  page.tap("approve");
+  page.tap("approve");
+  page.tap("deny");
+  assert.deepEqual(page.sends.map((s) => s.d), ["allow"]);
+  assert.deepEqual([page.$("approve").disabled, page.$("deny").disabled], [true, true]);
+  assert.equal(page.$("req-result").textContent, "Sending...");
+});
+
+test("request screen: a tap before the gates pass sends nothing", async () => {
+  const unread = requestPage();
+  unread.open("A");
+  await unread.advance(1500);
+  unread.tap("approve");
+  assert.deepEqual(unread.sends, []);
+  assert.equal(unread.$("req-result").textContent, "");
+
+  const early = requestPage();
+  early.open("A");
+  early.scrollToEnd();
+  await early.advance(1499);
+  early.tap("approve");
+  assert.deepEqual(early.sends, []);
+  await early.advance(1);
+  early.tap("approve");
+  assert.deepEqual(early.sends.map((s) => s.d), ["allow"]);
+});
+
+test("request screen: only a position within 2 pixels of the end counts", async () => {
+  const page = requestPage();
+  page.open("A");
+  await page.advance(1500);
+  page.scroll(197);
+  assert.equal(page.$("approve").disabled, true);
+  page.scroll(198);
+  assert.equal(page.$("approve").disabled, false);
+});
+
+test("request screen: a text that needs no scrolling can be approved after the wait", async () => {
+  const page = requestPage();
+  page.open("A", { scrollHeight: 100 });
+  await page.advance(1500);
+  assert.equal(page.$("approve").disabled, false);
+  page.tap("approve");
+  assert.deepEqual(page.sends.map((s) => s.d), ["allow"]);
+});
+
+test("request screen: A's scroll position does not count as reading B", async () => {
+  const page = requestPage();
+  page.open("A");
+  page.scrollToEnd();
+  page.open("B");
+  await page.advance(1500);
+  assert.equal(page.$("approve").disabled, true);
+  page.tap("approve");
+  assert.deepEqual(page.sends, []);
+});
+
+test("request screen: deny sends at once", () => {
+  const page = requestPage();
+  page.open("A");
+  page.tap("deny");
+  assert.deepEqual(page.sends.map((s) => s.d), ["deny"]);
+});
+
+test("request screen: an expired request sends nothing", async () => {
+  const page = requestPage();
+  page.open("A", { lifetime: 3 });
+  await page.ready();
+  await page.advance(1500);
+  assert.deepEqual(page.screen(), { approve: true, deny: true, hint: true, countdown: "Expired", result: "" });
+  page.tap("approve");
+  page.tap("deny");
+  assert.deepEqual(page.sends, []);
+});
+
+test("request screen: expiry counts before the countdown has caught up", async () => {
+  const page = requestPage();
+  page.open("A");
+  await page.ready();
+  page.jump(60_000);
+  assert.equal(page.$("approve").disabled, false);
+  page.tap("approve");
+  page.tap("deny");
+  assert.deepEqual(page.sends, []);
+});
+
+test("request screen: expiry once seen holds when the clock steps back", async () => {
+  const seenBy = {
+    countdown: (page) => page.advance(60_000),
+    refresh: (page) => { page.jump(60_000); page.scrollToEnd(); },
+    "tap on Approve": (page) => { page.jump(60_000); page.tap("approve"); },
+    "tap on Deny": (page) => { page.jump(60_000); page.tap("deny"); },
+  };
+  for (const [name, see] of Object.entries(seenBy)) {
+    const page = requestPage();
+    const off = () => assert.deepEqual([page.$("approve").disabled, page.$("deny").disabled], [true, true], name);
+    page.open("A");
+    await page.ready();
+    await see(page);
+    off();
+    page.jump(-60_000);
+    page.scrollToEnd();
+    off();
+    page.tap("approve");
+    page.tap("deny");
+    assert.deepEqual(page.sends, [], name);
+    await page.advance(1000);
+    assert.equal(page.$("req-countdown").textContent, "Expired", name);
+  }
+});
+
+test("request screen: expiry in the middle of a redraw does not split the buttons", async () => {
+  const page = requestPage();
+  page.open("A");
+  await page.ready();
+  page.jump(57_500);
+  page.creep = 1000;
+  page.scrollToEnd();
+  assert.equal(page.$("approve").disabled, page.$("deny").disabled);
+  page.scrollToEnd();
+  assert.deepEqual([page.$("approve").disabled, page.$("deny").disabled], [true, true]);
+});
+
+test("request screen: a failed send says so and can be retried", async () => {
+  const page = requestPage();
+  page.open("A");
+  await page.ready();
+  page.tap("approve");
+  page.sends[0].reject(new Error("offline"));
+  await settle();
+  assert.equal(page.$("req-result").textContent, "Could not send. Try again.");
+  assert.deepEqual([page.$("approve").disabled, page.$("deny").disabled], [false, false]);
+  page.tap("approve");
+  assert.deepEqual(page.sends.map((s) => s.d), ["allow", "allow"]);
+});
+
+test("request screen: the Mac's answer shows on the current screen", async () => {
+  const cases = {
+    applied: "Applied on your Mac",
+    late: "Too late: answered or expired",
+    rejected: "Your Mac rejected the reply",
+  };
+  for (const [result, message] of Object.entries(cases)) {
+    const page = requestPage();
+    page.open("A");
+    page.tap("deny");
+    page.sends[0].resolve();
+    await settle();
+    assert.equal(page.$("req-result").textContent, "Sent. Waiting for your Mac...");
+    await page.advance(2000);
+    page.reads[0].reject(new Error("offline"));
+    await settle();
+    await page.advance(2000);
+    page.reads[1].resolve(new Map([["A", result]]));
+    await settle();
+    assert.equal(page.$("req-result").textContent, message);
+  }
+});
+
+test("request screen: three polls with no answer say so", async () => {
+  const page = requestPage();
+  page.open("A");
+  page.tap("deny");
+  page.sends[0].resolve();
+  await settle();
+  for (let i = 0; i < 3; i++) {
+    await page.advance(2000);
+    page.reads[i].resolve(new Map());
+    await settle();
+  }
+  assert.equal(page.reads.length, 3);
+  assert.equal(page.$("req-result").textContent, "No confirmation from your Mac");
+});
+
+// A is sent, then B is opened while the send is still under way.
+async function sentThenSwitched() {
+  const page = requestPage();
+  page.open("A");
+  await page.ready();
+  page.tap("approve");
+  page.leave();
+  page.open("B");
+  return page;
+}
+
+test("request screen: A's failed send leaves B's buttons as they were", async () => {
+  const page = await sentThenSwitched();
+  page.sends[0].reject(new Error("offline"));
+  await settle();
+  assert.deepEqual([page.$("approve").disabled, page.$("deny").disabled], [true, false]);
+  page.tap("approve");
+  assert.deepEqual(page.sends.map((s) => s.rid), ["A"]);
+});
+
+test("request screen: A's failed send writes nothing under B", async () => {
+  const page = await sentThenSwitched();
+  page.sends[0].reject(new Error("offline"));
+  await settle();
+  assert.equal(page.$("req-result").textContent, "");
+});
+
+test("request screen: A's finished send says nothing under B and starts no polling", async () => {
+  const page = await sentThenSwitched();
+  const timers = page.sleeping();
+  page.sends[0].resolve();
+  await settle();
+  assert.equal(page.$("req-result").textContent, "");
+  assert.equal(page.sleeping(), timers);
+});
+
+test("request screen: A stops polling once B is open", async () => {
+  const page = requestPage();
+  page.open("A");
+  page.tap("deny");
+  page.sends[0].resolve();
+  await settle();
+  page.leave();
+  page.open("B");
+  await page.advance(10_000);
+  assert.equal(page.reads.length, 0);
+  assert.equal(page.$("req-result").textContent, "");
+});
+
+test("request screen: A's answer that arrives after B opened is not shown under B", async () => {
+  const page = requestPage();
+  page.open("A");
+  page.tap("deny");
+  page.sends[0].resolve();
+  await settle();
+  await page.advance(2000);
+  page.leave();
+  page.open("B");
+  page.reads[0].resolve(APPLIED);
+  await settle();
+  assert.equal(page.$("req-result").textContent, "");
+});
+
+test("request screen: after Back nothing is written, sent or scheduled", async () => {
+  const page = requestPage();
+  page.open("A");
+  await page.ready();
+  page.leave();
+  const ids = ["approve", "deny", "req-hint", "req-countdown", "req-result"];
+  for (const id of ids) Object.assign(page.$(id), { textContent: "list", hidden: "list", disabled: "list" });
+  page.tap("approve");
+  page.tap("deny");
+  page.scrollToEnd();
+  await page.advance(10_000);
+  assert.deepEqual(page.sends, []);
+  assert.equal(page.sleeping(), 0);
+  for (const id of ids) {
+    const { textContent, hidden, disabled } = page.$(id);
+    assert.deepEqual([textContent, hidden, disabled], ["list", "list", "list"], id);
+  }
+});
+
 // ---------- data topic wire format ----------
 
 test("sortData takes a request only as the bare box; a wrapper is ignored", async () => {
@@ -748,4 +1119,342 @@ test("base32 and base64url round trip and reject junk", () => {
   assert.deepEqual(Array.from(fromBase64url(toBase64url(bytes))), Array.from(bytes));
   assert.throws(() => fromBase64url("a+b/"));
   assert.throws(() => fromBase64url("a"));
+});
+
+// ---------- the page ----------
+
+let boots = 0;
+
+// Stand-ins for the browser, so `boot` runs as the page runs it. The test can hold relay and store
+// reads, and `idle` returns once the page has nothing left to do but wait for the test.
+async function standInPage(t, { hash = "", hold = false, second = false } = {}) {
+  let busy = 0;
+  for (const name of ["decrypt", "digest", "sign", "verify"]) {
+    const real = globalThis.crypto.subtle[name].bind(globalThis.crypto.subtle);
+    t.mock.method(globalThis.crypto.subtle, name, (...args) => {
+      busy += 1;
+      return real(...args).finally(() => { busy -= 1; });
+    });
+  }
+  const keys = await generateSigningKey();
+  const pairing = { ...dataPairing(), server: "https://relay.example", topics: derived.topics, privateKey: keys.privateKey };
+  const exp = Math.floor(Date.now() / 1000) + 600;
+  const seal = (rid, show = "swift build", to = pairing) => sealBox(to.kEnc, to.pid, "req", JSON.stringify(sampleRequest({ rid, title: rid, show, exp })));
+  // "C" arrives with two different texts, so it is a conflict and has no row.
+  const topic = await Promise.all([seal("A"), seal("B"), seal("C", "one"), seal("C", "two")]);
+  // A second Mac shares nothing with the first, its relay included, so neither can stand in for the other.
+  const other = second
+    ? {
+      ...(await deriveAll(S.map((b) => b + 32))), ...(await generateSigningKey()),
+      server: "https://second.example", token: "second",
+    }
+    : null;
+  const otherTopic = other ? [await seal("E", "swift test", other)] : [];
+
+  const elements = new Map();
+  const element = () => ({
+    children: [],
+    textContent: "",
+    hidden: false,
+    disabled: false,
+    append(...added) { this.children.push(...added); },
+    replaceChildren(...children) { this.children = children; },
+    get ownerDocument() { return fakes.document; },
+  });
+  const $ = (id) => {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  };
+  const listeners = {};
+  const location = { pathname: "/", search: "", hash };
+  const page = {
+    $,
+    location,
+    keys,
+    pairing,
+    topic,
+    other,
+    otherTopic,
+    holdRelay: hold,
+    holdStore: false,
+    reads: [],
+    stores: [],
+    posts: [],
+    async idle() {
+      do await settle();
+      while (busy > 0);
+    },
+    async goTo(next) {
+      location.hash = next;
+      listeners.hashchange();
+      await page.idle();
+    },
+    // The list's rows are its requests, in order: A, B, the second Mac's E if paired, then the note for
+    // the conflict.
+    async open(n) {
+      $("pending").children[n].children[0].onclick();
+      await page.idle();
+    },
+    async tick(ms) {
+      t.mock.timers.tick(ms);
+      await page.idle();
+    },
+    async answer(read) {
+      read.answer();
+      await page.idle();
+    },
+    // What the person sees of a request.
+    request: () => [$("request").hidden, $("req-title").textContent, $("approve").disabled, $("deny").disabled],
+  };
+  const fakes = {
+    document: { documentElement: { dataset: { app: "bellhop-remote" } }, getElementById: $, createElement: element },
+    location,
+    history: { replaceState: (state, title, url) => { location.hash = url.slice(location.pathname.length); } },
+    indexedDB: {
+      open() {
+        const tx = {
+          objectStore: () => ({
+            getAll() {
+              const done = () => tx.oncomplete();
+              if (page.holdStore) page.stores.push(done);
+              else queueMicrotask(done);
+              return { result: other ? [pairing, other] : [pairing] };
+            },
+          }),
+        };
+        const request = { result: { transaction: () => tx, close() {} } };
+        queueMicrotask(() => request.onsuccess());
+        return request;
+      },
+    },
+    top: globalThis.self,
+    addEventListener: (type, listener) => { listeners[type] = listener; },
+    requestAnimationFrame: (fn) => fn(),
+    fetch: (url, init) => {
+      if (init.method !== "GET") {
+        const reply = pending();
+        page.posts.push({ url, headers: init.headers, body: JSON.parse(init.body), ...reply });
+        return reply.promise;
+      }
+      const read = pending();
+      const cached = other && url.startsWith(`${other.server}/${other.topics.data}/`) ? otherTopic : topic;
+      const lines = () => cached.map((message) => JSON.stringify({ event: "message", message })).join("\n");
+      read.answer = () => read.resolve({ ok: true, text: async () => lines() });
+      page.reads.push(read);
+      if (!page.holdRelay) read.answer();
+      return read.promise;
+    },
+  };
+  const before = Object.keys(fakes).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  t.after(() => {
+    for (const [name, descriptor] of before) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  });
+  for (const [name, value] of Object.entries(fakes)) {
+    Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
+  }
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  // A module of its own for each page, so each one boots.
+  await import(`./relay.mjs?page=${++boots}`);
+  await page.idle();
+  return page;
+}
+
+const B_ON_SCREEN = [false, "B", true, false];
+const EXPIRED = "That request has expired or was already answered.";
+const CONFLICT = "Conflicting request. Answer it on your Mac.";
+
+test("page: a reply reaches its own request's screen and nothing after Back", async (t) => {
+  const page = await standInPage(t);
+  const { $, pairing } = page;
+  await page.open(0);
+  $("deny").onclick();
+  await page.idle();
+  const first = page.posts[0];
+  assert.deepEqual([first.body.rid, first.body.d], ["A", "deny"]);
+  const a = (await sortData(pairing, page.topic)).requests.get("A");
+  const signed = { pid: PID, rid: "A", d: "deny", sid: a.sid, digest: a.digest, exp: a.exp, ct: a.ct };
+  assert.equal(await verifyReply(page.keys.publicKey, signed, first.body.sig), true);
+
+  $("req-back").onclick();
+  await page.idle();
+  first.reject(new Error("offline"));
+  await page.idle();
+  assert.equal($("req-result").textContent, "Sending...");
+  assert.equal($("deny").disabled, true);
+
+  await page.open(1);
+  $("deny").onclick();
+  await page.idle();
+  const mac = await ackMac(derived.kAck, PID, "B", "applied");
+  page.topic.push(JSON.stringify({ v: 1, t: "ack", p: PID, rid: "B", r: "applied", mac }));
+  page.posts[1].resolve({ ok: true });
+  await page.idle();
+  await page.tick(2000);
+  assert.equal($("req-result").textContent, "Applied on your Mac");
+});
+
+test("page: a lookup nobody interrupted opens its request, or says why not", async (t) => {
+  const page = await standInPage(t, { hash: "#r=A" });
+  assert.deepEqual(page.request(), [false, "A", true, false]);
+
+  // "B" has been answered and "D" has expired.
+  const mac = await ackMac(derived.kAck, PID, "B", "applied");
+  const old = sampleRequest({ rid: "D", title: "D", exp: Math.floor(Date.now() / 1000) - 1 });
+  page.topic.push(
+    JSON.stringify({ v: 1, t: "ack", p: PID, rid: "B", r: "applied", mac }),
+    await sealBox(derived.kEnc, PID, "req", JSON.stringify(old)),
+  );
+  for (const [rid, status] of [["gone", EXPIRED], ["B", EXPIRED], ["D", EXPIRED], ["C", CONFLICT]]) {
+    await page.goTo(`#r=${rid}`);
+    assert.equal(page.$("list").hidden, false, rid);
+    assert.deepEqual([page.$("request").hidden, page.$("req-title").textContent], [true, "A"], rid);
+    assert.equal(page.$("list-status").textContent, status, rid);
+  }
+  await page.goTo("#r=gone");
+  assert.equal(page.location.hash, "");
+});
+
+test("page: a short request approved after the wait is signed as allow", async (t) => {
+  const page = await standInPage(t);
+  const { $, pairing } = page;
+  Object.assign($("req-show"), { clientHeight: 100, scrollHeight: 100 });
+  await page.open(0);
+  assert.equal($("approve").disabled, true);
+  await page.tick(1500);
+  assert.equal($("approve").disabled, false);
+  $("approve").onclick();
+  await page.idle();
+  const { body } = page.posts[0];
+  assert.deepEqual([body.rid, body.d], ["A", "allow"]);
+  const a = (await sortData(pairing, page.topic)).requests.get("A");
+  const signed = { pid: PID, rid: "A", d: "allow", sid: a.sid, digest: a.digest, exp: a.exp, ct: a.ct };
+  assert.equal(await verifyReply(page.keys.publicKey, signed, body.sig), true);
+});
+
+test("page: an open request expires by the phone's clock", async (t) => {
+  const page = await standInPage(t);
+  const real = Date.now;
+  let ahead = 0;
+  t.mock.method(Date, "now", () => real() + ahead);
+  await page.open(0);
+  assert.deepEqual(page.request(), [false, "A", true, false]);
+  ahead = 600_000;
+  await page.tick(1000);
+  assert.equal(page.$("req-countdown").textContent, "Expired");
+  assert.deepEqual(page.request(), [false, "A", true, true]);
+});
+
+// The list is on screen, a lookup for `rid` is held at the relay, and B is opened from its rows.
+async function openedDuringLookup(t, rid) {
+  const page = await standInPage(t);
+  page.holdRelay = true;
+  await page.goTo(`#r=${rid}`);
+  await page.open(1);
+  page.lookup = page.reads.at(-1);
+  return page;
+}
+
+test("page: a lookup that answers after B was opened leaves B on screen", async (t) => {
+  const page = await openedDuringLookup(t, "A");
+  await page.answer(page.lookup);
+  assert.deepEqual(page.request(), B_ON_SCREEN);
+  assert.equal(page.location.hash, "#r=A");
+});
+
+test("page: a lookup that finds nothing after B was opened leaves B and the address", async (t) => {
+  const page = await openedDuringLookup(t, "gone");
+  const reads = page.reads.length;
+  await page.answer(page.lookup);
+  assert.deepEqual(page.request(), B_ON_SCREEN);
+  assert.equal(page.location.hash, "#r=gone");
+  assert.equal(page.reads.length, reads);
+});
+
+test("page: a lookup that fails after B was opened leaves B and the address", async (t) => {
+  const page = await openedDuringLookup(t, "A");
+  const reads = page.reads.length;
+  page.lookup.reject(new Error("offline"));
+  await page.idle();
+  assert.deepEqual(page.request(), B_ON_SCREEN);
+  assert.equal(page.location.hash, "#r=A");
+  assert.equal(page.reads.length, reads);
+});
+
+test("page: a start still reading the store after B was opened draws nothing", async (t) => {
+  const page = await standInPage(t);
+  page.holdStore = true;
+  await page.goTo("");
+  await page.open(1);
+  const reads = page.reads.length;
+  page.stores[0]();
+  await page.idle();
+  assert.deepEqual(page.request(), B_ON_SCREEN);
+  assert.equal(page.reads.length, reads);
+});
+
+test("page: an overtaken lookup writes no status on the newer list", async (t) => {
+  const page = await standInPage(t);
+  page.holdRelay = true;
+  for (const rid of ["gone", "C"]) {
+    await page.goTo(`#r=${rid}`);
+    await page.answer(page.reads.at(-1));
+    const fallback = page.reads.at(-1);
+    await page.goTo("");
+    await page.answer(page.reads.at(-1));
+    await page.answer(fallback);
+    assert.equal(page.$("list-status").textContent, "", rid);
+  }
+});
+
+test("page: two overlapping list loads leave one refresh timer", async (t) => {
+  const page = await standInPage(t, { hold: true });
+  page.$("list-refresh").onclick();
+  await page.idle();
+  await page.answer(page.reads[1]);
+  await page.answer(page.reads[0]);
+  for (const reads of [3, 4]) {
+    await page.tick(15000);
+    assert.equal(page.reads.length, reads);
+    await page.answer(page.reads.at(-1));
+  }
+});
+
+// The timer of the load that Refresh replaces would empty the list and then give up on filling it.
+test("page: Refresh cancels the replaced load's timer", async (t) => {
+  const page = await standInPage(t);
+  await page.tick(14000);
+  page.$("list-refresh").onclick();
+  await page.idle();
+  await page.tick(1000);
+  assert.equal(page.$("pending").children.length, 3);
+  assert.equal(page.$("list-status").textContent, "");
+});
+
+// A Mac accepts only a reply on its own topic, signed with the key it paired.
+test("page: a second Mac's request is answered as that Mac, from its row or its link", async (t) => {
+  const page = await standInPage(t, { second: true });
+  const { $, other } = page;
+  const e = (await sortData(other, page.otherTopic)).requests.get("E");
+  const signed = { pid: other.pid, rid: "E", d: "deny", sid: e.sid, digest: e.digest, exp: e.exp, ct: e.ct };
+  for (const [how, open] of [["row", () => page.open(2)], ["link", () => page.goTo("#r=E")]]) {
+    await open();
+    assert.deepEqual(page.request(), [false, "E", true, false], how);
+    $("deny").onclick();
+    await page.idle();
+    const { url, headers, body } = page.posts.at(-1);
+    assert.equal(url, `${other.server}/${other.topics.reply}`, how);
+    assert.deepEqual(headers, { Authorization: "Bearer second" }, how);
+    assert.equal(await verifyReply(other.publicKey, signed, body.sig), true, how);
+  }
+  assert.equal(page.posts.length, 2);
+  const mac = await ackMac(other.kAck, other.pid, "E", "applied");
+  page.otherTopic.push(JSON.stringify({ v: 1, t: "ack", p: other.pid, rid: "E", r: "applied", mac }));
+  page.posts[1].resolve({ ok: true });
+  await page.idle();
+  await page.tick(2000);
+  assert.equal($("req-result").textContent, "Applied on your Mac");
 });

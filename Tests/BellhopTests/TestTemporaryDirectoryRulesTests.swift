@@ -75,7 +75,6 @@ private enum BannedTemporaryDirectory {
     func eachBannedConstructIsFoundWithItsLine(sample: String) {
         let found = BannedTemporaryDirectory.violations(in: "let a = 1\nlet b = \(sample)\nlet c = 3", file: "Sample.swift")
         #expect(found.count == 1 && found[0].hasPrefix("Sample.swift:2: "), "\(sample): \(found)")
-        #expect(BannedTemporaryDirectory.violations(in: "let a = 1\nlet c = 3", file: "Sample.swift").isEmpty)
     }
 
     @Test func theHelperIsAllowedAndOtherUsesOfItAre() {

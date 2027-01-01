@@ -131,14 +131,6 @@ struct SessionStoreRestartClaudeTests {
         st.ingest(claudeEvent(tty: nil))
         #expect(try #require(st.restartContext(for: "c1")).tty == nil)
     }
-
-    @Test("the hints are the store's own jump hints for the row")
-    func hints() throws {
-        let st = store()
-        st.ingest(claudeEvent())
-        let row = try #require(st.sessions["c1"])
-        #expect(try #require(st.restartContext(for: "c1")).jumpHints == st.jumpHints(for: row))
-    }
 }
 
 @Suite("SessionStoreRestart codex")

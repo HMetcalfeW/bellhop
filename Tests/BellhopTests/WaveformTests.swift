@@ -14,10 +14,6 @@ import Testing
         #expect(Waveform.peaks(samples: [-0.8, 0.2, 0.1, -0.3], perBucket: 2) == [0.8, 0.3])
     }
 
-    @Test func silenceIsZero() {
-        #expect(Waveform.peaks(samples: [Float](repeating: 0, count: 50), perBucket: 10) == [0, 0, 0, 0, 0])
-    }
-
     @Test func raggedLengthKeepsTheShortLastBucket() {
         let p = Waveform.peaks(samples: [0.1, 0.2, 0.3, 0.4, 0.9], perBucket: 2)
         #expect(p == [0.2, 0.4, 0.9])

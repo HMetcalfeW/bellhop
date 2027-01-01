@@ -711,19 +711,6 @@ import Testing
         #expect(SessionMatch.find("is:question ", live: [row], history: []).isEmpty)
     }
 
-    @Test func dismissingTheDetachedRowRemovesItsQuestion() throws {
-        let h = try Harness()
-        defer { h.clean() }
-        _ = try h.ownSpool()
-        let id = detachedWorker
-        h.event("SessionStart", "root", 0)
-        h.event("PermissionRequest", id, 1, child: id, extra: detachedAsk("Which fixture?"))
-        try #require(h.store.sessions[id]?.openQuestions?.count == 1)
-        h.store.dismiss(id)
-        #expect(h.store.sessions[id] == nil)
-        #expect(h.store.ordered.allSatisfy { $0.openQuestions == nil })
-    }
-
     @Test func thePossiblyStaleLabelDoesNotHideADetachedQuestion() throws {
         let h = try Harness()
         defer { h.clean() }
@@ -1951,19 +1938,6 @@ import Testing
         #expect(h.store.sessions["root"]?.attention?.title == "Allow Read?")
     }
 
-    @Test func untaggedLegacyWorkerToolUsesVerifiedRolloutOnly() throws {
-        let h = try Harness()
-        defer { h.clean() }
-        let id = "12121212-3434-5656-7878-909090909090"
-        try h.rollout(id, parent: "root", nickname: "Curie")
-        h.event("SessionStart", "root", 0)
-        h.event("PreToolUse", id, 1,
-                extra: ["transcript_path": h.file(id).path, "tool_name": "Read"])
-        #expect(h.tree.map(\.id) == [id])
-        #expect(h.tree.first?.agent.displayLabel == "Curie")
-        #expect(Set(h.store.sessions.keys) == ["root"])
-    }
-
     @Test func stoppingANestedParentPromotesItsSurvivorToTheSessionRoot() throws {
         let h = try Harness()
         defer { h.clean() }
@@ -2836,15 +2810,6 @@ import Testing
             #expect(h.store.sessions["root"] != nil)
             #expect(h.tree.map(\.id) == ["sibling"])
         }
-    }
-
-    @Test func theDefaultHarnessHoldsRetriesInsteadOfRunningThemLater() throws {
-        let h = try Harness()
-        defer { h.clean() }
-        h.event("SessionStart", "root", 0)
-        h.event("SubagentStart", "root", 1, child: "worker")
-        #expect(h.retries.count == 1)
-        #expect(h.deadlines.count == 0)
     }
 
     @Test(arguments: [false, true])

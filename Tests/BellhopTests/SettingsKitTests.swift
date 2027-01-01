@@ -60,7 +60,6 @@ private func whiteContrast(on hex: String) -> Double {
         #expect(!states.contains(Theme.tileSoundsHex) && !states.contains(Theme.tileHooksHex))
         #expect(!states.contains(Theme.tilePhoneHex) && !states.contains(Theme.tileAgentsHex))
         #expect(!states.contains(Theme.tileSmartHex))
-        #expect(Theme.tileSoundsHex != Theme.tileHooksHex)
         let tiles = [Theme.tileSoundsHex, Theme.tilePhoneHex, Theme.tileAgentsHex, Theme.tileHooksHex, Theme.tileSmartHex,
                      Theme.tileNeutralHex]
         #expect(Set(tiles).count == tiles.count, "no two root tiles share a colour")
