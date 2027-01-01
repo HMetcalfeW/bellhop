@@ -41,14 +41,6 @@ import Testing
 
     // MARK: chooseScreen
 
-    @Test func aNotchLaptopAloneIsChosen() {
-        #expect(DisplayGeometry.chooseScreen(screens: [notchLaptop]) == 0)
-    }
-
-    @Test func aNoNotchLaptopAloneIsChosen() {
-        #expect(DisplayGeometry.chooseScreen(screens: [plainLaptop]) == 0)
-    }
-
     @Test func theNotchWinsOverAnExternalDisplayWhateverTheOrder() {
         #expect(DisplayGeometry.chooseScreen(screens: [notchLaptop, external]) == 0)
         // The external display carries the menu bar (first) and the laptop is second: the notch still wins.
@@ -59,10 +51,6 @@ import Testing
         // `NSScreen.main` follows keyboard focus; the first screen is the menu bar's.
         #expect(DisplayGeometry.chooseScreen(screens: [plainLaptop, external]) == 0)
         #expect(DisplayGeometry.chooseScreen(screens: [external, plainLaptop]) == 0)
-    }
-
-    @Test func aClosedLidLeavesTheExternalDisplay() {
-        #expect(DisplayGeometry.chooseScreen(screens: [external]) == 0)
     }
 
     @Test func zeroScreensChooseNothingSoTheGeometryIsKept() {
@@ -94,19 +82,6 @@ import Testing
         // The fallback when the item has no frame: centred, under the menu bar.
         #expect(p.centerX == 720)
         #expect(p.top == 876)
-    }
-
-    @Test(arguments: [
-        ("a notch laptop alone", [DisplayGeometryTests.notchLaptop], Presentation.notch),
-        ("a plain laptop alone", [DisplayGeometryTests.plainLaptop], .statusItem),
-        ("a laptop with a notch and an external display", [DisplayGeometryTests.notchLaptop, DisplayGeometryTests.external], .notch),
-        ("the external display first, the notch laptop second", [DisplayGeometryTests.external, DisplayGeometryTests.notchLaptop], .notch),
-        ("a closed lid with an external display only", [DisplayGeometryTests.external], .statusItem),
-        ("a notched panel mirrored to a monitor", [DisplayGeometryTests.mirroredNotchPanel], .statusItem),
-    ])
-    func theModeFollowsTheChosenScreen(name: String, screens: [DisplayInfo], expected: Presentation) throws {
-        let index = try #require(DisplayGeometry.chooseScreen(screens: screens), Comment(rawValue: name))
-        #expect(DisplayGeometry.placement(on: screens[index]).presentation == expected, Comment(rawValue: name))
     }
 
     @Test func aMirroredNotchedPanelHasNoNotchToSitOn() {

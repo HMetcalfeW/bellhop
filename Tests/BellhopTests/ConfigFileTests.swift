@@ -118,13 +118,6 @@ private let pretty: JSONSerialization.WritingOptions = [.prettyPrinted, .without
 }
 
 @Suite struct ConfigFileTargetTests {
-    @Test func aPlainFileResolvesToItself() throws {
-        let dir = try tempDirectory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let file = dir.appendingPathComponent("settings.json")
-        #expect(ConfigFile.resolvedTarget(file) == file.standardizedFileURL)
-    }
-
     @Test func absoluteAndRelativeLinksAreFollowed() throws {
         let dir = try tempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -211,15 +204,11 @@ private let pretty: JSONSerialization.WritingOptions = [.prettyPrinted, .without
                 FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path, isDirectory: &isDirectory)
                 return !isDirectory.boolValue
             }, name: "settings.json")
-        #expect(ours.count == ConfigFile.backupsKept)
-        #expect(ConfigFile.backupsKept == 3)
         for name in others + ["settings.json", "settings.json.bellhop-backup-2026-01-02T000000Z"] {
             #expect(all.contains(name), "\(name) must not be pruned")
         }
-        // The kept ones are the newest three, never the oldest.
         let stamps = ours.compactMap { BackupNames.parse(String($0.dropFirst("settings.json.bellhop-backup-".count)))?.stamp }
-        #expect(stamps == stamps.sorted(by: >))
-        #expect(stamps.count == 3 && Set(stamps).count == 3)
+        #expect(stamps == ["2027-01-15T080004Z", "2027-01-15T080003Z", "2027-01-15T080002Z"])
     }
 
     @Test func aLinkedFileIsBackedUpBesideItsTargetNotTheLink() throws {

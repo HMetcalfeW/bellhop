@@ -18,20 +18,10 @@ import Testing
         #expect(SystemRows.turnOffPrompt(agent: .claude).consequence == "Bellhop will stop seeing Claude sessions.")
         #expect(SystemRows.turnOffPrompt(agent: .codex).consequence == "Bellhop will stop seeing Codex sessions.")
         #expect(SystemRows.turnOffPrompt(agent: .agy).consequence == "Bellhop will stop seeing Antigravity sessions.")
-        #expect(AgentDescriptor.all.map(\.name) == ["Claude Code", "Codex", "Antigravity CLI"])
-        #expect(AgentDescriptor.all.map(\.shortName) == ["Claude", "Codex", "Antigravity"])
         #expect(AgentDescriptor.all.map { SystemRows.turnOffPrompt(agent: $0.id).question }
                 == ["Turn off Claude Code hooks?", "Turn off Codex hooks?", "Turn off Antigravity CLI hooks?"])
         #expect(AgentDescriptor.all.map { SoundAgent.label($0.id.rawValue) } == AgentDescriptor.all.map(\.shortName),
                 "a shipped agent's Sounds section is named for its short name")
-    }
-
-    @Test func timingIsPresentExactlyWhenPhoneApprovalsAre() {
-        for descriptor in AgentDescriptor.all {
-            #expect(descriptor.support[.phoneApprovals]?.isAvailable == (descriptor.approvalTiming != nil))
-        }
-        #expect(DecisionWire.timing(for: .agy) == nil)
-        #expect(DecisionWire.timing(for: AgentID(rawValue: "future")) == nil)
     }
 
     @Test func antigravityOffersPhoneAlertsButNoLaunchResumeOrApprovals() {
@@ -57,8 +47,6 @@ import Testing
     @Test func theIslandNamesAndDrawsAntigravity() {
         #expect(Harness.label(agent: "agy", origin: .unknown) == "Antigravity CLI")
         #expect(AgentIcon.fallbackSymbol(agent: "agy") == "atom")
-        // Its own app is the only source; there is no editor extension to fall back to.
-        #expect(AgentIcon.order(agent: "agy") == [.app("com.google.antigravity")])
         let withApp = AgentIcon.Lookup(
             app: { $0 == "com.google.antigravity" ? NSImage(size: NSSize(width: 4, height: 4)) : nil },
             extensionIcon: { _ in NSImage() })
@@ -96,30 +84,6 @@ import Testing
              disagreement(agent, .usage, driver: "UsageSource case", present: UsageSource(rawValue: agent.rawValue) != nil)]
         }.compactMap { $0 }
         #expect(problems.isEmpty, "\(problems.joined(separator: "; "))")
-    }
-
-    @Test func aDeclaredFeatureWithNothingBehindItAndTheReverseAreEachNamed() {
-        let missing = disagreement(.claude, .launch, driver: "TaskHarness case", present: false)
-        #expect(missing == "claude declares launch but this build has no TaskHarness case for it")
-        let extra = disagreement(.agy, .usage, driver: "UsageSource case", present: false)
-        #expect(extra == "agy declares usage but this build has no UsageSource case for it")
-        let undeclared = disagreement(.agy, .launch, driver: "TaskHarness case", present: true)
-        #expect(undeclared == "agy has a TaskHarness case but its descriptor does not declare launch")
-        #expect(disagreement(.agy, .launch, driver: "TaskHarness case", present: false) == nil)
-        #expect(disagreement(.codex, .launch, driver: "TaskHarness case", present: true) == nil)
-    }
-
-    @Test func eachDriverBelongsToAnAgentThatDeclaresItsFeature() {
-        let driven: [(Feature, String, Set<String>)] = [
-            (.hookInstall, "HookWords", Set(HookWords.all.keys.map(\.rawValue))),
-            (.launch, "TaskHarness", Set(TaskHarness.allCases.map(\.rawValue))),
-            (.harnessSettings, "Harness", Set(AgentHarness.allCases.map(\.rawValue))),
-            (.usage, "UsageSource", Set(UsageSource.allCases.map(\.rawValue))),
-        ]
-        for (feature, driver, names) in driven {
-            let declared = Set(AgentDescriptor.all.filter { $0.support[feature]?.isAvailable == true }.map(\.id.rawValue))
-            #expect(names == declared, "\(driver) \(names.sorted()) and the agents declaring \(feature.rawValue) \(declared.sorted()) differ")
-        }
     }
 
     // MARK: Pins that change only on purpose

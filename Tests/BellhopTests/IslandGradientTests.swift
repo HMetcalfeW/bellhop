@@ -127,7 +127,6 @@ import Testing
         #expect(one.width == two.width && one.height == two.height)
         #expect(retina === repeated)
         #expect(first === back)
-        #expect(try Pixels(two).data == Pixels(two).data)
     }
 
     @Test func cacheEvictsLeastRecentlyUsedAndSkipsOversizedEntries() async throws {

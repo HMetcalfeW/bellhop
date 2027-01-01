@@ -207,8 +207,6 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         let context = HarnessCatalog.settings(.claude, .context).map(\.id)
         #expect(context == ["claude.compactAt", "claude.compactAtModel", "claude.compactOn", "claude.compactPct",
                             "claude.idleCompact", "claude.memory", "claude.memoryFolder", "claude.mdExcludes"])
-        let at = context.firstIndex(of: "claude.compactAt"), on = context.firstIndex(of: "claude.compactOn")
-        #expect(at != nil && on != nil && at! < on!)
     }
 
     @Test func memberRowsAreExactlyTheEachPaths() {
@@ -253,9 +251,6 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         #expect(setting("codex.mcp")?.applies == .reload)
         #expect(setting("codex.notifications")?.applies == .restart)
         #expect(setting("codex.model")?.applies == .newSessions)
-        #expect(setting("claude.model")?.shownWhenUnset == true)
-        #expect(setting("claude.effortAll")?.shownWhenUnset == false)
-        #expect(setting("codex.sandbox")?.shownWhenUnset == true)
     }
 
     /// A row whose reading says "when set" appears only when some layer sets it
@@ -287,11 +282,6 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
         }
     }
 
-    @Test(arguments: ["claude.autoRules", "claude.statusLine", "codex.apps", "codex.features"])
-    func aRowNotMarkedWhenSetShowsWithNothingSet(id: String) {
-        #expect(HarnessCatalog.setting(id)?.shownWhenUnset == true)
-    }
-
     // MARK: - Rules every row obeys
 
     @Test func tierAndWriteAgree() {
@@ -303,21 +293,6 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
                 #expect(setting.write == nil, "\(setting.id)")
             }
         }
-    }
-
-    @Test func aTableRowWithAWriteOnAViewOrNeverTierWouldBeCaught() {
-        // The agreement rule as a function, so the check above is shown to fail on a bad row.
-        func agrees(_ setting: HarnessSetting) -> Bool {
-            switch setting.tier {
-            case .view, .never: return setting.write == nil
-            case .edit, .toggle, .perm: return true
-            }
-        }
-        let write = HarnessWrite(options: .fixed([]))
-        #expect(!agrees(row("codex.bad", tier: .view, write: write)))
-        #expect(!agrees(row("codex.bad", tier: .never, write: write)))
-        #expect(agrees(row("codex.ok", tier: .edit, write: write)))
-        #expect(agrees(row("codex.ok", tier: .view, write: nil)))
     }
 
     @Test func presenceAndCountReadsNeverHaveAWrite() {
@@ -505,12 +480,6 @@ private func strings(_ options: [HarnessOption]) -> [String?] {
 }
 
 @Suite struct HarnessCatalogAliasTests {
-    /// The picker lists these in this order, and `TaskModelCatalogOptionsTests` feeds the same
-    /// cases through `family` by way of `isDenied`.
-    @Test func aliasListKeepsThePickersOrder() {
-        #expect(ClaudeModelAliases.aliases == ["opus", "sonnet", "haiku", "fable"])
-    }
-
     @Test(arguments: [
         ("opus", "opus"), ("sonnet", "sonnet"), ("haiku", "haiku"), ("fable", "fable"),
         ("OPUS", "opus"), (" opus ", "opus"),

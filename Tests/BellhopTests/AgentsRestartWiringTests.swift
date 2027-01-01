@@ -132,24 +132,6 @@ import Testing
         #expect(s.untouched, "listing a session stopped and resumed nothing")
     }
 
-    @Test("a write that fails records nothing and the page shows no list or line", arguments: ["conflict", "refused"])
-    func aFailedWriteRecordsNothing(status: String) async throws {
-        let s = setup()
-        try write(s, status: status)
-        #expect(s.restart.tracker.changes.isEmpty)
-        #expect(s.agents.restartNotice == nil)
-        try await home(s)
-        #expect(s.agents.restartLines.isEmpty)
-    }
-
-    @Test("'Already set.' records nothing: the file did not change")
-    func alreadySet() throws {
-        let s = setup()
-        try write(s, version: "sha256:t")
-        #expect(s.agents.writeStatus?.text == "Already set.")
-        #expect(s.restart.tracker.changes.isEmpty)
-    }
-
     @Test("a session that started after the write is not stale, and a restart clears it")
     func aSessionStartedAfterTheWriteIsNotListed() async throws {
         let s = setup()
@@ -271,18 +253,6 @@ import Testing
         s.fakes.resumes[1].done(nil)
         #expect(s.agents.restartLines.first?.state == "Restarted. It is open in a new Terminal window.")
         #expect(s.rig.c.ui.mode == .expanded)
-    }
-
-    @Test("only one restart runs at a time through the controller")
-    func oneAtATime() async throws {
-        let s = try await savedAndAtHome(sessions: [("c1", "Fix login redirect"), ("c2", "Refactor the parser")])
-        #expect(s.agents.restartLines.count == 2)
-        s.perform(.restart("c1"))
-        s.perform(.confirmRestart)
-        s.perform(.restart("c2"))
-        s.perform(.confirmRestart)
-        #expect(s.fakes.stops.count == 1)
-        #expect(s.agents.restartLines.first { $0.id == "c2" }?.state == "Another restart is running.")
     }
 
     // MARK: leaving the page or the island

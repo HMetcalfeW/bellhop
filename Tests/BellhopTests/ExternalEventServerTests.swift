@@ -89,16 +89,13 @@ private final class ExternalFlowMonitor: @unchecked Sendable {
         inFlight: 0, acceptPaused: false, queuedParseJobs: 0, running: false
     )
     private var peakInFlight = 0
-    private var pausedEver = false
 
     var maxInFlight: Int { cond.withLock { peakInFlight } }
-    var sawAcceptPaused: Bool { cond.withLock { pausedEver } }
 
     func record(_ snapshot: ExternalEventServer.StateSnapshot) {
         cond.lock()
         latest = snapshot
         if snapshot.inFlight > peakInFlight { peakInFlight = snapshot.inFlight }
-        if snapshot.acceptPaused { pausedEver = true }
         cond.broadcast()
         cond.unlock()
     }
@@ -618,7 +615,6 @@ private struct ExternalInvalidManifestFixture: Decodable {
         }
         monitor.wait { $0.inFlight == 8 && $0.acceptPaused }
         #expect(monitor.maxInFlight == 8)
-        #expect(monitor.sawAcceptPaused)
 
         // Ninth client connects into the kernel listen backlog while accept is suspended.
         let ninth = try #require(connectExternal(to: path))

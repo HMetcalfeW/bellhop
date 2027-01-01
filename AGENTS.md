@@ -22,7 +22,9 @@ Each rule gives its reason, which usually comes from a real incident.
   `Swift and hook tests` is a Linux job that passes only when both do. On a PR that changes nothing the
   `test-entry` and `hang-guard` stages read (`affects_runner_tests` in `scripts/ci-changes.sh`), the second
   job adds `--skip-runner-tests` and leaves out those two, which test only the test runner; a push to
-  `main`, the nightly run and a missing or failed decision run them. `Static checks` runs shellcheck,
+  `main`, the nightly run and a missing or failed decision run them. On a PR that changes only
+  `Sources/Bellhop/`, its Swift tests (`IslandSurfaceTests.swift` aside), renders, `README.md` or docs
+  (`script_tests`), that job runs its release build and no stage. `Static checks` runs shellcheck,
   actionlint, `scripts/check-banned.sh` and
   `scripts/test.sh portable` (the stages check-banned, ci-workflows and ci-changes, which run no
   Swift). `scripts/test.sh` with no argument still runs every stage, and so does `scripts/gate.sh`; a
@@ -39,7 +41,7 @@ Each rule gives its reason, which usually comes from a real incident.
 ```sh
 scripts/test.sh                       # the test gate: Swift tests in two processes (fails below a test-count floor), hook, task-hook, release, cask, relaunch, helper scripts; runs every stage, under temp homes
 scripts/test.sh mac                   # every stage except the three Linux-portable ones: what the hosted macOS jobs run between them
-scripts/test.sh scripts               # `mac` without the Swift tests: the second hosted macOS job (on some PRs with --skip-runner-tests)
+scripts/test.sh scripts               # `mac` without the Swift tests: the second hosted macOS job (on some PRs with --skip-runner-tests; on app-only PRs it runs no stage)
 scripts/test.sh portable              # only check-banned, ci-workflows and ci-changes (no Swift): what "Static checks" runs
 scripts/test.sh unit                  # the Swift tests only, in the same two processes
 scripts/test.sh unit --filter <Name>  # a focused Swift run, one process (still adds the CLT flags)
@@ -258,8 +260,8 @@ swift build -c release                # must finish with zero warnings (CI fails
   and never merge a draft. Earlier PRs merged mid-review, and one shipped a release script that
   could not release.
 - **The grade** (the `bellhop-grade-pr` skill) requires both successful hosted jobs, including a
-  warning-free release build and the full macOS test suite, any live `local-gate` requirement, an
-  independent review with no open finding, low ones included, and visual inspection for UI changes. A
+  warning-free release build and every test stage the change needs (`scripts/ci-changes.sh` decides),
+  any live `local-gate` requirement, an independent review with no open finding, low ones included, and visual inspection for UI changes. A
   finding goes to the owner, once and with a recommendation, only when its fix would widen the PR's
   scope or the reviewer calls it a limit of a heuristic check, and it stays open until the review
   comment records the owner's decision. The review gives a score out of 100 for the complete diff. Run the

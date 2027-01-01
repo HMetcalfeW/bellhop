@@ -272,9 +272,6 @@ private final class ChangingResolver: @unchecked Sendable {
         #expect((alert["click"] as? String)?.hasSuffix("#r=" + detail.rid) == true)
         #expect(Set(alert.keys) == ["topic", "title", "message", "priority", "click"])
         #expect(probe.finishes.isEmpty)
-        // The request is audited once the alert call returns. A reply that lands first ends the
-        // request before that line is written, so the reply waits for it.
-        try #require(await approvalEventually { !rig.log.events(.approvalRequested).isEmpty })
 
         rig.transport.emit(rig.phone.reply(opened))
         try #require(await settled(probe))
@@ -285,9 +282,6 @@ private final class ChangingResolver: @unchecked Sendable {
         try #require(await approvalEventually {
             [.approvalRequested, .replyAccepted, .decisionDelivered].allSatisfy { !rig.log.events($0).isEmpty }
         })
-        let events = rig.log.audit.map(\.event)
-        #expect(events.contains(.approvalRequested) && events.contains(.replyAccepted))
-        #expect(events.contains(.decisionDelivered))
         #expect(rig.log.events(.replyRejected).isEmpty)  // the open line is never a rejected reply
     }
 

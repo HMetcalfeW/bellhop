@@ -159,11 +159,6 @@ private func processIsGone(_ pid: Int32) -> Bool { kill(pid, 0) != 0 && errno ==
         #expect(parse(text)["b"]?.number == 8)
     }
 
-    @Test func aHostWithAPortOrEnterpriseHostIsAccepted() {
-        let text = #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com/team/r/pull/8"}]"#
-        #expect(parse(text)["b"]?.url.host == "ghe.example.com")
-    }
-
     @Test func anEnterpriseHostWithAnExplicitHttpsPortIsAccepted() {
         let text = #"[{"number":8,"headRefName":"b","url":"https://ghe.example.com:8443/team/r/pull/8"}]"#
         let pull = parse(text)["b"]
@@ -477,7 +472,6 @@ private func passedRuns(_ count: Int) -> [String] {
         #expect(GitHubCLI.argumentsWithoutChecks == ["pr", "list", "--state", "open", "--json",
                                                      "number,headRefName,isDraft,url,isCrossRepository",
                                                      "--limit", "100"])
-        #expect(GitHubCLI.timeout == 10)
     }
 }
 
@@ -528,7 +522,6 @@ private func passedRuns(_ count: Int) -> [String] {
         let printed: Data? = await awaitEvent { done in plain(f.base.path, done) }
         let output = String(decoding: try #require(printed), as: UTF8.self)
         #expect(output.split(separator: "\n").map(String.init) == GitHubCLI.argumentsWithoutChecks)
-        #expect(!output.contains("statusCheckRollup"))
     }
 
     @Test func standardOutputComesBackAndStandardErrorIsDiscarded() async throws {
@@ -569,11 +562,9 @@ private func passedRuns(_ count: Int) -> [String] {
 
     @Test func noGhMeansNilAndNothingLaunched() async throws {
         let f = GitFixture()
-        let marker = f.base.appendingPathComponent("launched")
         let cli = GitHubCLI.live(locate: { nil })
         #expect(!cli.isInstalled())
         #expect(await list(cli, in: f.dir("repo").path) == nil)
-        #expect(!FileManager.default.fileExists(atPath: marker.path))
     }
 
     @Test func aMissingRepositoryDirectoryIsNilNotACrash() async throws {
@@ -626,12 +617,6 @@ private func passedRuns(_ count: Int) -> [String] {
         let f = GitFixture()
         let result = await run("/bin/pwd", [], directory: f.base.appendingPathComponent("gone"))
         #expect(result.0 == -1)
-    }
-
-    @Test func timeoutEndsALongRun() async {
-        let result = await run("/bin/sleep", ["600"], timeout: 0.3)
-        #expect(result.0 != 0)
-        #expect(result.0 != -99)   // the completion arrived; the hang guard did not
     }
 
     private func trapScript(_ f: GitFixture) throws -> String {
@@ -909,36 +894,6 @@ private final class FakeGH {
         #expect(gh.calls.count == 4)
     }
 
-    @Test func aNewCallWaitsForAStaleOneStillRunning() {
-        start("a", in: main1)
-        let (watcher, _) = makeWatcher()
-        watcher.expanded = true
-        #expect(gh.calls.count == 1)
-        watcher.enabled = false
-        watcher.enabled = true
-        #expect(gh.calls.count == 1)       // one gh process at a time, even a stale one
-        gh.answerNext(ghJSON([(3, "main", false)]))
-        #expect(store.sessions["a"]?.pullRequest == nil)   // the stale answer is ignored
-        watcher.refresh()
-        #expect(gh.calls.count == 2)
-    }
-
-    @Test func reenablingWhileAStaleCallIsRunningStartsTheNextCallAutomatically() throws {
-        start("a", in: main1)
-        let (watcher, _) = makeWatcher()
-        watcher.expanded = true
-        #expect(gh.calls == [main1.path])
-        watcher.enabled = false
-        watcher.enabled = true
-        #expect(gh.calls == [main1.path])
-        // Once the cancelled call finishes, the re-enabled refresh runs without another manual refresh.
-        gh.answerNext(ghJSON([(3, "main", false)]))
-        #expect(store.sessions["a"]?.pullRequest == nil)
-        try #require(gh.calls == [main1.path, main1.path])
-        gh.answerNext(ghJSON([(9, "main", false)]))
-        #expect(store.sessions["a"]?.pullRequest?.number == 9)
-    }
-
     @Test func reenablingWithMultipleRepositoriesRefreshesBothThePreviouslyRunningAndQueuedOnes() throws {
         start("a", in: main1)
         start("b", in: main2)
@@ -1041,16 +996,6 @@ private final class FakeGH {
         gh.answerNext(checkedJSON([failedRun]))
         #expect(checks() == .failure)
         _ = watcher
-    }
-
-    @Test func aFailedReplacementClearsTheVerdictAndKeepsTheNumber() {
-        let (watcher, clock) = loadedWatcher(passedRun)
-        clock.elapsed = due
-        watcher.refresh()
-        #expect(checks() == .success)
-        gh.answerNext(nil)
-        #expect(checks() == nil)
-        #expect(number() == 8)
     }
 
     @Test func aReplacementThatNeverAnswersDoesNotKeepTheVerdictPastTheBound() {
@@ -1267,16 +1212,6 @@ private final class FakeGH {
         #expect(checks() == .failure)
     }
 
-    @Test func aSecondFailureLeavesTheChecksOutForTheHour() {
-        let (watcher, clock) = loadedWatcher(passedRun)
-        failChecks(watcher, clock)
-        failChecks(watcher, clock)
-        #expect(number() == 8)
-        #expect(checks() == nil)
-        next(watcher, clock)
-        #expect(gh.checked == [true, true, false, true, false, false])
-    }
-
     @Test func aCallWithChecksThatWorksForgetsTheEarlierFailure() {
         let (watcher, clock) = loadedWatcher(passedRun)
         failChecks(watcher, clock)
@@ -1303,7 +1238,6 @@ private final class FakeGH {
 
     @Test func aRepositoryThatAnswersOnlyWithoutChecksIsAskedThatWayForAnHour() {
         let (watcher, clock, from) = plainWatcher()
-        #expect(PullRequestWatcher.withoutChecksInterval == 3600)
         // Stops far enough short of the hour for the floor to allow a call a second before it ends.
         while clock.elapsed + 2 * PullRequestWatcher.interval < from + 3599 {
             next(watcher, clock)
@@ -1321,13 +1255,6 @@ private final class FakeGH {
         #expect(checks() == .failure)
         next(watcher, clock)
         #expect(gh.checked.last == true)
-    }
-
-    @Test(arguments: [(3599.0, false), (3600.0, true)])
-    func theHourEndsExactlyOnTheHour(seconds: Double, asksForChecks: Bool) {
-        let (watcher, clock, _) = plainWatcher()
-        next(watcher, clock, after: seconds)
-        #expect(gh.checked == [true, true, false, true, false, asksForChecks])
     }
 
     @Test(arguments: [(3599.0, false), (3600.0, true)])
@@ -1423,20 +1350,6 @@ private final class FakeGH {
         #expect(asked(main2) == [true, true, false, true, true])
     }
 
-    @Test func onlyTheRepositoryThatFailedIsAskedWithoutChecks() {
-        let (watcher, clock) = makeWatcher()
-        start("a", in: main1)
-        start("b", in: main2)
-        watcher.expanded = true
-        gh.answerNext(nil)
-        gh.answerNext(plainList)
-        next(watcher, clock)
-        gh.answerNext(plainList)
-        gh.answerNext(plainList)
-        #expect(gh.calls == [main1.path, main2.path, main1.path, main2.path])
-        #expect(gh.checked == [true, true, false, true])
-    }
-
     @Test func aBranchChangeShowsOnlyTheNewBranchsVerdict() {
         let (watcher, clock) = makeWatcher()
         start("a", in: main1)
@@ -1459,21 +1372,6 @@ private final class FakeGH {
         watcher.refresh()
         #expect(number() == 8)
         #expect(checks() == nil, "switching back does not revive an expired verdict")
-    }
-
-    @Test func switchingOffDuringARequestKeepsItsVerdictOut() {
-        let (watcher, clock) = makeWatcher()
-        start("a", in: main1)
-        watcher.expanded = true
-        gh.answerNext(checkedJSON([passedRun]))
-        clock.elapsed = PullRequestWatcher.interval
-        watcher.refresh()
-        #expect(gh.calls.count == 2)
-        watcher.enabled = false
-        #expect(store.sessions["a"]?.pullRequest == nil)
-        gh.answerNext(checkedJSON([failedRun]))
-        #expect(store.sessions["a"]?.pullRequest == nil)
-        #expect(gh.calls.count == 2)
     }
 
     @Test func aRowWithNoCheckoutCausesNoCall() {

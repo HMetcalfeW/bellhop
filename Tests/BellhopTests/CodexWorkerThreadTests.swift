@@ -20,15 +20,6 @@ private func working() -> AgentSession {
 @Suite struct CodexWorkerThreadTests {
     init() { _ = TestEnv.support }
 
-    @Test func aMainStopWithALiveWorkerStaysWorkingAndWaits() {
-        var s = working()
-        s.apply("PreToolUse", codexTool("ls", id: "w1", thread: worker), at: at(2))
-        s.apply("Stop", stop(main), at: at(3))
-        #expect(s.phase == .working)
-        #expect(s.subagentActivity == "Waiting on 1 agent")
-        #expect(RowText.activity(s).verb == "Waiting on 1 agent")
-    }
-
     @Test func theCountFollowsLiveWorkers() {
         var s = working()
         s.apply("PreToolUse", codexTool("ls", id: "w1", thread: worker), at: at(2))

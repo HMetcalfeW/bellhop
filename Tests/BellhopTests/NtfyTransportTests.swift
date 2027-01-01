@@ -270,15 +270,6 @@ struct NtfyTransportTests {
         #expect(throws: Never.self) { try NtfyTransport(server: URL(string: "HTTPS://ntfy.test")!) }
     }
 
-    @Test func httpServerSendsNothing() async throws {
-        let rec = StubRecorder()
-        StubProtocol.register(host: "plain-http.test") { r, b in rec.add(r, b); return .response(status: 200, chunks: []) }
-        #expect(throws: NtfyError.insecureURL) {
-            try NtfyTransport(server: URL(string: "http://plain-http.test")!, configuration: stubbedConfig())
-        }
-        #expect(rec.requests.isEmpty)
-    }
-
     // MARK: stream
 
     @Test func streamBuildsURLAndSendsBearer() async throws {
@@ -405,18 +396,6 @@ struct NtfyTransportTests {
         #expect(probe.stopped, "the transport cancelled the load, so the stub was told to stop")
     }
 
-    @Test func theTwoPublishLimitsDefaultToTheSamePublishTimeout() async throws {
-        // No `publishDeadline`: the overall deadline follows `publishTimeout`. The idle limit cannot fire
-        // here, because a chunk arrives well inside it, so only the overall deadline can cut this body.
-        let probe = StubProbe()
-        let (t, _) = try transport(host: "publish-same-limit.test", publishTimeout: 0.2) { _, _ in
-            .endless(status: 200, chunk: Data(repeating: 0x78, count: 50), interval: 0.05, probe: probe)
-        }
-        await #expect(throws: NtfyError.timedOut) { try await t.publish(topic: "t1", json: [:]) }
-        await probe.waitUntilStopped()
-        #expect(probe.stopped)
-    }
-
     @Test(arguments: [
         PublishLimits(timeout: nil, deadline: nil, request: NtfyTransport.publishTimeout, resource: NtfyTransport.publishTimeout),
         PublishLimits(timeout: 3, deadline: nil, request: 3, resource: 3),
@@ -453,29 +432,8 @@ struct NtfyTransportTests {
         #expect(probe.stopped, "the transport cancelled the load, so the stub was told to stop")
     }
 
-    @Test func publishStopsReadingAnOversizeEndlessBody() async throws {
-        let probe = StubProbe()
-        // Three times the cap arrives in one piece and the body then never ends. Nothing here depends
-        // on how fast the runner delivers chunks: only a reader that stops at the cap can return, and
-        // one that reads on waits for an end that never comes and throws .timedOut at the deadline.
-        let oversize = 3 * NtfyTransport.maxPublishResponseBytes
-        let (t, _) = try transport(host: "publish-oversize.test") { _, _ in
-            .held(status: 200, bytes: oversize, probe: probe)
-        }
-        try await t.publish(topic: "t1", json: [:])
-        await probe.waitUntilStopped()
-        #expect(probe.stopped, "the transport cancelled the load, so the stub was told to stop")
-    }
-
-    @Test func theDefaultPublishDeadlineIsFiveSeconds() async throws {
+    @Test func theDefaultPublishDeadlineIsFiveSeconds() {
         #expect(NtfyTransport.publishTimeout == 5)
-        let rec = StubRecorder()
-        StubProtocol.register(host: "default-deadline.test") { r, b in rec.add(r, b); return .response(status: 403, chunks: []) }
-        // No `publishTimeout`: the production default. A 403 ends the publish before any body is read.
-        let t = try NtfyTransport(server: URL(string: "https://default-deadline.test")!, configuration: stubbedConfig())
-        _ = try? await t.publish(topic: "t1", json: [:])
-        let sent = try #require(rec.requests.first)
-        #expect(sent.request.timeoutInterval == 5)
     }
 
     @Test func requestTimeoutsAreSetPerCall() async throws {

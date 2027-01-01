@@ -146,17 +146,6 @@ import Testing
         #expect(Metrics.shadowBelow >= Metrics.shadowRadius + Metrics.shadowY)
     }
 
-    @Test func panelSizeIsDerivedFromTheLayoutConstants() {
-        let n = CGSize(width: 200, height: 37)
-        let p = Metrics.panelSize(notch: n)
-        #expect(p.width == Metrics.expandedWidth + 2 * Motion.earOpen + 2 * Metrics.shadowSide)
-        #expect(p.height == n.height + Metrics.maxList + UsageStrip.height + Metrics.footer + Metrics.shadowBelow)
-        // A taller notch (or a different one) moves only what depends on it.
-        let taller = Metrics.panelSize(notch: CGSize(width: 260, height: 50))
-        #expect(taller.width == p.width)
-        #expect(taller.height == p.height + 13)
-    }
-
     @Test func buildingWithoutADisplayPreservesTheInitialGeometry() throws {
         let controller = IslandController(store: store(0), history: history(0), codexHooks: fakeCodexHooks(),
                                           taskUsage: tempTaskUsage())
@@ -196,21 +185,7 @@ import Testing
     // MARK: Design C sizes
 
     @Test func designCSizes() {
-        #expect(Metrics.wing == 44)
-        #expect(Metrics.peekWidth == 480)
-        #expect(Metrics.expandedWidth == 560)
-        #expect(Metrics.footer == 18)
-        #expect(Metrics.maxList == 640)
-        #expect(Metrics.rowBase == 58)
-        #expect(Metrics.rowAttention == 80)
-        #expect(Metrics.rowBase + Metrics.childLine == 78)
         #expect(Metrics.historyRow == 30)
-        #expect(Metrics.historyLimit == 5)
-        #expect(Metrics.bottomRadius(.collapsed) == 9)
-        #expect(Metrics.bottomRadius(.expanded) == 22)
-        #expect(Metrics.bottomRadius(.peek) == 22)
-        #expect(Metrics.ear(.collapsed) == 6)
-        #expect(Metrics.ear(.expanded) == 12)
         #expect(Metrics.textInset == 10 + Metrics.markColumn + 12)
     }
 

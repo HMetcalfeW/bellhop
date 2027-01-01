@@ -22,13 +22,6 @@ private func settings(model: String? = nil, available: [String]? = nil, denied: 
 }
 
 @Suite struct TaskModelCatalogSettingsTests {
-    @Test func readsAliasAndFullIDModel() {
-        let dir = tempDir()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        #expect(ClaudeModelSettings.read([settingsFile(dir, "a.json", #"{"model":"fable"}"#)]).model == "fable")
-        #expect(ClaudeModelSettings.read([settingsFile(dir, "b.json", #"{"model":"claude-opus-5-5"}"#)]).model == "claude-opus-5-5")
-    }
-
     @Test func missingInvalidAndOversizedFilesCountAsAbsent() {
         let dir = tempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

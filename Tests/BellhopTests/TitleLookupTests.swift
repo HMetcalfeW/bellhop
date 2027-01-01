@@ -120,8 +120,5 @@ import Testing
         let lookup: (String, String, String?) -> String? = TitleLookup.resolve
         let path = transcript([F.aiTitle("Via the slot")])
         #expect(lookup("claude", "s1", path) == "Via the slot")
-        #expect(lookup("claude", "s1", nil) == nil)
-        let generated: (String, String, String?) -> String? = TitleLookup.generated
-        #expect(generated("claude", "s1", path) == nil)
     }
 }

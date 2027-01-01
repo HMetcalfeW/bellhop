@@ -1158,8 +1158,6 @@ enum Jumper {
 
     static func codexBinary(extensions: URL) -> URL? { CodexLocator.bundled(in: extensions) }
 
-    static func versionLess(_ a: String, _ b: String) -> Bool { CodexLocator.versionLess(a, b) }
-
     // MARK: AppleScript
 
     static func terminalScript(_ tty: String, allowAppOnlyFallback: Bool = true) -> String {

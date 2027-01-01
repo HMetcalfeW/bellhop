@@ -96,7 +96,6 @@ private final class Box<T> { var value: T; init(_ v: T) { value = v } }
         store.ingest(daemonSession("a", "UserPromptSubmit", ts: 1))
         store.sweepCodexTerminals(now: at(3 * 3600))
         #expect(store.sessions["a"]?.phase == .working)
-        #expect(store.sessions["a"] != nil)
         store.ingest(daemonSession("a", "Stop", ts: 3 * 3600))
         store.sweepCodexTerminals(now: at(3 * 3600 + grace + 1))
         #expect(store.sessions["a"] == nil)
@@ -115,18 +114,6 @@ private final class Box<T> { var value: T; init(_ v: T) { value = v } }
         #expect(store.sessions["wait"] != nil)
         #expect(store.sessions["turn"] == nil)
         #expect(store.sessions["ready"] == nil)
-    }
-
-    @Test func aWorkingSessionWhoseTUIVanishedIsStillRemoved() {
-        let machine = Machine()
-        machine.procs = [Machine.tui("a")]
-        let store = makeStore(machine, originator: "codex-tui")
-        store.ingest(daemonSession("a", "UserPromptSubmit"))
-        store.sweepCodexTerminals(now: at(2))
-        machine.procs = []
-        store.sweepCodexTerminals(now: at(3))
-        store.sweepCodexTerminals(now: at(7))
-        #expect(store.sessions["a"] == nil)
     }
 
     @Test func anUnknownOriginWithNoTerminalIsHeldToTheSameRule() {

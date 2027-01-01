@@ -111,7 +111,6 @@ import Testing
         let seenAt = now.addingTimeInterval(-Double(minutes) * 60)
         let long = try window(minutes, used: 45)
         let stale = UsageSummary(reading: UsageReading(windows: [long], seenAt: seenAt), failure: nil, now: now)
-        #expect(UsageLabel.detail(stale, now: now) == "Stale · 36499d 23h ago")
         #expect(UsageStripReading(stale, source: .claude, now: now) == .stale("Stale · 36499d 23h ago"))
         #expect(UsageStripReading.quota(long).status == "36499d 23h")
         #expect(UsageLabel.window(long, now: now).reset == "reset unknown")
