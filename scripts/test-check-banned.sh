@@ -15,13 +15,34 @@ done
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK="$HERE/check-banned.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-check-banned-tests.XXXXXXXX")"
-# Checks still running after an early exit write here, so they end before it goes. Each leads a process group,
-# so the command it is waiting for ends with it. A second Ctrl-C must not cut this short.
+# Checks still running after an early exit write here, so they end before it goes. Each leads a process group, so
+# the command it is waiting for ends with it. TERM is sent again because one sent just after a check starts can
+# be lost, and KILL after 5 s ends a check that ignores it.
 # shellcheck disable=SC2329  # invoked through the EXIT trap
+stop_checks() {
+  local checks still targets pid try
+  checks="$(jobs -p)"
+  for ((try = 0; try <= 50; try++)); do
+    still="" targets=""
+    for pid in $checks; do
+      if kill -0 -- "-$pid" 2>/dev/null; then
+        still="$still $pid" targets="$targets -$pid"
+      elif grep -qx "$pid" <<<"$(jobs -pr)"; then  # started, and not leading its group yet
+        still="$still $pid" targets="$targets $pid"
+      fi
+    done
+    [ -n "$still" ] || return 0
+    checks="$still"
+    # shellcheck disable=SC2086  # a list of pids
+    if [ "$try" -eq 50 ]; then kill -KILL -- $targets 2>/dev/null || true
+    elif [ $((try % 10)) -eq 0 ]; then kill -TERM -- $targets 2>/dev/null || true; fi
+    sleep 0.1
+  done
+}
+# shellcheck disable=SC2329
 cleanup() {
-  local pid
-  trap '' HUP INT TERM
-  for pid in $(jobs -p); do kill -- "-$pid" 2>/dev/null || true; done
+  trap '' HUP INT TERM  # a second Ctrl-C must not cut this short
+  stop_checks
   wait
   rm -rf "$TMP"
 }
@@ -60,16 +81,15 @@ run_check() {
   local dir="$1" out="$2" sh loc rc first="" i
   local pids=() names=()
   # The combinations only read the repo, so they run at the same time, each with its own output file and, for
-  # cleanup, its own process group.
-  set -m
+  # cleanup, its own process group. perl makes the group, because `set -m` now and then fails to on macOS.
   for sh in "${SHELLS[@]}"; do
     for loc in "${LOCALES[@]}"; do
-      LC_ALL="$loc" "$sh" "${CHECK_SCRIPT:-$CHECK}" ${dir:+"$dir"} >"$out.${#pids[@]}" 2>&1 </dev/null &
+      LC_ALL="$loc" perl -e 'setpgrp(0, 0); exec { $ARGV[0] } @ARGV or die "exec: $!"' \
+        "$sh" "${CHECK_SCRIPT:-$CHECK}" ${dir:+"$dir"} >"$out.${#pids[@]}" 2>&1 &
       pids+=("$!")
       names+=("$sh with LC_ALL=$loc")
     done
   done
-  set +m
   for ((i = 0; i < ${#pids[@]}; i++)); do
     rc=0
     wait "${pids[i]}" || rc=$?
@@ -101,34 +121,63 @@ for sh in "${SHELLS[@]}"; do
   done
 done
 
-# Ctrl-C stops checks that are still running. This script runs itself, in a process group of its own as a
-# terminal would, with a check that waits for a command that sleeps and then leaves a file. perl restores an
-# INT that the caller ignored.
+# Ctrl-C stops checks that are still running. This script runs itself with a check that does not end, in a process
+# group of its own, as a terminal would. perl restores an INT that the caller ignored.
 if [ -z "${CHECK_SCRIPT:-}" ]; then
-  mkdir "$TMP/stuck" "$TMP/stuck-tmp"
-  # shellcheck disable=SC2016  # the fake expands these, not this script
-  printf '%s\n' 'perl -e '"'"'open(F, ">", "$ENV{STUCK}/started.$$"); sleep 60; open(F, ">", "$ENV{STUCK}/ran-on")'"'" \
-    'exit 0' >"$TMP/stuck.sh"
-  set -m
-  STUCK="$TMP/stuck" CHECK_SCRIPT="$TMP/stuck.sh" TMPDIR="$TMP/stuck-tmp" \
-    perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die' "$BASH" "$HERE/test-check-banned.sh" >/dev/null 2>&1 &
-  stuck=$!
-  set +m
-  until [ "$(find "$TMP/stuck" -name 'started.*' | wc -l)" -eq $((${#SHELLS[@]} * ${#LOCALES[@]})) ] \
-    || ! kill -0 "$stuck" 2>/dev/null; do sleep 0.1; done
-  kill -INT -- "-$stuck" 2>/dev/null || true
+  combinations=$((${#SHELLS[@]} * ${#LOCALES[@]}))
+  # start_stuck NAME: the check is NAME.sh. Returns once every combination has left a started.PID file.
+  start_stuck() {
+    mkdir "$TMP/$1" "$TMP/$1-tmp"
+    set -m
+    STUCK="$TMP/$1" CHECK_SCRIPT="$TMP/$1.sh" TMPDIR="$TMP/$1-tmp" \
+      perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die' "$BASH" "$HERE/test-check-banned.sh" >/dev/null 2>&1 &
+    stuck=$!
+    set +m
+    await_files "$TMP/$1/started.*"
+  }
+  await_files() { # GLOB: until every combination has made its file, or the script has ended
+    until [ "$(compgen -G "$1" | wc -l)" -eq "$combinations" ] || ! kill -0 "$stuck" 2>/dev/null; do sleep 0.1; done
+  }
+  interrupt() { kill -INT -- "-$stuck" 2>/dev/null || true; }
+
+  # The check waits for a command that ignores TERM and, if nothing stops it, leaves a file.
+  cat >"$TMP/stuck.sh" <<'EOF'
+perl -e '$SIG{TERM} = "IGNORE"; open(F, ">", "$ENV{STUCK}/started.$$"); sleep 60; open(F, ">", "$ENV{STUCK}/ran-on")'
+exit 0
+EOF
+  start_stuck stuck
+  interrupt
   rc=0
   wait "$stuck" || rc=$?
   left="$(ls "$TMP/stuck-tmp")"
-  # A command that was not stopped ends by itself and leaves its file.
   for file in "$TMP/stuck"/started.*; do
     while kill -0 "${file##*.}" 2>/dev/null; do sleep 0.1; done
   done
   # 130, or 129 from bash 3.2 when the signal ends its `wait`.
-  if [ "$rc" -gt 128 ] && [ ! -e "$TMP/stuck/ran-on" ] && [ -z "$left" ] && ! kill -0 -- "-$stuck" 2>/dev/null; then
+  if [ "$rc" -gt 128 ] && [ ! -e "$TMP/stuck/ran-on" ] && [ -z "$left" ]; then
     PASS=$((PASS + 1)); echo "ok   - Ctrl-C stops the checks that are running"
   else
     FAIL=$((FAIL + 1)); echo "FAIL - Ctrl-C did not stop the running checks (exit $rc, left '$left')"
+  fi
+
+  # The check takes its time to stop, and a second Ctrl-C comes meanwhile.
+  cat >"$TMP/slow.sh" <<'EOF'
+trap ': >"$STUCK/stopping.$$"; until [ -e "$STUCK/go" ]; do sleep 0.1; done; exit 1' TERM
+: >"$STUCK/started.$$"
+while :; do sleep 0.1; done
+EOF
+  start_stuck slow
+  interrupt
+  await_files "$TMP/slow/stopping.*"
+  interrupt
+  : >"$TMP/slow/go"
+  wait "$stuck" || true
+  stopping="$(compgen -G "$TMP/slow/stopping.*" | wc -l)"
+  left="$(ls "$TMP/slow-tmp")"
+  if [ "$stopping" -eq "$combinations" ] && [ -z "$left" ]; then
+    PASS=$((PASS + 1)); echo "ok   - a second Ctrl-C does not cut the cleanup short"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL - a second Ctrl-C cut the cleanup short ($stopping checks told to stop, left '$left')"
   fi
 fi
 
