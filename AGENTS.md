@@ -18,7 +18,7 @@ Each rule gives its reason, which usually comes from a real incident.
   dependency, framework, system tool or external service updates it in the same PR.
 - CI runs `Swift and hook tests` and `Static checks` on every PR to `main`. Two macOS jobs split
   `scripts/test.sh mac` (every stage except the three Linux-portable ones) between them: `Swift tests`
-  (`unit`) and `Hook, script and release checks` (the zero-warning release build, then `scripts`).
+  (`unit`) and `Hook, script and release checks` (`scripts`, with the zero-warning release build beside it).
   `Swift and hook tests` is a Linux job that passes only when both do. On a PR that changes nothing the
   `test-entry` and `hang-guard` stages read (`affects_runner_tests` in `scripts/ci-changes.sh`), the second
   job adds `--skip-runner-tests` and leaves out those two, which test only the test runner; a push to
