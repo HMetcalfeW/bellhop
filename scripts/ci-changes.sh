@@ -34,7 +34,7 @@ affects_runner_tests() { # PATH
   case "$1" in
     scripts/test.sh|scripts/hang-guard.sh|scripts/blocking-test-suites.txt|scripts/test-*) return 0 ;;
     scripts/ci-changes.sh|.github/workflows/*) return 0 ;;
-    Tests/BellhopTests/IslandSurfaceTests.swift) return 0 ;;
+    Tests/BellhopTests/IslandSurfaceTests.swift|Tests/TestOrphanGuard/*) return 0 ;;
     # Another spelling of a path, or several in one, could hide any of the above.
     /*|./*|'"'*|*$'\n'*|../*|*/../*) return 0 ;;
   esac

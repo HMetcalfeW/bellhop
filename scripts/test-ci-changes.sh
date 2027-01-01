@@ -93,6 +93,7 @@ expect true "a leading ./" ./docs/TODO.md
 # What test-test-entry.sh and test-hang-guard.sh read: each of these runs their stages, wherever it sits
 # in the list. A test script that does not exist yet counts, because it has to be wired into test.sh.
 for read_path in scripts/test.sh scripts/hang-guard.sh scripts/blocking-test-suites.txt scripts/ci-changes.sh \
+  Tests/TestOrphanGuard/TestOrphanGuard.c Tests/TestOrphanGuard/include/TestOrphanGuard.h \
   scripts/test-test-entry.sh scripts/test-hang-guard.sh scripts/test-ci-changes.sh scripts/test-ci-workflows.sh \
   scripts/test-hook.sh scripts/test-task-hook.py scripts/test-not-written-yet.sh \
   .github/workflows/macos-tests.yml .github/workflows/lint.yml .github/workflows/release.yml \
@@ -173,10 +174,12 @@ test-hook.sh: claude_pr pr-mention "$PR_LINK" "$(record 42 created)" "rg 'gh pr 
 test-hook.sh: check "models/rules: no file under Sources names auth.json" bash -c "! grep -rq 'auth\\.json' Sources"
 test-hook.sh: check "harness-config/rules: no source file names auth.json" bash -c "! grep -rq 'auth\\.json' Sources"
 test.sh: root = Path("Tests/BellhopTests")
+test-hang-guard.sh: guard_source=Tests/TestOrphanGuard
 KNOWN
 app_reads() {
   local f name
-  for f in "$1"/*.sh "$1"/*.py "$1"/*.swift; do
+  for f in "$1"/*; do
+    [ -f "$f" ] || continue
     name="${f##*/}"
     case "$name" in
       check-banned.sh|ci-changes.sh|test-check-banned.sh|test-ci-changes.sh|test-ci-workflows.sh) continue ;;
@@ -215,6 +218,8 @@ while IFS='|' read -r script line; do
   else bad "the tripwire misses $script reading: $line"; fi
 done <<'PLANTED'
 test-relaunch.sh|cat Sources/Bellhop/App.swift
+test-linked-fakes.bash|cat Sources/Bellhop/App.swift
+test-fake-runner|cat Sources/Bellhop/App.swift
 test-build.sh|grep -rq 'Island' Sources
 test-gate.sh|cp -R Tests "$dir/tests"
 test-worktree.sh|cp "$SRC/Sources/Bellhop/Theme.swift" "$dir/"

@@ -1680,7 +1680,8 @@ check "dependabot watches github-actions weekly" bash -c "grep -q 'package-ecosy
 # The lint job shellchecks every script, with no exemptions, and that step is run for real when the
 # installed shellcheck is the version the job pins (another version may report different warnings).
 extract_run "$LINT" "shellcheck" > "$TMP/lint-shellcheck.sh"
-check "lint shellcheck step checks every scripts/*.sh at severity warning" grep -qx 'shellcheck --severity=warning scripts/\*\.sh' "$TMP/lint-shellcheck.sh"
+check "lint shellcheck step checks every scripts/*.sh and the linked fakes at severity warning" \
+  grep -qxF 'shellcheck --severity=warning scripts/*.sh scripts/test-linked-fakes.bash scripts/test-fake-runner' "$TMP/lint-shellcheck.sh"
 check_not "lint shellcheck step exempts no script" grep -Eq 'continue|test-hook|exclude|--exclude|disable' "$TMP/lint-shellcheck.sh"
 pinned="$(sed -n 's/^ *SHELLCHECK_VERSION: //p' "$LINT")"
 have=""
