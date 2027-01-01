@@ -70,17 +70,24 @@ run_check() {
   return "$first"
 }
 
-# A combination that disagrees with the first must be reported, whichever one it is.
-if [ -n "$utf8_locale" ]; then
-  # shellcheck disable=SC2016  # the fake expands it, not this script
-  echo '[ "$LC_ALL" = C ]' >"$TMP/disagree.sh"
-  report="$(CHECK_SCRIPT="$TMP/disagree.sh"; run_check "" "$TMP/out.disagree")" || true
-  if [ "$(grep -c "^FAIL - the real tree: exit 1 under .* with LC_ALL=$utf8_locale, but 0 under" <<<"$report")" -eq "${#SHELLS[@]}" ]; then
-    PASS=$((PASS + 1)); echo "ok   - a combination that disagrees is reported, once per bash"
-  else
-    FAIL=$((FAIL + 1)); echo "FAIL - a combination that disagrees was not reported: $report"
-  fi
-fi
+# Each combination in turn disagrees with the first: it must be named, and the output kept is the first one's.
+# shellcheck disable=SC2016  # the fake expands these, not this script
+echo 'me="$BASH_VERSION $LC_ALL"; echo "$me"; [ "$me" != "$DISAGREES" ]' >"$TMP/disagree.sh"
+first_one=""
+for sh in "${SHELLS[@]}"; do
+  for loc in "${LOCALES[@]}"; do
+    # shellcheck disable=SC2016
+    this_one="$("$sh" -c 'echo "$BASH_VERSION"') $loc"
+    if [ -z "$first_one" ]; then first_one="$this_one"; continue; fi
+    report="$(export DISAGREES="$this_one"; CHECK_SCRIPT="$TMP/disagree.sh"; run_check "" "$TMP/out.disagree")" || true
+    if [ "$report" = "FAIL - the real tree: exit 1 under $sh with LC_ALL=$loc, but 0 under the first combination" ] \
+      && [ "$(cat "$TMP/out.disagree")" = "$first_one" ]; then
+      PASS=$((PASS + 1)); echo "ok   - a disagreement under bash $this_one is reported"
+    else
+      FAIL=$((FAIL + 1)); echo "FAIL - a disagreement under bash $this_one: report '$report', output '$(cat "$TMP/out.disagree")'"
+    fi
+  done
+done
 
 # The signal check (d) needs the one file that may signal, and every pinned file with its pinned lines:
 # a missing file or line is a stale pin. Each baseline repo holds them, as the real tree does.
