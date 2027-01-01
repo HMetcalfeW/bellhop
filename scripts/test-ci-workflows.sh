@@ -586,9 +586,10 @@ fi
 # ---- macos-tests.yml ----
 parts_job="$(job_block "$MACOS" parts)"
 gate_job="$(job_block "$MACOS" test | grep -v '^ *#')"
-check "the parts job runs on macos-26" grep -qx '    runs-on: macos-26' <<<"$parts_job"
+check "the parts job takes its runner from the matrix" grep -qxF '    runs-on: ${{ matrix.runner }}' <<<"$parts_job"
 check "the parts job timeout is 60 minutes" grep -qx '    timeout-minutes: 60' <<<"$parts_job"
-check "only the parts job uses macOS runners" test "$(grep -c 'runs-on: macos' "$MACOS")" -eq 1
+check "only the parts job uses macOS runners" \
+  test "$(grep '^    runs-on:' "$MACOS" | grep -vxc '    runs-on: ubuntu-latest')" -eq 1
 check "triggers include push and the nightly schedule" \
   bash -c "grep -q '^  push:' '$MACOS' && grep -q '^  schedule:' '$MACOS' && grep -Eq 'cron: \"[0-9*/, -]+ [0-9*/, -]+ [*] [*] [*]\"' '$MACOS'"
 check "scheduled runs get their own concurrency group" grep -Fq "github.event_name == 'schedule' && 'nightly'" "$MACOS"
@@ -763,6 +764,46 @@ matrix_entries="$(awk '
   /^            minutes: / { sub(/^            minutes: /, ""); print group "|" name "|" $0 }
 ' <<<"$parts_job")"
 matrix_groups="$(cut -d'|' -f1 <<<"$matrix_entries" | sort | tr '\n' ' ')"
+# runner_is PARTS_JOB GROUP EVENT LABEL: the group's one 'runner:' line, a label or an expression, gives LABEL.
+runner_is() {
+  local value expr
+  value="$(awk -v want="$2" '
+    /^          - group: / { group = $3 }
+    group == want && /^            runner: / { sub(/^            runner: /, ""); print }
+  ' <<<"$1")"
+  [ -n "$value" ] && [ "$(grep -c . <<<"$value")" -eq 1 ] || return 1
+  expr="$(sed -n 's/^\${{ \(.*\) }}$/\1/p' <<<"$value")"
+  [ -n "$expr" ] || expr="'$value'"
+  [ "$(gha_if "($expr) == '$4'" 0 0 "github.event_name=$3" 2>/dev/null)" = 1 ]
+}
+# runners_right PARTS_JOB: only the nightly run moves 'scripts' off the Intel pool, so that the arm64 release
+# and hook still run somewhere.
+runners_right() {
+  local group event label
+  while IFS='|' read -r group event label; do
+    runner_is "$1" "$group" "$event" "$label" || return 1
+  done <<'TABLE'
+unit|pull_request|macos-26
+unit|push|macos-26
+unit|schedule|macos-26
+unit|workflow_dispatch|macos-26
+scripts|pull_request|macos-26-intel
+scripts|push|macos-26-intel
+scripts|schedule|macos-26
+scripts|workflow_dispatch|macos-26-intel
+TABLE
+}
+check "'unit' runs on macos-26 on every event, and 'scripts' on macos-26 on schedule and macos-26-intel otherwise" \
+  runners_right "$parts_job"
+runner_line='^\(            runner: \${{ .*\)'
+check_not "swapping the two labels of the runner expression is caught" runners_right \
+  "$(sed "/$runner_line/ { s/'macos-26'/'SWAP'/; s/'macos-26-intel'/'macos-26'/; s/'SWAP'/'macos-26-intel'/; }" <<<"$parts_job")"
+check_not "a runner expression without the schedule case is caught" runners_right \
+  "$(sed "/$runner_line/ s/github\.event_name == 'schedule' && 'macos-26' || //" <<<"$parts_job")"
+check_not "a third label for the other events is caught" runners_right \
+  "$(sed "/$runner_line/ s/'macos-26-intel'/'macos-15-intel'/" <<<"$parts_job")"
+check_not "a third label for the nightly run is caught" runners_right \
+  "$(sed "/$runner_line/ s/'macos-26'/'macos-15'/" <<<"$parts_job")"
 if [ "$matrix_groups" = "scripts unit " ]; then ok "the matrix has exactly the groups unit and scripts, once each"; else bad "matrix groups are: $matrix_groups"; fi
 check "the matrix has the two job names" test "$(cut -d'|' -f1,2 <<<"$matrix_entries")" = \
   $'unit|Swift tests\nscripts|Hook, script and release checks'
@@ -896,9 +937,10 @@ check "Decide: a failing ci-changes.sh fails the step with no output, so the sui
 
 
 step_if() { sed -n 's/^        if: //p' <<<"$1" | sed 's/^\${{ \(.*\) }}$/\1/'; }
+start_if="$(step_if "$(step_block "$MACOS" "Start the release build")")"
 release_if="$(step_if "$(step_block "$MACOS" "Release build has no warnings")")"
 tests_if="$(step_if "$(step_block "$MACOS" "Run tests")")"
-for mac_step in "Run tests" "Release build has no warnings"; do
+for mac_step in "Start the release build" "Run tests" "Release build has no warnings"; do
   check_not "'$mac_step' cannot ignore failures" \
     grep -Eq '^        continue-on-error:|\|\| *true' <<<"$(step_block "$MACOS" "$mac_step")"
 done
@@ -908,14 +950,36 @@ step_runs() {
   gha_if "$1" "$2" "$3" "matrix.group=$4" "steps.checkout.outcome=$5" "github.event_name=${6-pull_request}" \
     "needs.changes.result=${7-success}" "needs.changes.outputs.script_tests=${8-true}"
 }
-check "the release build runs in the scripts part" test "$(step_runs "$release_if" 0 0 scripts success)" = 1
-check "the release build does not run in the unit part" test "$(step_runs "$release_if" 0 0 unit success)" = 0
+# cancelled|earlier step failed|group|expected|description
+while IFS='|' read -r x f group want desc; do
+  got="$(step_runs "$start_if" "$x" "$f" "$group" success 2>&1)" || got="error: $got"
+  if [ "$got" = "$want" ]; then ok "'Start the release build' $desc"; else bad "'Start the release build' $desc (wanted $want, got: $got)"; fi
+done <<'TABLE'
+0|0|scripts|1|runs in the scripts part
+0|0|unit|0|does not run in the unit part
+1|0|scripts|0|does not run in a cancelled run
+0|1|scripts|0|does not run after a failed step
+TABLE
+# cancelled|earlier step failed|group|checkout|start step|expected|description
+while IFS='|' read -r x f group checkout start want desc; do
+  got="$(gha_if "$release_if" "$x" "$f" "matrix.group=$group" "steps.checkout.outcome=$checkout" "steps.release.outcome=$start" 2>&1)" || got="error: $got"
+  if [ "$got" = "$want" ]; then ok "the release build's verdict $desc"; else bad "the release build's verdict $desc (wanted $want, got: $got)"; fi
+done <<'TABLE'
+0|0|scripts|success|success|1|is given after passing stages
+0|1|scripts|success|success|1|is given after failed stages
+0|0|unit|success|skipped|0|is not asked for in the unit part
+0|1|unit|success|skipped|0|is not asked for after failed Swift tests
+0|1|scripts|success|failure|0|is not asked for when the build did not start
+0|1|scripts|failure|skipped|0|is not asked for without a checkout
+1|0|scripts|success|success|0|is not asked for in a cancelled run
+1|1|scripts|success|success|0|is not asked for in a cancelled run with a failed step
+TABLE
 for group in unit scripts; do
   check "'Run tests' runs in the $group part" test "$(step_runs "$tests_if" 0 0 "$group" success)" = 1
   check "'Run tests' does not run in a cancelled $group part" test "$(step_runs "$tests_if" 1 0 "$group" success)" = 0
   check "'Run tests' does not run in the $group part without a checkout" test "$(step_runs "$tests_if" 0 1 "$group" skipped)" = 0
 done
-check "'Run tests' still runs after a failed release build" test "$(step_runs "$tests_if" 0 1 scripts success)" = 1
+check "'Run tests' still runs when the release build did not start" test "$(step_runs "$tests_if" 0 1 scripts success)" = 1
 # Only the scripts part of a pull request whose 'changes' succeeded and said script_tests=false goes without.
 # group|event|result of 'changes'|script_tests|cancelled|failed|checkout|expected|description
 while IFS='|' read -r g e r v x f co want desc; do
@@ -935,8 +999,8 @@ scripts|schedule|success|false|0|0|success|1|the nightly run runs them
 scripts|workflow_dispatch|success|false|0|0|success|1|a manual run runs them
 unit|pull_request|success|false|0|0|success|1|the Swift tests run on a PR with script_tests=false
 unit|pull_request|success||0|0|success|1|the Swift tests run with no verdict
-scripts|pull_request|success|false|0|1|success|0|a failed release build does not bring skipped stages back
-scripts|pull_request|success|true|0|1|success|1|a failed release build does not hide the stages
+scripts|pull_request|success|false|0|1|success|0|a release build that did not start does not bring skipped stages back
+scripts|pull_request|success|true|0|1|success|1|a release build that did not start does not hide the stages
 scripts|pull_request|success|true|1|0|success|0|a cancelled run does not start them
 scripts|push|success|false|1|0|success|0|a cancelled push run does not start them
 scripts|pull_request|success|true|0|1|failure|0|a failed checkout runs nothing
@@ -958,27 +1022,138 @@ for group in unit scripts; do
   done
 done
 if [ -z "$tests_wrong" ]; then ok "'Run tests' condition: skipped for an unread change in the scripts part and nothing else"; else bad "'Run tests' condition is wrong for:$tests_wrong"; fi
-check_not "the release build does not depend on what 'changes' said" \
-  grep -Fq 'needs.changes' <<<"$(step_block "$MACOS" "Release build has no warnings")"
+for mac_step in "Start the release build" "Release build has no warnings"; do
+  check_not "'$mac_step' does not depend on what 'changes' said" \
+    grep -Fq 'needs.changes' <<<"$(step_block "$MACOS" "$mac_step")"
+done
+check "the start step has the id that the release build's verdict reads" \
+  grep -qx '        id: release' <<<"$(step_block "$MACOS" "Start the release build")"
+step_line() { grep -nxF "      - name: $1" "$MACOS" | cut -d: -f1; }
+# in_order NAME...: the steps of these names come in this order.
+in_order() {
+  local last=0 name line
+  for name in "$@"; do
+    line="$(step_line "$name")"
+    [ -n "$line" ] && [ "$line" -gt "$last" ] || return 1
+    last="$line"
+  done
+}
+check "the release build starts before the stages and is judged after them, before the failure steps" \
+  in_order "Start the release build" "Run tests" "Release build has no warnings" "Failure summary" "Upload logs"
 check "the checkout step has the id that 'Run tests' reads" \
   bash -c 'grep -A1 "uses: actions/checkout@" <<<"$1" | grep -qx "        id: checkout"' _ "$parts_job"
 
-# The release build step, run for real against a fake swift.
+# The two release build steps, run for real against a fake swift.
+extract_run "$MACOS" "Start the release build" > "$TMP/release-start.sh"
 extract_run "$MACOS" "Release build has no warnings" > "$TMP/release.sh"
-mkdir -p "$TMP/swift-bin" "$TMP/release-rt"
-printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$FAKE_SWIFT_LINE"\nexit "$FAKE_SWIFT_EXIT"\n' > "$TMP/swift-bin/swift"
-chmod +x "$TMP/swift-bin/swift"
-# release_step LINE EXIT
-release_step() {
-  PATH="$TMP/swift-bin:$PATH" FAKE_SWIFT_LINE="$1" FAKE_SWIFT_EXIT="$2" RUNNER_TEMP="$TMP/release-rt" \
-    bash --noprofile --norc -eo pipefail "$TMP/release.sh"
+for script in "$TMP/release-start.sh" "$TMP/release.sh"; do
+  check "${script##*/} was extracted" test -s "$script"
+  check_not "${script##*/} has no \${{ }} expression in it" grep -Fq '${{' "$script"
+done
+mkdir -p "$TMP/swift-bin" "$TMP/poll-bin"
+# The fake swift records its arguments and pid, then waits for the file FAKE_SWIFT_HOLD if one is named. It
+# gives up after 1200 polls, so that a step which waits for it in the foreground fails instead of hanging.
+cat > "$TMP/swift-bin/swift" <<'SH'
+#!/usr/bin/env bash
+echo "$*" > "$RUNNER_TEMP/swift.args"
+echo "$$" > "$RUNNER_TEMP/swift.pid"
+printf '%s\n' "$FAKE_SWIFT_LINE"
+if [ -n "${FAKE_SWIFT_HOLD:-}" ]; then
+  polls=0
+  while [ ! -e "$FAKE_SWIFT_HOLD" ] && [ "$polls" -lt 1200 ]; do sleep 0.1; polls=$((polls + 1)); done
+fi
+exit "$FAKE_SWIFT_EXIT"
+SH
+# The sleep the verdict step polls with leaves a mark, and fails after 600 polls, so that a loop with no end
+# fails the step instead of holding up this script.
+cat > "$TMP/poll-bin/sleep" <<'SH'
+#!/usr/bin/env bash
+echo . >> "$RUNNER_TEMP/polls"
+[ "$(wc -l < "$RUNNER_TEMP/polls")" -le 600 ] || exit 1
+exec /bin/sleep 0.1
+SH
+chmod +x "$TMP/swift-bin/swift" "$TMP/poll-bin/sleep"
+# The ids of the fake build's processes that have not been seen to end.
+build_pids=""
+stop_builds() {
+  local id
+  for id in $build_pids; do kill "$id" 2>/dev/null || true; done
 }
-check "a clean release build passes" release_step "Build complete!" 0
-check_not "a release build with a warning fails" release_step "a.swift:1:1: warning: unused" 0
-check_not "a failed release build fails" release_step "error: no" 1
+trap 'stop_builds; rm -rf "$TMP"' EXIT
+alive() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+# start_release DIR LINE EXIT [HOLD_FILE]: runs the start step with its output captured, which lasts for as long
+# as anything holds that output. Sets start_rc, and the build's ids in shell_pid and swift_pid.
+start_release() {
+  rm -rf "$1"
+  mkdir -p "$1"
+  start_rc=0
+  PATH="$TMP/swift-bin:$PATH" FAKE_SWIFT_LINE="$2" FAKE_SWIFT_EXIT="$3" FAKE_SWIFT_HOLD="${4:-}" RUNNER_TEMP="$1" \
+    bash --noprofile --norc -eo pipefail "$TMP/release-start.sh" 2>&1 | cat > "$1/start.out" || start_rc=$?
+  shell_pid="$(cat "$1/release-build.pid" 2>/dev/null || true)"
+  build_pids="$shell_pid"
+  while [ ! -s "$1/swift.pid" ] && alive "$shell_pid"; do sleep 0.1; done
+  swift_pid="$(cat "$1/swift.pid" 2>/dev/null || true)"
+  build_pids="$shell_pid $swift_pid"
+}
+# build_ended: waits until the build's processes are gone, then forgets their ids.
+build_ended() {
+  while alive "$shell_pid" || alive "$swift_pid"; do sleep 0.1; done
+  build_pids=""
+}
+# judge_release DIR: runs the verdict step. Sets judge_rc; its output is in DIR/judge.out.
+judge_release() {
+  judge_rc=0
+  PATH="$TMP/poll-bin:$PATH" RUNNER_TEMP="$1" \
+    bash --noprofile --norc -eo pipefail "$TMP/release.sh" > "$1/judge.out" 2>&1 || judge_rc=$?
+}
+# release_case DIR LINE EXIT: both steps over a build that ends by itself.
+release_case() {
+  start_release "$1" "$2" "$3"
+  judge_release "$1"
+  build_ended
+}
+rel="$TMP/release-clean"
+release_case "$rel" "Build complete!" 0
+check "a clean release build passes and its log is printed" \
+  bash -c '[ "$1" = 0 ] && [ "$2" = 0 ] && grep -qx "Build complete!" "$3"' _ "$start_rc" "$judge_rc" "$rel/judge.out"
+check "the release build has its own scratch path, not .build, and its own download cache" \
+  test "$(cat "$rel/swift.args")" = "build -c release --cache-path $rel/release-cache --scratch-path $rel/release-scratch"
+rel="$TMP/release-warning"
+release_case "$rel" "a.swift:1:1: warning: unused" 0
+check "a release build with a warning fails" \
+  bash -c '[ "$1" != 0 ] && grep -q "printed warnings" "$2"' _ "$judge_rc" "$rel/judge.out"
+rel="$TMP/release-failed"
+release_case "$rel" "error: no" 3
+check "a failed release build fails, with its exit code and log" \
+  bash -c '[ "$1" != 0 ] && grep -q "failed with exit code 3" "$2" && grep -qx "error: no" "$2"' _ "$judge_rc" "$rel/judge.out"
+
+rel="$TMP/release-held"
+start_release "$rel" "Compiling" 0 "$rel/release"
+check "the start step returns while the build still runs" \
+  bash -c '[ "$1" = 0 ] && kill -0 "$2" && [ ! -e "$3" ]' _ "$start_rc" "$swift_pid" "$rel/release-build.exit"
+{ judge_release "$rel"; echo "$judge_rc" > "$rel/judge.rc"; } &
+judge_pid=$!
+while [ ! -s "$rel/polls" ] && [ ! -s "$rel/judge.rc" ]; do sleep 0.1; done
+check "the verdict waits for a build that is still running" bash -c '[ -s "$1" ] && [ ! -e "$2" ]' _ "$rel/polls" "$rel/judge.rc"
+: > "$rel/release"
+wait "$judge_pid"
+build_ended
+check "the verdict passes once that build has ended cleanly" \
+  bash -c '[ "$(cat "$1")" = 0 ] && grep -qx Compiling "$2"' _ "$rel/judge.rc" "$rel/judge.out"
+
+rel="$TMP/release-killed"
+start_release "$rel" "Compiling" 0 "$rel/release"
+# The shell first, so that it cannot write the exit code of the swift killed after it.
+kill -9 "$shell_pid" 2>/dev/null || true
+kill -9 "$swift_pid" 2>/dev/null || true
+build_ended
+judge_release "$rel"
+check "a build killed before writing its exit code fails, saying so, with its log" \
+  bash -c '[ "$1" != 0 ] && [ ! -e "$2" ] && grep -q "ended without writing its exit code" "$3" && grep -qx Compiling "$3"' \
+  _ "$judge_rc" "$rel/release-build.exit" "$rel/judge.out"
 
 # Only SwiftPM's download cache is restored, never .build. Its key changes with the toolchain and pins,
-# and both swift calls use that directory.
+# 'Run tests' uses that directory and the release build a copy of it.
 cache_block="$(step_block "$MACOS" "Cache SwiftPM downloads")"
 check "the SwiftPM cache step exists" test -n "$cache_block"
 check "the cache action is pinned by a full commit SHA" \
@@ -1000,22 +1175,29 @@ check "the toolchain step tolerates a runner without performance levels" \
   grep -Fq 'sysctl -n hw.perflevel0.physicalcpu || true' <<<"$(step_block "$MACOS" "Toolchain versions")"
 check "'Run tests' passes the same directory as --cache-path" \
   grep -Fqx '          BELLHOP_SWIFTPM_FLAGS: --cache-path ${{ runner.temp }}/swiftpm-cache' <<<"$(step_block "$MACOS" "Run tests")"
-check "the release build passes --cache-path with the same directory" \
-  grep -Fq 'swift build -c release --cache-path "$RUNNER_TEMP/swiftpm-cache"' <<<"$(step_block "$MACOS" "Release build has no warnings")"
+mkdir -p "$TMP/start-cache/swiftpm-cache"
+echo pinned > "$TMP/start-cache/swiftpm-cache/artifact"
+(cd "$TMP/start-cache" && PATH="$TMP/swift-bin:$PATH" FAKE_SWIFT_LINE=ok FAKE_SWIFT_EXIT=0 RUNNER_TEMP="$TMP/start-cache" \
+  bash --noprofile --norc -eo pipefail "$TMP/release-start.sh") || true
+judge_release "$TMP/start-cache"
+check "the release build gets its own copy of the restored download cache" \
+  cmp -s "$TMP/start-cache/swiftpm-cache/artifact" "$TMP/start-cache/release-cache/artifact"
 run_block="$(step_block "$MACOS" "Run tests")"
 check "'Run tests' takes its limit from the matrix" grep -qxF '        timeout-minutes: ${{ matrix.minutes }}' <<<"$run_block"
 # A late hang must meet the run guard before the step limit, or the guard's report never reaches the
-# log: each part's limit leaves its longest measured hosted time plus the guard's default silence limit.
+# log: each part's limit leaves its longest hosted time plus the guard's default silence limit.
 guard_s="$(sed -n 's/^limit="${BELLHOP_TEST_HANG_SECONDS-\([0-9][0-9]*\)}"$/\1/p' "$ROOT/scripts/hang-guard.sh")"
 # outlasts_guard MINUTES LONGEST_SECONDS
 outlasts_guard() { [ -n "$1" ] && [ -n "$guard_s" ] && [ $(($1 * 60)) -ge $(($2 + guard_s)) ]; }
-# group|longest measured hosted seconds
+# group|longest hosted seconds. unit is measured on macos-26. scripts is an estimate for macos-26-intel, the
+# slower of its two runners: 747 s, the longest the stages without test-entry and hang-guard took there beside
+# the release build, plus the 595 s those two took with nothing else building. They run last.
 while IFS='|' read -r group longest; do
   minutes="$(sed -n "s/^$group|[^|]*|//p" <<<"$matrix_entries")"
   check "the $group part's limit outlasts its longest run plus the run guard's silence limit" outlasts_guard "$minutes" "$longest"
 done <<'TABLE'
 unit|1114
-scripts|884
+scripts|1342
 TABLE
 check_not "a 20 minute limit on the Swift tests could cut off the run guard's report" outlasts_guard 20 1114
 # job_covers_steps PARTS_JOB: the job limit covers the step limits plus five minutes for the steps with none.
@@ -1032,9 +1214,13 @@ check "the job's limit covers its step limits" job_covers_steps "$parts_job"
 check_not "a 50 minute part would not fit in the job's limit" \
   job_covers_steps "$(sed 's/^            minutes: 30$/            minutes: 50/' <<<"$parts_job")"
 check "'Run tests' runs under bash (pipefail), so tee does not hide a failure" grep -qx '        shell: bash' <<<"$run_block"
-check "'Release build has no warnings' keeps its limit and command" bash -c "
-  step_block() { awk -v want='- name: Release build has no warnings' 'index(\$0, want) { f = 1; print; next } f && /^ +- (name|uses):/ { exit } f { print }' '$MACOS'; }
-  step_block | grep -q 'timeout-minutes: 10' && step_block | grep -q 'swift build -c release'"
+release_limit="$(step_block "$MACOS" "Release build has no warnings" | sed -n 's/^        timeout-minutes: //p')"
+check "'Release build has no warnings' keeps its limit" test "$release_limit" = 20
+# The verdict step waits for all of the build when the stages end early, so its limit follows the stages' rule.
+# 849 s is the longest build measured on macos-26-intel, beside the stages without test-entry and hang-guard.
+# With those two it is not measured, and the 300 s is the estimated room for them.
+check "the release build's limit outlasts its longest measured time by the run guard's 300 s" outlasts_guard "$release_limit" 849
+check_not "a 19 minute limit could cut off a release build on macos-26-intel" outlasts_guard 19 849
 
 # Run the real step with a fake scripts/test.sh, as GitHub runs a `shell: bash` step.
 extract_run "$MACOS" "Run tests" > "$TMP/run-tests.sh"
