@@ -72,23 +72,33 @@ jobs:
     # !cancelled(), not success(): a failed `changes` must not skip the suite. Only a successful one that said
     # code=false on a pull request does.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.code != 'false') }}
-    runs-on: macos-26
+    runs-on: ${{ matrix.runner }}
     # Generous, because time spent waiting for a macOS runner has cancelled jobs before a
-    # single step ran. scripts/test.sh's run guard, and then the step limits below, catch a real hang.
+    # single step ran. scripts/test.sh's run guard, and then the step limits below, catch a hang in the build or
+    # the tests. A frozen runner (see the matrix) can outlast both, and then only this limit ends the job.
     timeout-minutes: 60
     strategy:
       # One part's failure says nothing about the others, and each is wanted.
       fail-fast: false
       matrix:
         # minutes limits "Run tests" and must cover the longest hosted run plus the run guard's 300 s of silence
-        # (scripts/test-ci-workflows.sh checks it against measured times).
+        # (scripts/test-ci-workflows.sh checks it against the times it records).
+        # The nightly run gives scripts macos-26. Every other event gives it macos-26-intel, a different pool from
+        # unit's, so the two jobs do not queue for the same machines. The release build covers only the runner's
+        # architecture: a pull request compiles only the x86_64 release, and the nightly run builds the arm64 one
+        # and runs the hook stages on arm64. GitHub ends Intel macOS runners in fall 2027, and the scripts entry then
+        # returns to macos-26.
+        # Some macos-26-intel jobs freeze partway until the job's time limit ends them (actions/runner-images#15596).
+        # rerun-runner-loss.yml re-runs only jobs that ran no step, so a frozen one needs a re-run by hand.
         include:
           - group: unit
             name: Swift tests
+            runner: macos-26
             minutes: 30
           - group: scripts
             name: Hook, script and release checks
-            minutes: 25
+            runner: ${{ github.event_name == 'schedule' && 'macos-26' || 'macos-26-intel' }}
+            minutes: 35
     steps:
       - name: Toolchain versions
         id: toolchain
@@ -112,18 +122,28 @@ jobs:
         with:
           path: ${{ runner.temp }}/swiftpm-cache
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved') }}
-      - name: Release build has no warnings
+      - name: Start the release build
+        id: release
         if: matrix.group == 'scripts'
-        timeout-minutes: 10
         shell: bash
+        # In the background, so that the script stages run beside the build and the part does not take the sum of
+        # the two. SwiftPM locks a build directory, so the build has its own: in .build the two would take turns.
         run: |
-          swift build -c release --cache-path "$RUNNER_TEMP/swiftpm-cache" 2>&1 | tee "$RUNNER_TEMP/release-build.log"
-          if grep -E 'warning: ' "$RUNNER_TEMP/release-build.log"; then
-            echo "::error::swift build -c release printed warnings; fix them"
-            exit 1
+          # SwiftPM's shared cache has failed on its own lock when reused, so the two builds do not share one.
+          if [ -d "$RUNNER_TEMP/swiftpm-cache" ]; then
+            cp -R "$RUNNER_TEMP/swiftpm-cache" "$RUNNER_TEMP/release-cache"
           fi
+          # A build that held this step's output would keep the step open. The exit code is moved into place, so
+          # the step that waits for it never reads half of it.
+          (
+            code=0
+            swift build -c release --cache-path "$RUNNER_TEMP/release-cache" --scratch-path "$RUNNER_TEMP/release-scratch" || code=$?
+            echo "$code" > "$RUNNER_TEMP/release-build.exit.tmp"
+            mv "$RUNNER_TEMP/release-build.exit.tmp" "$RUNNER_TEMP/release-build.exit"
+          ) < /dev/null > "$RUNNER_TEMP/release-build.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/release-build.pid"
       - name: Run tests
-        # !cancelled() so that a failed release build does not hide the stages' result.
+        # !cancelled() so that a release build that did not start does not hide the stages' result.
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         # test-entry and hang-guard are left out only on a pull request that changes nothing they read. The run
         # guard stops a silent stage after 300 s and names what hung, and the step limit leaves room for that
@@ -142,6 +162,34 @@ jobs:
             args+=(--skip-runner-tests)
           fi
           scripts/test.sh "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Release build has no warnings
+        # !cancelled() so that failed stages do not hide the build's result.
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.release.outcome == 'success' }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          status="$RUNNER_TEMP/release-build.exit"
+          pid="$(cat "$RUNNER_TEMP/release-build.pid")"
+          # The step limit is the deadline. A killed build never writes its code, so the process is watched too, and
+          # the file is looked for again in case the build ended between the two tests.
+          while [ ! -f "$status" ]; do
+            if ! kill -0 "$pid" 2>/dev/null && [ ! -f "$status" ]; then
+              cat "$RUNNER_TEMP/release-build.log"
+              echo "::error::the release build ended without writing its exit code"
+              exit 1
+            fi
+            sleep 5
+          done
+          cat "$RUNNER_TEMP/release-build.log"
+          code="$(cat "$status")"
+          if [ "$code" != 0 ]; then
+            echo "::error::swift build -c release failed with exit code $code"
+            exit 1
+          fi
+          if grep -E 'warning: ' "$RUNNER_TEMP/release-build.log"; then
+            echo "::error::swift build -c release printed warnings; fix them"
+            exit 1
+          fi
       - name: Failure summary
         if: failure()
         shell: bash
