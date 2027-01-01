@@ -168,6 +168,8 @@ def hold(slot, ready, go, owner):
 def start_holder(slot, owner):
     ready_read, ready_write = os.pipe()
     go_read, go_write = os.pipe()
+    # The holder inherits the whole environment on purpose: it is a fork that starts no program, and of the
+    # environment it reads only the kqueue seam.
     pid = os.fork()
     if pid == 0:
         try:

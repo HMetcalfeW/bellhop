@@ -19,10 +19,10 @@
 #
 # SIGHUP, SIGINT or SIGTERM during the release build, a test run or the render sends that step TERM, waits for it,
 # sends TERM to what it started and left behind, in any process group, and exits 129, 130 or 143 once that has
-# gone. The slot is held until then, so what ignores TERM runs to its end first. A SIGINT that was ignored when
-# the gate started stays ignored. Not covered: SIGKILL of the gate, which leaves the step running without a slot;
-# a process outside the step's group whose parent ends before the gate has listed it; and, while ps fails, any
-# process outside the step's group.
+# gone. The slot is held until then, so what ignores TERM runs to its end first, and after about a second one line
+# on stderr names what is waited for. A SIGINT that was ignored when the gate started stays ignored. Not covered:
+# SIGKILL of the gate, which leaves the step running without a slot; a process outside the step's group whose
+# parent ends before the gate has listed it; and, while ps fails, any process outside the step's group.
 #
 # --post-status sets `local-gate` on HEAD (success, or failure naming the step), for while live protection
 # requires it. Run it in a clean checkout of the exact commit to merge, with gh logged in.
@@ -155,6 +155,7 @@ take_slot() {
   trap 'slot_signal=129' HUP
   trap 'slot_signal=130' INT
   trap 'slot_signal=143' TERM
+  # take inherits the whole environment on purpose: it needs PATH for python3 and reads the slot variables.
   python3 -I scripts/build-slot.py take --for $$ --command "$slot_command" >/dev/null &
   slot_take=$!
   trap 'stop_slot_wait 129' HUP
@@ -169,14 +170,16 @@ take_slot() {
 # A long step is a background job, because bash holds a trap back while a foreground command runs. `set -m`
 # leaves SIGINT in the step as the gate got it, where a plain background job would ignore it, and gives the step
 # a process group of its own, which no Ctrl-C reaches: the gate passes every signal on as TERM.
-step_pid="" step_signal=0 listed=""
+step_pid="" step_group="" step_signal=0 listed=""
+# The gate's own stderr: while a step runs, fd 2 is the step's log.
+exec 3>&2
 # Sets `listed`, a "PID START" line for each process to stop: the step's group, the children of ROOT, those
 # listed before that still have the same start time (a pid can be reused), and every child of any of these.
 # Never pid 0 or 1 or one in the gate's group. Fails, leaving `listed` as it was, when ps gives nothing.
 list_step() { # [ROOT]
   local table found
   table="$(LC_ALL=C ps -axo pid=,ppid=,pgid=,lstart= 2>/dev/null)" && [ -n "$table" ] || return 1
-  found="$(awk -v root="${1:-}" -v group="$step_pid" -v gate="$$" '
+  found="$(awk -v root="${1:-}" -v group="$step_group" -v gate="$$" '
     $1 == "-" { rows = 1; next }
     !rows { if (NF) was[$1] = $2 " " $3 " " $4 " " $5 " " $6; next }
     { pid[++n] = $1; parent[$1] = $2; pgrp[$1] = $3; start[$1] = $4 " " $5 " " $6 " " $7 " " $8 }
@@ -194,32 +197,56 @@ list_step() { # [ROOT]
     }' <<<"$listed"$'\n-\n'"$table")" || return 1
   listed="$found"
 }
+# One line, after about a second of tries, so that a stop that has to wait does not look dead.
+note_wait() { # PID... (none: only the step's group is left)
+  local names what="process group $step_group"
+  tries=$((tries + 1))
+  [ "$tries" -eq 10 ] || return 0
+  if [ $# -gt 0 ]; then
+    names="$(ps -o pid=,ucomm= -p "$(IFS=,; echo "$*")" 2>/dev/null \
+      | awk '{ pid = $1; sub(/^ *[0-9]+ +/, ""); sub(/ +$/, ""); printf "%s%s (%s)", sep, pid, $0; sep = ", " }')" || names=""
+    what="${names:-$*}"
+  fi
+  # In a subshell: Ctrl-C can end the reader of stderr first, and the SIGPIPE must not end the gate, nor a
+  # failed write leave anything buffered in this shell.
+  (echo "gate.sh: still waiting for $what to end; any build slot stays held until then" >&3) 2>/dev/null || true
+}
 # SwiftPM starts compilers in process groups of their own, so the step's group is not all of it. They are
 # listed while their parents live, and signalled only once the step has ended: a step that cleans up on TERM
 # needs its children until then.
 stop_step() { # STATUS
-  local pid pids more unread=0
+  local pid pids more unread=0 tries=0
   trap '' HUP INT TERM
   listed=""
   list_step "$step_pid" || true
   kill -TERM "$step_pid" 2>/dev/null || true
+  # Polled before the wait, so that a step that stays can be named. The sleep lets bash reap it.
+  while kill -0 "$step_pid" 2>/dev/null; do
+    note_wait "$step_pid"
+    sleep 0.1 || true
+  done
   wait "$step_pid" 2>/dev/null || true
   while :; do
-    more=0
+    more=0 pids=""
+    # An empty group's number can pass to an unrelated group, so once seen empty it is not used again.
+    [ -z "$step_group" ] || kill -0 -- "-$step_group" 2>/dev/null || step_group=""
     if list_step; then
       unread=0
-      pids=""
       while read -r pid _; do [ -z "$pid" ] || pids="$pids $pid"; done <<<"$listed"
       # shellcheck disable=SC2086  # a list of pids
       [ -z "$pids" ] || { more=1; kill -TERM $pids 2>/dev/null || true; }
     elif [ "$unread" -lt 50 ]; then
       # Without start times a listed pid cannot be told from a reused one, so none is signalled. The tries are
       # counted so that a ps that keeps failing cannot hold the gate.
-      while read -r pid _; do [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || more=1; done <<<"$listed"
-      [ "$more" -eq 0 ] || unread=$((unread + 1))
+      while read -r pid _; do [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || pids="$pids $pid"; done <<<"$listed"
+      [ -z "$pids" ] || { more=1; unread=$((unread + 1)); }
     fi
-    ! kill -TERM -- "-$step_pid" 2>/dev/null || more=1
+    if [ -n "$step_group" ]; then
+      if kill -TERM -- "-$step_group" 2>/dev/null; then more=1; else step_group=""; fi
+    fi
     [ "$more" -eq 1 ] || break
+    # shellcheck disable=SC2086  # a list of pids
+    note_wait $pids
     sleep 0.1 || true
   done
   exit "$1"
@@ -231,8 +258,8 @@ run_step() { # COMMAND...: returns the command's exit status
   trap 'step_signal=130' INT
   trap 'step_signal=143' TERM
   set -m
-  "$@" </dev/null &
-  step_pid=$!
+  "$@" </dev/null 3>&- &
+  step_pid=$! step_group=$!
   set +m
   # A TERM sent before the job has become the command is lost. Until then it has the gate's own command line.
   self="$(ps -o args= -p $$ 2>/dev/null)" || self=""

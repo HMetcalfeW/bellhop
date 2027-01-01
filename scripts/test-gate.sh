@@ -60,6 +60,7 @@ STUB
 cat > "$fakes/hang" <<'STUB'
 hang_on() { while [ ! -e "$FAKE_DIR/let-go" ] && [ -d "$FAKE_DIR" ]; do sleep 0.05; done; }
 python3 -I -c 'import signal; print(signal.getsignal(signal.SIGINT) == signal.SIG_IGN)' > "$FAKE_DIR/int-ignored"
+if { true >&3; } 2>/dev/null; then : > "$FAKE_DIR/fd3-open"; fi
 up() { while [ ! -e "$FAKE_DIR/$1.up" ]; do sleep 0.05; done; }
 own() { python3 -I "$FAKE_DIR/fakes/grouped.py" "$FAKE_DIR/fakes/member" "$@" & }
 if [ "${FAKE_HANG_TREE:-}" = ends ]; then
@@ -136,11 +137,33 @@ cat > "$fakes/noint" <<'STUB'
 $SIG{INT} = "IGNORE";
 exec @ARGV or die "exec: $!";
 STUB
+# Starts a command with a stderr that nothing reads.
+cat > "$fakes/noread" <<'STUB'
+#!/usr/bin/env perl
+$SIG{PIPE} = "DEFAULT";
+pipe(my $read, my $write) or die "pipe: $!";
+close $read;
+open(STDERR, ">&", $write) or die "dup: $!";
+exec @ARGV or die "exec: $!";
+STUB
+# Read through BASH_ENV by the gate's bash. A group's number is free once the group is empty, so from the first
+# signal that finds it empty, this stands for an unrelated group that now has the number: a later signal to it
+# is noted in reused-told and goes nowhere.
+cat > "$fakes/reused-group" <<'STUB'
+kill() {
+  local to="${!#}"
+  case "$to" in
+    -[0-9]*) if [ -e "$FAKE_DIR/empty$to" ]; then echo "$*" >> "$FAKE_DIR/reused-told"; return 0; fi
+             builtin kill "$@" || { : > "$FAKE_DIR/empty$to"; return 1; } ;;
+    *) builtin kill "$@" ;;
+  esac
+}
+STUB
 # Fake ps, used only under FAKE_PATH_PREFIX, for the listing with start times; every other call is the real ps.
 # FAKE_PS=fails or empty: every listing does that. flaky or flaky-empty: the second to fourth do. The rest show
 # the bystander in the first listing as a child of the step: with its real start time (same, then-fails,
 # then-empty, where later listings fail or print nothing), or with another one (reused), as if the pid had
-# passed to a new process since.
+# passed to a new process since. regrouped: the listings after the first show the bystander in the step's group.
 cat > "$fakes/listing/ps" <<'STUB'
 #!/bin/bash
 case "$*" in *lstart=*) ;; *) exec /bin/ps "$@" ;; esac
@@ -152,6 +175,11 @@ case "$FAKE_PS" in
   flaky*) if [ "$n" -lt 2 ] || [ "$n" -gt 4 ]; then exec /bin/ps "$@"; fi
           [ "$FAKE_PS" = flaky-empty ] || exit 1
           exit 0 ;;
+  regrouped) [ "$n" -gt 1 ] || exec /bin/ps "$@"
+             /bin/ps "$@" | awk -v other="$(cat "$FAKE_DIR/bystander.pid")" -v step="$(cat "$FAKE_DIR/step.pid")" '
+               $1 == other { $3 = step }
+               { print }'
+             exit 0 ;;
 esac
 if [ "$n" -gt 1 ]; then
   case "$FAKE_PS" in then-fails) exit 1 ;; then-empty) exit 0 ;; *) exec /bin/ps "$@" ;; esac
@@ -294,7 +322,7 @@ fi
 exec "$FAKE_REAL_GIT" "$@"
 STUB
 chmod +x "$fakes"/swift "$fakes"/test.sh "$fakes"/gh "$fakes"/bin/Bellhop "$fakes"/shim/* "$fakes"/gitshim/git "$fakes"/ps/ps \
-  "$fakes"/member "$fakes"/noint "$fakes"/listing/ps
+  "$fakes"/member "$fakes"/noint "$fakes"/noread "$fakes"/listing/ps
 
 fail=0
 out=""
@@ -752,6 +780,7 @@ int_ignored="$(python3 -I -c 'import signal; print(signal.getsignal(signal.SIGIN
 start_step() {
   rm -f "$dir"/{told,child-told,child-up,child.pid,gate.pid,step.pid,let-go,int-ignored,bg.log,ps.log,execd}
   rm -f "$dir"/{driver,compiler,late,apart,beside,bystander}{.pid,.up,-told,-stop} "$dir"/{clean,ordered,listings.log}
+  rm -f "$dir"/{reused-told,fd3-open} "$dir"/empty-*
   fresh
   set -m
   FAKE_HANG="$1" GATE_EXEC="${GATE_EXEC:-exec}" gate --post-status >"$dir/bg.log" 2>&1 &
@@ -790,6 +819,7 @@ signal_checks() {
       check "$what: the slot is released" slot_released
       check "$what posts nothing" test "$(gh_calls)" -eq 0
       check "$what: the step has SIGINT as the gate's caller does" test "$(cat "$dir/int-ignored")" = "$int_ignored"
+      check "$what: the step gets no copy of the gate's stderr" test ! -e "$dir/fd3-open"
     done
   done
 
@@ -942,6 +972,75 @@ tree_checks() {
     check "$what: the gate exits 143" test "$code" -eq 143
     check "$what: the group has gone" until_true gone "$(cat "$dir/child.pid")"
   done
+}
+# shellcheck disable=SC2329
+said_or_gone() { grep -q 'gate.sh: still waiting for' "$dir/bg.log" || gone "$gate_pid"; }
+# The driver gets one TERM a pass, so this is well past the pass that has something to say.
+# shellcheck disable=SC2329
+many_passes() { [ "$(lines_in driver-told)" -ge 30 ] || gone "$gate_pid"; }
+said_lines() { grep -c 'gate.sh: still waiting for' "$dir/bg.log" || true; }
+# names MEMBER: the line on stderr names this member's pid, with its command.
+# shellcheck disable=SC2329
+names() { grep -Eq "still waiting for (.*, )?$(cat "$dir/$1.pid") \\([^ )]+\\).* to end; any build slot stays held until then\$" "$dir/bg.log"; }
+# What a stop that has to wait says, and what cannot cut it short.
+wait_checks() {
+  local t="[$interp]" what
+
+  what="$t a second signal while the gate stops a step"
+  start_step build
+  kill -TERM "$gate_pid"
+  until_true told_or_gone told || true
+  kill -HUP "$gate_pid"
+  [ "$int_ignored" = True ] || kill -INT "$gate_pid"
+  until_true said_or_gone || true
+  check "$what does not end the gate" alive "$gate_pid"
+  check "$what: the slot stays held" slot_is_held
+  check "$what: the step is not told again" test "$(lines_in told)" -eq 1
+  check "$what: a step that stays is named" names step
+  finish_step
+  check "$what does not change the exit status" test "$code" -eq 143
+
+  what="$t a stop that leaves nothing behind"
+  FAKE_HANG_TREE=ends start_step build
+  kill -TERM "$gate_pid"
+  until_true gone "$gate_pid" || true
+  finish_step
+  check "$what exits 143" test "$code" -eq 143
+  check "$what says nothing about waiting" test "$(said_lines)" -eq 0
+
+  what="$t a step's group that has emptied"
+  FAKE_PS=regrouped BASH_ENV="$fakes/reused-group" FAKE_PATH_PREFIX="$fakes/listing" FAKE_HANG_TREE=own start_step build
+  start_bystander bystander
+  kill -TERM "$gate_pid"
+  until_true many_passes || true
+  check "$what: the gate still waits for what is outside it" alive "$gate_pid"
+  check "$what was seen to be empty" test -e "$dir/empty-$(cat "$dir/step.pid")"
+  check "$what: its number is not signalled again" test ! -e "$dir/reused-told"
+  check "$what: nothing listed under that number later is signalled" test ! -e "$dir/bystander-told"
+  check "$what: what stays is named, the driver" names driver
+  check "$what: what stays is named, the compiler" names compiler
+  check "$what: in one line, once" test "$(said_lines)" -eq 1
+  finish_step
+  check "$what: the gate exits 143" test "$code" -eq 143
+  until_true members_gone driver compiler late bystander || true
+
+  what="$t a stop when nothing reads stderr"
+  GATE_EXEC="exec $fakes/noread" FAKE_HANG_TREE=own start_step build
+  kill -TERM "$gate_pid"
+  until_true many_passes || true
+  check "$what does not end the gate" alive "$gate_pid"
+  check "$what: the slot stays held" slot_is_held
+  finish_step
+  check "$what: the gate exits 143" test "$code" -eq 143
+  until_true members_gone driver compiler late || true
+
+  what="$t a group that a ps which always fails cannot list"
+  FAKE_PS=fails FAKE_PATH_PREFIX="$fakes/listing" FAKE_HANG_LEAVES=1 start_step build
+  kill -TERM "$gate_pid"
+  until_true said_or_gone || true
+  check "$what is named by its number" grep -q "still waiting for process group $(cat "$dir/step.pid") to end;" "$dir/bg.log"
+  finish_step
+  check "$what: the gate exits 143" test "$code" -eq 143
 }
 # A caller may start the gate with SIGINT ignored, as a shell does for a background job.
 ignored_int_checks() {
@@ -1209,6 +1308,7 @@ regression_checks() {
 
   signal_checks
   tree_checks
+  wait_checks
   ignored_int_checks
 }
 interps=(bash)

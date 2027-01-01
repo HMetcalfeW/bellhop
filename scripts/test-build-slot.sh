@@ -146,6 +146,9 @@ check "a taker that does not wait says nothing" empty "$dir/a.err"
 check "nor does the second" empty "$dir/b.err"
 check "take prints the holder's pid" grep -Eqx '[0-9]+' "$dir/a.holder"
 check "the holder is alive" alive "$(cat "$dir/a.holder")"
+# A process in a worktree keeps scripts/worktree.sh from cleaning it.
+check "the holder's working directory is not the caller's" \
+  test "$(lsof -nP -a -p "$(cat "$dir/a.holder")" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')" = /
 check "two slots are held" held_is 2
 check "the lock directory is private" test "$(python3 -I -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$dir/slots")" = 0o700
 start c; c=$owner

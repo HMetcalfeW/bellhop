@@ -11,7 +11,8 @@
 # hosted Linux runner; scripts/test-test-entry.sh pins the groups.
 #
 # Every mode but `portable` first waits for one of two build slots shared by every session on the machine
-# (scripts/build-slot.py), and holds it until it exits. What it runs does not wait again.
+# (scripts/build-slot.py), and holds it until it exits. What it runs does not wait again. SIGKILL of this script
+# frees the slot while the build it started runs on.
 #
 # Exit status: 1 if a stage failed or a selected stage was not run (one failure does not stop the rest), 2 for
 # a usage error or a bad setting, 129, 130 or 143 for SIGHUP, SIGINT or SIGTERM.
@@ -235,6 +236,7 @@ install_traps
 # the guard: bash holds a trap back while a foreground command runs.
 take_slot() {
   hold_traps
+  # take inherits the whole environment on purpose: it needs PATH for python3 and reads the slot variables.
   python3 -I scripts/build-slot.py take --for $$ --command "$slot_command" >/dev/null &
   slot_take_pid=$!
   settle_signal
