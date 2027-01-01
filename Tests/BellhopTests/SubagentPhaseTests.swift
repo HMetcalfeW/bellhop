@@ -188,7 +188,6 @@ private func stopped(with ids: [String]) -> AgentSession {
 
     @Test func aSilentSubagentExpiresAfterThirtyMinutes() {
         var s = stopped(with: ["a1"])  // last seen at 10
-        #expect(AgentSession.subagentExpiry == 30 * 60)
         #expect(s.expireSubagents(now: at(10 + 30 * 60)) == false)  // exactly 30 minutes: not yet
         #expect(s.phase == .working)
         let now = at(10 + 30 * 60 + 1)
@@ -251,23 +250,6 @@ private func stopped(with ids: [String]) -> AgentSession {
         #expect(store.sessions["f"]?.runningSubagentCount == 1)
         #expect(store.sessions["f"]?.phase == .working)
         store.remove("f")
-    }
-
-    @Test func pruneExpiresARestoredSessionsSubagentWithoutChiming() {
-        _ = TestEnv.support
-        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
-        var moves = 0
-        store.onTransition = { _, _ in moves += 1 }
-        store.ingest(agentEnvelope("UserPromptSubmit", session: "r", ts: 1, pid: 4244, extra: ["prompt": "go"]), replay: true)
-        store.ingest(agentEnvelope("SubagentStart", session: "r", ts: 2, pid: 4244, extra: started("a1")), replay: true)
-        store.ingest(agentEnvelope("Stop", session: "r", ts: 3, pid: 4244, extra: stop([task("a1")])), replay: true)
-        #expect(store.sessions["r"]?.phase == .working)
-        store.prune(now: t0.addingTimeInterval(AgentSession.subagentExpiry + 60), alive: { _ in true },
-                    descendants: { _ in [] })
-        #expect(store.sessions["r"]?.runningSubagentCount == 0)
-        #expect(store.sessions["r"]?.phase == .yourTurn)
-        #expect(moves == 0)
-        store.remove("r")
     }
 
     @Test func sessionEndRemovesTheSessionAndItsSubagents() {

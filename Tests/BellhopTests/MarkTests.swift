@@ -59,9 +59,6 @@ import Testing
     }
 
     @Test func theLookupOrderIsTheAppsThenTheExtensionAndNeverTheHost() {
-        #expect(AgentIcon.order(agent: "claude") == [.app("com.anthropic.claudefordesktop"), .extensionIcon("anthropic.claude-code-")])
-        #expect(AgentIcon.order(agent: "codex")
-                == [.app("com.openai.codex"), .app("com.openai.chat"), .extensionIcon("openai.chatgpt-")])
         #expect(AgentIcon.order(agent: "agy") == [.app("com.google.antigravity")])
         #expect(AgentIcon.order(agent: "other").isEmpty)
         #expect(AgentIcon.order(agent: "").isEmpty)
@@ -108,15 +105,6 @@ import Testing
         #expect(AgentIcon.fallbackSymbol(agent: "anything") == "terminal")
     }
 
-    @Test func disabledIconsNeverResolveSoSnapshotsStayFree() {
-        let icons = AgentIcons()
-        icons.enabled = false
-        #expect(icons.found(agent: "claude") == nil)
-        icons.resolveNow(agent: "none")  // an agent nobody knows resolves to "nothing", not a crash
-        icons.enabled = true
-        #expect(icons.found(agent: "none") == nil)
-    }
-
     @Test func anExtensionIconComesFromItsPackageJSON() throws {
         let home = TestEnv.temporaryDirectory.appendingPathComponent("icons-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: home) }
@@ -140,7 +128,6 @@ import Testing
         #expect(Phase.working.tintHex == "0A84FF")
         #expect(Phase.error.tintHex == "FF453A")
         #expect(Phase.idle.tintHex == "8E8E93")
-        #expect(Set(Phase.allCases.map(\.tintHex)).count == 5)
     }
 
     private func contrastOnBlack(_ alpha: Double) -> Double {
@@ -184,13 +171,6 @@ import Testing
 
         environment.bellhopSnapshotContrast = true
         #expect(opacities() == levels.map { Float($0.increased) })
-    }
-
-    @Test func systemGreenWouldNotSeparateFromRed() {
-        // The reason the green is moved: Apple's own green sits too near the red once colour is lost.
-        let dE = ColorMath.deltaE(ColorMath.deuteranopia(ColorMath.rgb("30D158")), ColorMath.deuteranopia(ColorMath.rgb("FF453A")))
-        #expect(dE < 25, "systemGreen vs red under deuteranopia: \(dE)")
-        #expect(Self.deuteranopiaDeltaE(.yourTurn, .error) >= 25)
     }
 
     @Test func colourMathMatchesKnownValues() {

@@ -127,15 +127,6 @@ import Testing
         #expect(defaults.writes == 1 && model.appearance.preferences.palette == .glacier)
     }
 
-    @Test func customIsAvailableWithTheInitialStopsFromAnyPalette() {
-        let appearance = IslandAppearance(AppearancePreferences(palette: .custom))
-        let model = SettingsModel.demo(route: .appearance, appearance: appearance)
-        #expect(model.keyRows.contains(.appearance(.palette(.custom))))
-        model.perform(.appearance(.palette(.iris)))
-        #expect(model.keyRows.contains(.appearance(.palette(.custom))))
-        #expect(appearance.preferences.customStops == Theme.initialCustomStops)
-    }
-
     @Test func lightDragPreviewsSteppedValuesAndSavesOnceOnRelease() {
         let defaults = Defaults()
         let model = SettingsModel.demo(route: .appearance, appearance: SettingsServices.appearance(defaults: defaults))

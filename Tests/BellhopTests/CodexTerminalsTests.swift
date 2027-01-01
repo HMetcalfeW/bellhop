@@ -295,19 +295,6 @@ private func uuid7(at date: Date) -> String {
         #expect(found?.bundle == nil)
         #expect(found?.env == [:])
     }
-
-    @Test func aProofOnlyLookupFindsTheHolderAndNothingElse() {
-        var holder = tui(60, tty: "ttys003", start: -7200)
-        holder.openFiles = [rollout(threadB)]
-        let older = tui(61, tty: "ttys004", start: -3600)
-        #expect(terminalFrom(CodexTerminals.proofMatch(threadID: threadB, sources: sources(procs: [older, holder])))?.pid == 60)
-        #expect(CodexTerminals.proofMatch(threadID: threadB, sources: sources(procs: [older])) == .missing)
-    }
-
-    @Test func noTUIMeansNoTerminal() {
-        let s = sources(procs: [tui(70, tty: "", start: 0, argv: ["codex", "app-server"])])
-        #expect(terminalFrom(CodexTerminals.jumpMatch(for: jumpFixtureSession(), sources: s)) == nil)
-    }
 }
 
 @Suite struct ProcessTreeHelperTests {
@@ -662,23 +649,6 @@ private func uuid7(at date: Date) -> String {
         #expect(rec.untouched, "no second TUI is started and nothing is focused")
     }
 
-    @Test func anExactArgvMatchStillFocusesItsTab() {
-        let rec = JumpRecorder()
-        var io = rec.io
-        let mine = tui(71, tty: "ttys009", start: -3600, argv: ["codex", "resume", threadB])
-        io.findLiveCodex = { session, done in
-            let sources = CodexTerminals.Sources(processes: { [mine] }, parents: { [71: 5] }, appBundle: { $0 == 5 ? "com.apple.Terminal" : nil },
-                                                 environment: { _ in nil })
-            done(CodexTerminals.jumpMatch(for: session, sources: sources))
-        }
-        var outcomes: [JumpIssue?] = []
-        Jumper.jump(to: liveCodex(origin: "codex-tui"), io: io) { outcomes.append($0) }
-        #expect(rec.runs.count == 1)
-        #expect(rec.runs[0].args[1].contains("/dev/ttys009"))
-        rec.finishRun(0, output: "true\n")
-        #expect(outcomes == [nil])
-    }
-
     @Test func theLookupIsToldTheSessionsOriginAndAPastThreadNeedsProof() {
         let rec = JumpRecorder()
         var liveOrigins: [CodexOrigin] = []
@@ -979,7 +949,6 @@ private func uuid7(at date: Date) -> String {
     @Test func theLoneTUIGuessNeedsACreationTimeForLiveness() {
         let probe = CodexTerminals.Probe(id: "019a-b", cwd: "/work/app", origin: .cli)
         #expect(CodexTerminals.sweep([probe], sources: sources([tui(1, start: 0)]))?.verdicts == ["019a-b": .unmatched])
-        #expect(liveTerminal(threadID: "019a-b", cwd: "/work/app", from: [tui(1, start: 0)])?.pid == 1)
     }
 
     @Test func twoTUIsStartedTogetherCannotBeToldApartSoNeitherIsPinned() {

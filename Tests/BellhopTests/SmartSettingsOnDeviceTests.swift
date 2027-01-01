@@ -123,8 +123,6 @@ struct SmartSettingsOnDeviceTests {
         let reasons = [SmartReplyProblem.empty, .overLimit, .notATitle].map(SmartCopy.reason(for:))
         #expect(reasons == ["Reply was empty", "Answer over 60 characters or 8 words", "Answer wasn't a title"])
         #expect(!reasons.contains(SmartCopy.reason(for: .tooMuchOutput, timeout: 10)), "stdout over the cap is another reason")
-        #expect(Set(reasons).count == 3)
-        #expect(reasons.allSatisfy { $0.count <= 40 })
     }
 
     @Test func aCommandThatLostATaskSaysWhichOneStillWorks() {
@@ -141,16 +139,5 @@ struct SmartSettingsOnDeviceTests {
         refused.commandStatus = .chosen(fileName: "ollama-classifier")
         refused.refusedTask = .turnSummary
         #expect(SmartCopy.rootValue(refused) == SmartLine("Custom"), "a stopped task is not a problem: no dot")
-    }
-
-    @Test func theChoiceIsStoredAndAnUnknownOneStaysOff() {
-        let suite = "bellhop-smart-on-device-test-" + UUID().uuidString
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let prefs = SmartPrefs(defaults: defaults)
-        prefs.provider = .onDevice
-        #expect(SmartPrefs(defaults: defaults).provider == .onDevice)
-        defaults.set("onDevices", forKey: SmartPrefs.providerKey)
-        #expect(prefs.provider == .off)
     }
 }

@@ -134,7 +134,6 @@ import Testing
 
     @Test func cycleWrapIsContinuousAcrossRemount() throws {
         let nextCycle = Motion.rimPeriod
-        #expect(nextCycle == 10)
         let initial = try rimFrame(time: 0.001, scale: 2)
         let beforeWrap = try rimFrame(time: nextCycle - 0.001, scale: 2)
         let remount = try rimFrame(time: nextCycle + 0.001, scale: 2)

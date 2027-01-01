@@ -60,7 +60,8 @@ checks** on Linux): **Swift tests** (`unit`) and **Hook, script and release chec
 zero-warning release build beside it). **Swift and hook tests** passes only when both do. On a pull request that changes
 nothing the `test-entry` and `hang-guard` stages read (`scripts/ci-changes.sh` lists the paths), the second job
 adds `--skip-runner-tests` and leaves out those two, which test only the test runner; pushes to `main` and the
-nightly run keep them. A bare `scripts/test.sh` runs both `mac` and `portable`. After the hosted
+nightly run keep them. On a pull request that changes only the app, its Swift tests (`IslandSurfaceTests.swift`
+aside), renders, `README.md` or docs, that job runs its release build and no stage. A bare `scripts/test.sh` runs both `mac` and `portable`. After the hosted
 gate cutover, local builds and tests are optional for the gate. UI changes require a local
 snapshot render and visual review. See [Pull requests](#pull-requests) for the required checks.
 

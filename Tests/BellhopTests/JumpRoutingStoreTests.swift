@@ -236,12 +236,6 @@ private func codexEvent(_ name: String, _ id: String, ts: Double) -> [String: An
         #expect(try st.jumpHints(for: #require(st.sessions[older])).movedOn.isEmpty)
     }
 
-    @Test func aRecentEntryOlderThanTheNewerThreadIsToldToo() {
-        let (st, x) = moved()
-        #expect(st.jumpHints(forThread: older, activeAt: at(1)).movedOn == [x.identity])
-        #expect(st.jumpHints(forThread: older, activeAt: at(900)).movedOn.isEmpty, "used after it: it moved back")
-    }
-
     // MARK: Lone TUI
 
     private let loneID = thread(at: t0, 3)

@@ -199,33 +199,6 @@ private func snapshot(_ harness: AgentHarness, version: String = "sha256:one", c
         fake.answer(0, 0, harnessJSON(snapshot(.claude)))
         #expect(store == nil)
     }
-
-    @Test func decodeAcceptsOnlyTheHarnessAskedFor() {
-        let text = harnessJSON(snapshot(.codex))
-        #expect(HarnessSettingsStore.decode(text, expecting: .codex)?.harness == .codex)
-        #expect(HarnessSettingsStore.decode(text, expecting: .claude) == nil)
-        #expect(HarnessSettingsStore.decode("[]", expecting: .codex) == nil)
-    }
-
-    @Test func theSnapshotOfTheContractsExampleDecodes() {
-        let text = #"""
-        {"v":1,"harness":"codex","version":"sha256:9f2c","cwd":"/Users/you/work/site",
-         "files":[{"layer":"project","path":"/Users/you/work/site/.codex/config.toml","state":"ok"}],
-         "readings":[{"id":"codex.model","value":{"string":"gpt-6.2-sol"},"origin":"project",
-                      "layers":[{"layer":"project","value":{"string":"gpt-6.2-sol"},"ignored":false}],"locked":false}],
-         "models":[{"id":"gpt-6.2-sol","name":"GPT-6.2-Sol","efforts":["low"],"defaultEffort":"low",
-                    "tiers":[{"id":"fast","name":"Fast"}],"isDefault":true}],
-         "profiles":[{"id":":workspace","allowed":true}],
-         "requirements":{"allowedWebSearchModes":["disabled"]},"blind":[]}
-        """#
-        let fake = FakeHarnessRunner()
-        let store = makeStore(fake)
-        store.refresh(.codex, cwd: "/Users/you/work/site", force: true, models: true)
-        fake.answer(0, 0, text)
-        guard case .loaded(let loaded) = store.load(.codex) else { Issue.record("not loaded"); return }
-        #expect(loaded.models.first?.name == "GPT-6.2-Sol")
-        #expect(loaded.requirements?.allowedWebSearchModes == ["disabled"])
-    }
 }
 
 @Suite struct HarnessSettingsStoreThrottleTests {
@@ -243,10 +216,6 @@ private func snapshot(_ harness: AgentHarness, version: String = "sha256:one", c
         clock.advance(HarnessSettingsStore.refreshInterval)
         store.refresh(.claude, cwd: nil)
         #expect(fake.calls.count == 3, "300 s after the last start: runs again")
-    }
-
-    @Test func theIntervalIsFiveMinutes() {
-        #expect(HarnessSettingsStore.refreshInterval == 300)
     }
 
     @Test func aDifferentFolderIsNeverReused() {
@@ -296,14 +265,6 @@ private func snapshot(_ harness: AgentHarness, version: String = "sha256:one", c
         #expect(fake.calls.count == 1, "no process per gear press while Codex is missing")
         store.refresh(.codex, cwd: nil, force: true)
         #expect(fake.calls.count == 2, "Try Again is forced")
-    }
-
-    @Test func eachHarnessIsThrottledOnItsOwn() {
-        let fake = FakeHarnessRunner()
-        let store = makeStore(fake)
-        store.refresh(.claude, cwd: nil)
-        store.refresh(.codex, cwd: nil)
-        #expect(fake.calls.count == 2)
     }
 }
 

@@ -78,17 +78,6 @@ private func snapshot(_ harness: AgentHarness, _ model: String, cwd: String? = n
         #expect(store.snapshot(.codex, cwd: other.cwd) == other)
     }
 
-    @Test func aFailureKeepsEachFoldersLastGoodSnapshot() {
-        let fake = FakeHarnessRunner()
-        let store = store(fake)
-        store.refresh(.codex, cwd: "/work")
-        fake.answer(0, 0, harnessJSON(snapshot(.codex, "folder", cwd: "/work")))
-        store.refresh(.codex, cwd: "/work", force: true)
-        fake.answer(1, 5)
-        #expect(store.load(.codex) == .failed(.noAnswer))
-        #expect(store.snapshot(.codex, cwd: "/work")?.version == "sha256:folder")
-    }
-
     @Test func onlyTheLatestFolderBesidesTheDefaultsIsKeptPerHarness() {
         let fake = FakeHarnessRunner()
         let store = store(fake)

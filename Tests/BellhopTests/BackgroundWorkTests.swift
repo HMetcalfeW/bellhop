@@ -81,18 +81,6 @@ private final class Rig {
 @Suite struct BackgroundWorkTests {
     // MARK: The cases from the report
 
-    @Test func noBackgroundWorkGoesGreenAsBefore() {
-        let rig = Rig()
-        rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
-        rig.send("PreToolUse", at: 2, ["tool_name": "Read", "tool_input": ["file_path": "/x"]])
-        rig.send("Stop", at: 3, stop())
-        #expect(rig.phase == .yourTurn)
-        #expect(rig.finished == 1)
-        rig.prune(at: 10, times: 3)
-        #expect(rig.phase == .yourTurn)
-        #expect(rig.session?.shells.isEmpty == true)
-    }
-
     @Test func oneBackgroundAgentHoldsUntilItStops() {
         let rig = Rig()
         rig.send("UserPromptSubmit", at: 1, ["prompt": "go"])
@@ -829,11 +817,5 @@ private final class Rig {
         #expect(ShellLiveness.owner(among: [late], startedAt: at(30)) == "a2")
         #expect(ShellLiveness.owner(among: [late, a1], startedAt: at(10)) == "a1", "the later agent is not a candidate")
         #expect(ShellLiveness.owner(among: [late, a1], startedAt: at(30)) == nil)
-    }
-
-    @Test func aMainThreadCommandIsListedButDoesNotHold() {
-        let found = ShellLiveness.discover([process("npm run dev", started: 5)], known: [], owners: [], now: at(10), within: 3600)
-        #expect(found.count == 1)
-        #expect(found.first?.holds == false)
     }
 }

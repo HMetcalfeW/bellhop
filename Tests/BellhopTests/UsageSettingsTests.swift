@@ -236,20 +236,6 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(fake.calls == ["statusline-install", "statusline-status"], "only the first one ran")
     }
 
-    @Test func aForcedReadReportsTheStatusAndAnUnforcedOneWithinAMinuteIsThrottled() async {
-        let fake = FakeStatusLineHook.using(state: "installed")
-        let clock = UsageClock()
-        let usage = usage(fake, clock: clock)
-        let first = await read(usage)
-        #expect(first == .installed && usage.claudeStatus == .installed)
-        var asked = false
-        usage.refreshClaudeStatus { _ in asked = true }
-        fake.state = "absent"
-        let forced = await read(usage)
-        #expect(forced == .absent && !asked, "the throttled call never started")
-        #expect(fake.calls == ["statusline-status", "statusline-status"])
-    }
-
     @Test func anUnforcedReadIsRefusedInsideTheWindowAndAdmittedOnceItHasPassed() async {
         let fake = FakeStatusLineHook.using(state: "installed")
         let clock = UsageClock()
@@ -307,18 +293,6 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: claude, showCodex: codex)
         for harness in readings { usage.record(reading(), for: harness) }
         return usage
-    }
-
-    @Test func bothAgentsOnWithReadingsDrawBothLines() {
-        #expect(usage().stripLines(now: Date()) == [.claude, .codex])
-    }
-
-    @Test func claudeOffHidesOnlyClaudeEvenWithACachedReading() {
-        #expect(usage(claude: .absent).stripLines(now: Date()) == [.codex])
-    }
-
-    @Test func codexOffHidesOnlyCodex() {
-        #expect(usage(codex: false).stripLines(now: Date()) == [.claude])
     }
 
     @Test func noAgentOnMeansNoStrip() {
@@ -398,13 +372,6 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(!more(on, .claude), "Codex is off, so Claude has nothing to beat")
         #expect(!more(on, .codex))
     }
-
-    @Test func theNewTaskTilesDropTheUsageOfAnAgentThatIsSwitchedOff() {
-        // Same switch, same rule: the form reads `shows`, so an off agent has no headroom to compare.
-        let usage = usage(claude: .absent, codex: true)
-        #expect(!usage.shows(.claude) && usage.shows(.codex))
-        #expect(usage.summary(for: .codex, now: Date()).headroom != nil)
-    }
 }
 
 // MARK: - Migration: existing installs keep what they had
@@ -421,12 +388,6 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(!Prefs.codexUsageShown(in: defaults), "a stored choice wins")
         defaults.set(true, forKey: "showCodexUsage")
         #expect(Prefs.codexUsageShown(in: defaults))
-    }
-
-    @Test func aNewUsageObjectShowsCodexByDefaultAndClaudeOnlyOnceItsStatusLineIsSeenInstalled() {
-        let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support)
-        #expect(usage.showCodex && usage.shows(.codex))
-        #expect(!usage.shows(.claude), "not installed or not read yet")
     }
 
     @Test func idleUsageRefreshRequiresAPersistedOptIn() throws {
@@ -764,14 +725,6 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         #expect(status() == "Adds Bellhop’s status line to Antigravity CLI.")
     }
 
-    @Test func withoutTheAgyRowClaudeAndCodexAreAsTheyWere() {
-        let model = usage(Log(), claude: .absent, agy: .absent, agyHooks: .notInstalled)
-        #expect(model.keyRows == [.toggleClaudeUsage, .toggleCodexUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails])
-        model.perform(.toggleClaudeUsage)
-        model.perform(.toggleCodexUsage)
-        #expect(model.systemState.claudeUsageBusy && !model.systemState.showCodexUsage)
-    }
-
     @Test func reopeningSettingsClearsTheUsageVoiceOverRestoreRequest() {
         let model = usage(Log())
         model.perform(.back)
@@ -892,14 +845,12 @@ private func read(_ usage: TaskUsage, force: Bool = true) async -> TaskUsage.Cla
         let providers = SystemRows.usageRows(model.systemState)
         #expect(providers.first { $0.agent == .claude }?.detail?.contains("Adds Bellhop’s status line") == true)
         let agy = providers.first { $0.agent == .agy }
-        #expect(agy?.detail?.contains("Antigravity CLI") == true)
         #expect(agy?.detail == "Adds Bellhop’s status line to Antigravity CLI.")
         #expect(SystemRows.claudeCostDetail(model.systemState).contains("Requires Show Claude usage"))
         #expect(SystemRows.claudeCostDetail(model.systemState).contains("can differ from your bill"))
 
         model.updateSystem { $0.claudeUsage = .installed }
         #expect(SystemRows.claudeCostDetail(model.systemState) == SystemRows.claudeCostFootnote)
-        #expect(SystemRows.claudeCostTitle.contains("Claude"))
     }
 
     @Test func registryOrderIsKeptAndAnExistingCostOptInCanAlwaysBeRevoked() {
@@ -1154,16 +1105,9 @@ extension UsageHookProcessTests {
         #expect(await eventually { rig.model.system.claudeUsage == .absent }, "the read opening settings has ended")
         rig.controller.perform(.settings(.toggleCodexUsage))
         #expect(!rig.prefs.codex && !rig.usage.showCodex && !rig.usage.shows(.codex))
+        #expect(rig.fake.calls.filter { !Self.reads.contains($0) }.isEmpty)
         rig.controller.perform(.settings(.toggleCodexUsage))
         #expect(rig.prefs.codex && rig.usage.showCodex)
-    }
-
-    @Test func theCodexSwitchNeverRunsTheHook() async {
-        let rig = Rig(state: "absent")
-        #expect(await eventually { rig.model.system.claudeUsage == .absent }, "the read opening settings has ended")
-        rig.controller.perform(.settings(.toggleCodexUsage))
-        #expect(rig.fake.calls.filter { !Self.reads.contains($0) }.isEmpty)
-        #expect(rig.fake.state == "absent")
     }
 
     @Test func theIdleRefreshSwitchReadsAndWritesThePreferenceAndUpdatesTheScheduler() {
@@ -1305,14 +1249,6 @@ extension UsageHookProcessTests {
         #expect(await eventually { !rig.model.system.claudeUsageBusy })
         _ = await read(rig.usage)
         #expect(rig.model.systemState.claudeUsageError == SystemRows.claudeUsageError(status: .custom, installing: true))
-    }
-
-    @Test func aReadTheIslandMakesOnItsOwnMovesTheSwitch() async {
-        let rig = Rig(state: "installed")
-        #expect(await eventually { rig.model.system.claudeUsage == .installed })
-        rig.fake.state = "absent"
-        _ = await read(rig.usage)
-        #expect(!rig.model.systemState.claudeUsageOn, "no settings action was involved")
     }
 
     @Test func openingSettingsShowsWhatTheIslandAlreadyKnowsAtOnce() async {

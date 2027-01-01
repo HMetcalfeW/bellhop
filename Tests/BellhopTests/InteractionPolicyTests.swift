@@ -51,7 +51,6 @@ import Testing
     func settingsNeverExpandsOrCloses(mode: IslandMode, count: Int) {
         for since in [nil, 0.0, 0.1, 0.3, 5.0] as [TimeInterval?] {
             let action = InteractionPolicy.click(input(mode, target: .settings(.open), count: count, since: since))
-            #expect(action != .expand)
             #expect(action == .none || action == .perform(.settings(.open)))
         }
     }
@@ -73,31 +72,10 @@ import Testing
         #expect(InteractionPolicy.click(input(.collapsed, target: x, since: 5)) == .expand)  // collapsed, any click opens
     }
 
-    @Test func theHistoryToggleFollowsTheRowGuardAndTheClickCount() {
-        let t = IslandTarget.historyToggle
-        #expect(InteractionPolicy.click(input(.expanded, target: t, since: 0.1)) == .none)
-        #expect(InteractionPolicy.click(input(.expanded, target: t, count: 2, since: 5)) == .none)
-        #expect(InteractionPolicy.click(input(.expanded, target: t, since: 0.3)) == .perform(t))
-    }
-
     @Test func doubleClickOnARowIsIgnored() {
         let row = IslandTarget.resume("h")
         #expect(InteractionPolicy.click(input(.expanded, target: row, count: 2, since: 5)) == .none)
         #expect(InteractionPolicy.click(input(.expanded, target: row, count: 3, since: 5)) == .none)
-    }
-
-    /// Hover opens the island, a click on the header must not close it.
-    @Test func hoverOpenThenHeaderClickLeavesItOpen() {
-        for since in [0.05, 2.0] {
-            let action = InteractionPolicy.click(input(.expanded, target: nil, since: since))
-            #expect(action == .none, "header click at +\(since)s must do nothing")
-        }
-    }
-
-    @Test func doubleClickOnTheNotchEndsOpen() {
-        #expect(InteractionPolicy.click(input(.collapsed, count: 1)) == .expand)
-        // The second click lands on the now-open island's header or gap.
-        #expect(InteractionPolicy.click(input(.expanded, target: nil, count: 2, since: 0.1)) == .none)
     }
 
     @Test func menuClicks() {

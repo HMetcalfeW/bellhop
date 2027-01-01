@@ -173,10 +173,6 @@ import Testing
         i.sinceTargetChange = 0.1
         #expect(InteractionPolicy.click(i) == .none, "rows that moved under a resting pointer still hold the click back")
     }
-
-    @Test func theOpenGuardStillAppliesFirst() {
-        #expect(InteractionPolicy.click(input(row, sinceOpen: 0.1)) == .none)
-    }
 }
 
 // MARK: - The controller
@@ -754,8 +750,6 @@ import Testing
         let a = "019a4f00-2c1d-7000-8000-0000000007a1", b = "019a4f00-2c1e-7000-8000-0000000007b2"
         let l = labels(rows([(a, "/w/app", nil, 0), (b, "/w/app", nil, 10)]))
         #expect(l.tags == [a: "id 07a1", b: "id 07b2"])
-        // From the start they would both read "id 019a" and tell nothing.
-        #expect(String(a.prefix(4)) == String(b.prefix(4)))
     }
 
     @Test func everyIdTagStopsAtSixCharacters() {

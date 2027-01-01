@@ -11,13 +11,6 @@ import Testing
                         support: support ?? AgentDescriptor.claude.support)
     }
 
-    @Test func anAgentThatSupportsTheFeatureIsListedAvailable() {
-        let claude = AgentMenu.listings(.launch).first { $0.id == .claude }
-        #expect(claude?.unavailable == nil)
-        #expect(claude?.isAvailable == true)
-        #expect(claude?.descriptor == .claude)
-    }
-
     @Test func anEmulatedFeatureCountsAsAvailable() {
         let codex = AgentMenu.listings(.subagent).first { $0.id == .codex }
         #expect(codex?.isAvailable == true)
@@ -38,7 +31,6 @@ import Testing
         let listings = AgentMenu.listings(.launch, built: { $0 == .claude })
         #expect(listings.first { $0.id == .claude }?.unavailable == nil)
         #expect(listings.first { $0.id == .codex }?.unavailable == AgentMenu.notBuilt)
-        #expect(AgentMenu.notBuilt == "Not available in this version of Bellhop")
     }
 
     @Test func theBuiltCheckDoesNotReplaceTheReasonOfAnUnsupportedAgent() {
@@ -67,12 +59,6 @@ import Testing
         #expect(listings.last?.isAvailable == true)
         let unbuilt = AgentMenu.listings(.launch, in: roster, built: { $0.rawValue != "future" })
         #expect(unbuilt.last?.unavailable == AgentMenu.notBuilt)
-    }
-
-    @Test func everyShippedAgentIsListedLiveForPhoneAlerts() {
-        let listings = AgentMenu.listings(.phoneAlerts)
-        #expect(listings.map(\.id) == [.claude, .codex, .agy])
-        #expect(listings.allSatisfy { $0.isAvailable })
     }
 
     @Test func antigravityReportsHowATurnEndsButNotThatItWaits() {

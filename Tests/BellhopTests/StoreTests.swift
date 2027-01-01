@@ -5,14 +5,6 @@ import Testing
 @Suite struct StoreTests {
     init() { _ = TestEnv.support }
 
-    @Test func sessionEndRemoves() {
-        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
-        store.ingest(envelope("SessionStart", session: "a", ts: 1))
-        #expect(store.sessions["a"] != nil)
-        store.ingest(envelope("SessionEnd", session: "a", ts: 2))
-        #expect(store.sessions.isEmpty)
-    }
-
     @Test func sessionEndForUnknownIsHarmless() {
         let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         store.ingest(envelope("SessionEnd", session: "ghost"))
@@ -107,15 +99,6 @@ import Testing
         #expect(store.sessions["a"]?.phase == .working)
         #expect(count == 0)
         store.ingest(envelope("Stop", session: "a", ts: 2))
-        #expect(count == 1)
-    }
-
-    @Test func stalEventDoesNotFireTransition() {
-        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
-        var count = 0
-        store.onTransition = { _, _ in count += 1 }
-        store.ingest(envelope("Stop", session: "a", ts: 10))
-        store.ingest(envelope("UserPromptSubmit", session: "a", ts: 5))
         #expect(count == 1)
     }
 

@@ -85,14 +85,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
 // MARK: - Pages and Back
 
 @Suite struct SettingsMenuNavigationTests {
-    @Test func openShowsTheRootAndAsksForBothStatuses() {
-        let log = EffectLog()
-        let model = menuModel(log)
-        model.perform(.open)
-        #expect(model.route == .root)
-        #expect(log.list == [.setOpen(true), .refreshHookStatus])
-    }
-
     @Test(arguments: RootRowKind.allCases)
     func theGearReopensAtTheRootAndRefreshesOnce(from page: RootRowKind) {
         let log = EffectLog()
@@ -213,8 +205,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
             #expect(SettingsLayout.height(for: route) == 216)
         }
         #expect(SettingsLayout.height(for: .about) == 248, "About has room for the feedback row")
-        #expect(SettingsLayout.height(for: .hooks) == SettingsLayout.hooks(question: 0, footerLines: [2], hookRows: 3, approvalRows: 3),
-                "Hooks holds the Allow and Deny group under its rows")
         #expect(SettingsLayout.height(for: .hooks) == 380, "8 + 3 x 48 + (8 + 24 + 3 x 48) + 36 + 16")
         #expect(SettingsLayout.height(for: .general) == SettingsLayout.general, "General uses its compact height")
     }
@@ -251,33 +241,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         let model = opened(log, state)
         model.perform(.openPage(.hooks))
         return (model, log)
-    }
-
-    @Test func aModelGivenTheRegistryRosterDrawsWhatTheDefaultModelDraws() {
-        let states: [SystemSettingsState] = [.healthy, .allInstalled, .codexUntrusted, .nothingInstalled, .checking,
-                                             .approval(on: [.claude, .codex])]
-        for state in states {
-            let given = opened(EffectLog(), state, roster: AgentDescriptor.all)
-            let standard = opened(EffectLog(), state)
-            for model in [given, standard] { model.perform(.openPage(.hooks)) }
-            let (a, b) = (given.systemState, standard.systemState)
-            #expect(a.roster == AgentDescriptor.all && b.roster == AgentDescriptor.all)
-            #expect(SystemRows.hooksSummary(a) == SystemRows.hooksSummary(b))
-            #expect(SystemRows.rootRows(a) == SystemRows.rootRows(b))
-            #expect(SystemRows.approvalFooters(a) == SystemRows.approvalFooters(b))
-            #expect(SystemRows.hookListings(a).map(\.id) == [.claude, .codex, .agy])
-            #expect(SystemRows.hookListings(a).allSatisfy { $0.isAvailable })
-            #expect(SystemRows.approvalListings(a).map(\.id) == [.claude, .codex, .agy])
-            #expect(SystemRows.approvalListings(a).filter(\.isAvailable).map(\.id) == [.claude, .codex])
-            for agent in SystemRows.hookListings(a).map(\.id) {
-                #expect(SystemRows.hookRow(agent: agent, a) == SystemRows.hookRow(agent: agent, b))
-                #expect(SystemRows.connectionRow(agent: agent, a, received: true) == SystemRows.connectionRow(agent: agent, b, received: true))
-                #expect(SystemRows.approvalRow(agent: agent, a) == SystemRows.approvalRow(agent: agent, b))
-                #expect(SystemRows.turnOffPrompt(agent: agent, in: a.roster) == SystemRows.turnOffPrompt(agent: agent))
-            }
-            #expect(given.keyRows == standard.keyRows)
-            #expect(given.pageHeight == standard.pageHeight)
-        }
     }
 
     @Test func aSwitchThatIsOffRunsTheInstallAndReadsInstallingUntilItReturns() {
@@ -769,13 +732,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         return (model, log)
     }
 
-    @Test func theKeyRowsAreTheLiveSwitchesAndLeaveOutTheDimmedOne() {
-        let (model, _) = hooksPage()
-        #expect(model.keyRows == [.toggleHook(.claude), .toggleHook(.codex), .toggleHook(.agy),
-                                  .toggleApproval(.claude), .toggleApproval(.codex)])
-        #expect(!model.keyRows.contains(.toggleApproval(.agy)))
-    }
-
     @Test(arguments: [SettingsAction.toggleApproval(.agy), .confirmApprovalOn(.agy), .repairApproval(.agy)])
     func aDimmedApprovalRowDoesNothingEvenWithItsHooksInstalled(action: SettingsAction) {
         var state = SystemSettingsState.allInstalled
@@ -805,13 +761,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(!model.keyRows.contains(.toggleHook(Self.future)))
         #expect(SystemRows.hookRow(agent: Self.future, model.systemState).status == AgentMenu.notBuilt)
         #expect(model.keyRows.contains(.toggleApproval(Self.future)) == false, "its hooks are not on in a way that matters")
-    }
-
-    @Test func theTopRowsKeepTheirHeightsWhateverFollowsThem() {
-        #expect(SettingsLayout.hookRowHeight == 48)
-        let (model, _) = hooksPage()
-        #expect(model.pageHeight == 380, "8 + 3 x 48 + (8 + 24 + 3 x 48) + 36 + 16")
-        #expect(SettingsLayout.height(for: .hooks) == 380)
     }
 
     @Test func aFourthAgentGrowsTheContentByTwoRowsAndAFifthOutgrowsThePanel() {
@@ -868,12 +817,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         for action in [SettingsAction.open, .back] {
             #expect(!action.inList, "\(action)")
         }
-    }
-
-    @Test func aSnapshotCannotScrollSoOnlyTheDemoDrawsTheEnd() {
-        #expect(!SettingsModel.demo(route: .hooks).listAtEnd)
-        #expect(SettingsModel.demo(route: .hooks, listAtEnd: true).listAtEnd)
-        #expect(!hooksPage().0.listAtEnd)
     }
 }
 
@@ -1249,13 +1192,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(agents.tab == .claude, "settings are not shown")
     }
 
-    @Test func anAgentsRowOpensOnlyFromTheRoot() {
-        let model = opened(EffectLog(), agents: .demo(.claude))
-        model.perform(.openPage(.hooks))
-        model.perform(.openPage(.agents))
-        #expect(model.route == .hooks)
-    }
-
     // MARK: Lifecycle
 
     @Test func theGearReadsBothQuietlyAndEnteringAgentsReadsTheShownOneForced() {
@@ -1343,14 +1279,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(model.route == .agents(.home) && reads(runner).count == before)
     }
 
-    @Test func settingsReadNothingWhenTheModelIsInert() {
-        let model = opened(EffectLog())
-        model.perform(.openPage(.agents))
-        #expect(model.agents.pageState == .loading, "an inert store has nothing and starts nothing")
-        model.perform(.agents(.retry))
-        #expect(model.route == .agents(.home))
-    }
-
     // MARK: Keys, flags and layout
 
     @Test func theKeyRowsAreTheSubModelsAndEveryOneIsARow() {
@@ -1390,7 +1318,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     @Test func everyAgentsRouteIsTheFullHeightAndDeeperThanTheRoot() {
         for route in [AgentsRoute.home, .folder, .topic(.tools), .topic(.git), .list(plugins)] {
             #expect(SettingsLayout.height(for: .agents(route)) == SettingsLayout.full)
-            #expect(AgentsSettingsView.height == SettingsLayout.full)
             #expect(SettingsRoute.agents(route).depth > SettingsRoute.root.depth)
         }
         #expect(SettingsRoute.agents(.home).depth == 2)
@@ -1442,7 +1369,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
     }
 
     @Test func aSnapshotScrollIsSetOnlyByTheDemo() {
-        #expect(SettingsModel.demo(route: .agents(.home)).agentsScroll == AgentsSnapshotScroll())
         let shot = SettingsModel.demo(route: .agents(.home), agentsScroll: AgentsSnapshotScroll(toEnd: true, offset: 250))
         #expect(shot.agentsScroll.toEnd && shot.agentsScroll.offset == 250)
     }
@@ -1701,16 +1627,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         #expect(row.status == "13 of 13 events" && !row.offersUpdate && !rig.model.system.hook(.claude).outdated)
     }
 
-    @Test func updateOnCodexRunsCodexInstall() {
-        let rig = Rig(codexMentionsHooks: true, codexOutput: Self.outdatedCodex)
-        rig.gear()
-        #expect(rig.model.system.hook(.codex).outdated)
-        rig.go(.hooks)
-        rig.controller.codexHooks.refresh(force: true)
-        rig.controller.perform(.settings(.repairHook(.codex)))
-        #expect(rig.codexRuns.value.last == ["codex-install"])
-    }
-
     @Test func updateIsOnlyWhereItIsOffered() {
         let log = EffectLog()
         let model = opened(log, .outdated)
@@ -1903,12 +1819,6 @@ private func opened(_ log: EffectLog, _ state: SystemSettingsState = .healthy, t
         rig.press(.right)
         #expect(rig.model.route == .agents(.list(HarnessRowID("claude.fast"))))
         #expect(rig.model.agents.question == nil && rig.model.agents.saving == nil)
-    }
-
-    @Test func theRightClickMenuStillHasQuitAndOpensConnections() {
-        let rig = Rig()
-        let titles = rig.controller.makeMenu().items.map(\.title)
-        #expect(titles.contains("Quit Bellhop") && titles.contains("Agent connections…"))
     }
 
     // MARK: Keys

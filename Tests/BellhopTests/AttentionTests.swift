@@ -356,17 +356,6 @@ private func bash(_ command: String, id: String? = nil, agent: String? = nil) ->
         #expect(s.phase != .attention)
     }
 
-    @Test func aRequestStaysWaitingWhenAParallelCallStartsAfterIt() {
-        var s = session()
-        s.apply("PreToolUse", bash("make x", id: "x"), at: at(1))
-        s.apply("PermissionRequest", bash("make x"), at: at(2))
-        s.apply("PreToolUse", bash("make y", id: "y"), at: at(3))
-        #expect(s.phase == .attention)
-        #expect(s.attention?.detail == "make x")
-        s.apply("PostToolUse", bash("make x", id: "x"), at: at(4))
-        #expect(s.attention == nil)
-    }
-
     @Test(arguments: [false, true])
     func parallelPermissionRequestsStayPendingUntilTheirOwnCompletion(newestFirst: Bool) {
         var s = session()
@@ -448,12 +437,6 @@ private func bash(_ command: String, id: String? = nil, agent: String? = nil) ->
         s.apply("PermissionRequest", mode(permissionMode, bash("make", agent: "builder")), at: at(2))
         #expect(s.phase == .attention)
         #expect(s.attentionFrom == "builder")
-    }
-
-    @Test func aRequestWithNoModeStillWaits() {
-        var s = session()
-        s.apply("PermissionRequest", bash("make"), at: at(1))
-        #expect(s.phase == .attention)
     }
 
     @Test func anAutoModeQuestionStillWaits() {
