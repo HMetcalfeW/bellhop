@@ -257,8 +257,9 @@ override for its support folder (`Paths.support` in `SessionStore.swift`); tests
 | `.github/workflows/` | `macos-tests.yml`, `lint.yml` and `release.yml` |
 | `.agents/skills/` | Repo skills for coding agents; `.claude/skills/` links to them |
 
-`Package.swift` has four targets: the `BellhopSupport` library, the `Bellhop` and `bellhop-hook`
-executables (both depend on `BellhopSupport`), and `BellhopTests`.
+`Package.swift` has five targets: the `BellhopSupport` library, the `Bellhop` and `bellhop-hook`
+executables (both depend on `BellhopSupport`), `BellhopTests`, and `TestOrphanGuard`, a small C target linked
+into the tests only, which ends a test process that has outlived `swift test`.
 
 ## 5. Dev and release tooling
 
