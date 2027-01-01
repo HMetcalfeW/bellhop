@@ -162,6 +162,12 @@ import Testing
         #expect(entries.map(\.isClipped) == [false, true])
     }
 
+    @Test func aQuestionOneCharacterOverTheHookLimitIsNotMarkedWhole() throws {
+        let question = String(repeating: "a", count: 1_500) + "…"
+        let hook = try #require(HookDialect.claudeV1.eventWithQuestionEllipses(from: ask("words", [question])))
+        #expect(hook.wholeEllipses == 0)
+    }
+
     @Test(arguments: [("\u{0600}", ""), ("\u{0d4e}", "\u{0d4e}")])
     func hookEvidencePreservesWholeWordingWhenItsGraphemeMatchesACut(prepend: String, displayed: String) throws {
         let start = "Choose the"
