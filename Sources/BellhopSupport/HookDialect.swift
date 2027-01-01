@@ -170,7 +170,8 @@ public enum HookDialect: Equatable, Sendable {
         var mask: UInt32 = 0
         for (index, item) in items.prefix(listLimit).enumerated() {
             guard let question = (item as? [String: Any])?["question"] as? String,
-                  question.unicodeScalars.last == truncationMark, question.count == stringLimit,
+                  question.unicodeScalars.last == truncationMark,
+                  isLonger(question, than: stringLimit - 1), !isLonger(question, than: stringLimit),
                   isClippedToolInputString(question) else { continue }
             mask |= 1 << index
         }
@@ -195,7 +196,7 @@ public enum HookDialect: Equatable, Sendable {
             if key == "last_assistant_message" {
                 // The cut below drops the middle, so the whole message is judged first. A message that
                 // is not cut reaches the app whole, and the app judges it itself.
-                if text.count > messageLimit, containsSecret(text) { event[hadSecretKey] = true }
+                if isLonger(text, than: messageLimit), containsSecret(text) { event[hadSecretKey] = true }
                 event[key] = headAndTail(text)
             } else {
                 event[key] = clip(text, messageLimit)
@@ -228,11 +229,19 @@ public enum HookDialect: Equatable, Sendable {
     /// A final message keeps its beginning and its end, because an agent asks its question at the end. The app
     /// finds the join by its length and its offset (`LastMessageTail`), so these numbers are shared with it.
     private static func headAndTail(_ s: String) -> String {
-        s.count > messageLimit ? String(s.prefix(1500)) + " … " + String(s.suffix(2500)) : s
+        isLonger(s, than: messageLimit) ? String(s.prefix(1500)) + " … " + String(s.suffix(2500)) : s
     }
 
     private static func clip(_ s: String, _ n: Int) -> String {
-        s.count > n ? String(s.prefix(n)) + String(truncationMark) : s
+        isLonger(s, than: n) ? String(s.prefix(n)) + String(truncationMark) : s
+    }
+
+    /// `s.count > n` without walking the rest of a long string: a tool call can carry a whole file, and the
+    /// agent waits while the hook runs. Not `utf8.count` first: a string parsed from JSON walks itself
+    /// for that when any of it is not ASCII.
+    static func isLonger(_ s: String, than n: Int) -> Bool {
+        guard let end = s.index(s.startIndex, offsetBy: n, limitedBy: s.endIndex) else { return false }
+        return end != s.endIndex
     }
 
     private static func trim(_ v: Any, depth: Int = 0) -> Any {
