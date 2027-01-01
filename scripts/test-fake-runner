@@ -1,0 +1,9 @@
+#!/bin/bash
+# What every linked fake is a symlink to (scripts/test-linked-fakes.bash). The fake's text is the plain file
+# beside the link, and it is sourced so that $0, the arguments and the process stay the fake's own.
+# A bare name would send `.` searching PATH for the body.
+# shellcheck disable=SC1090
+case "$0" in
+  */*) . "$0.body" ;;
+  *) . "./$0.body" ;;
+esac

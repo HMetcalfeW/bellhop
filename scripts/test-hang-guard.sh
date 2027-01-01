@@ -3,6 +3,8 @@
 # Never builds anything. The guard's limits are in real seconds because time is what it measures.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=/dev/null
+. scripts/test-linked-fakes.bash
 GUARD="$PWD/scripts/hang-guard.sh"
 TEST_SH="$PWD/scripts/test.sh"
 
@@ -93,6 +95,63 @@ forget() { # NAME...
     rm -f "$dir/$name.pid" "$dir/$name.alive"
   done
 }
+# The linked fakes themselves. The copies of the helper and the runner sit in a directory with spaces, and a
+# check that writes to a link can then only harm the copy.
+copy="$dir/a checkout/scripts"
+own="$dir/own fakes"
+mkdir -p "$copy" "$own"
+copy="$(cd "$copy" && pwd)"
+cp scripts/test-linked-fakes.bash scripts/test-fake-runner "$copy/"
+chmod 755 "$copy/test-fake-runner"
+# shellcheck disable=SC2016  # the text is for the fake to expand
+printf '%s\n' '#!/bin/bash' 'printf "<%s>" "$0" "$@"; IFS= read -r line; echo " stdin=$line"; exit 7' > "$own/echoes"
+# It ends by itself if it cannot write its file, so the wait for that file ends too, and after about five minutes.
+# shellcheck disable=SC2016
+printf '%s\n' '#!/bin/bash' ': > "$1" || exit; for ((i = 0; i < 3000; i++)); do /bin/sleep 0.1; done' > "$own/waits"
+printf '%s\n' '#!/bin/sh' 'echo from-sh' > "$own/sh-fake"
+printf '%s\n' '#!/bin/bash -e' 'false; echo unreachable' > "$own/options-fake"
+# shellcheck source=/dev/null
+link_in_copy() { ( . "$copy/test-linked-fakes.bash" && link_fakes "$@" ); }
+# shellcheck disable=SC2329  # these are invoked through check
+linked() { local f; for f in "$@"; do [ -L "$f" ] && [ "$(readlink "$f")" = "$PWD/scripts/test-fake-runner" ] || return 1; done; }
+# shellcheck disable=SC2329
+linked_to_copy() { [ -L "$1" ] && [ "$(readlink "$1")" = "$copy/test-fake-runner" ]; }
+# shellcheck disable=SC2329
+plain_executable() { [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ] && [ ! -e "$1.body" ]; }
+# shellcheck disable=SC2329
+write_to() { { echo 'echo overwritten' > "$1"; } 2>/dev/null; }
+chmod +x "$own/echoes"
+link_in_copy "$own"/*
+check "a linked fake is a symlink to the runner" linked_to_copy "$own/echoes"
+check "its text is beside it, not executable" test -f "$own/echoes.body" -a ! -x "$own/echoes.body"
+check "a sh script is left as a plain executable" plain_executable "$own/sh-fake"
+check "a script whose first line has options is left as a plain executable" plain_executable "$own/options-fake"
+link_in_copy "$own"/*
+check "linking a directory again leaves its links and bodies alone" test ! -e "$own/echoes.body.body" -a ! -x "$own/echoes.body"
+check "a missing file is an error" not link_in_copy "$own/no-such-fake" 2>/dev/null
+code=0
+out="$(echo "one line" | "$own/echoes" "a b" "" c)" || code=$?
+check "a linked fake gets its \$0, arguments and stdin" test "$out" = "<$own/echoes><a b><><c> stdin=one line"
+check "a linked fake's exit status is its own" code_is 7
+code=0
+mkdir "$dir/decoys"
+echo 'echo wrong text' > "$dir/decoys/echoes.body"
+out="$(cd "$own" && echo x | PATH="$dir/decoys:$PATH" bash echoes)" || code=$?
+check "a linked fake run by bare name finds its own text, not one on PATH" test "$out" = "<echoes> stdin=x"
+"$own/waits" "$own/started" &
+echo $! > "$dir/waits.pid"
+until [ -e "$own/started" ] || ! kill -0 "$(cat "$dir/waits.pid")" 2>/dev/null; do sleep 0.05; done
+out="$(ps -ww -o args= -p "$(cat "$dir/waits.pid")")" || out=""
+check "ps shows a linked fake under its own name" test "$out" = "/bin/bash $own/waits $own/started"
+forget waits
+check "writing to a linked fake fails" not write_to "$own/echoes"
+check "the failed write leaves the runner as it was" cmp -s scripts/test-fake-runner "$copy/test-fake-runner"
+rm -f "$own/echoes"
+printf '%s\n' '#!/bin/bash' 'echo second text' > "$own/echoes"
+link_in_copy "$own/echoes"
+check "a fake written again is a link again" linked_to_copy "$own/echoes"
+check "a fake written again runs its new text" test "$("$own/echoes")" = "second text"
+
 # record NAME PID, from a fake: the pid is written after the liveness mark, so a reader that sees the
 # pid file also sees whether the helper was alive.
 cat > "$fakes/record" <<'STUB'
@@ -100,7 +159,7 @@ cat > "$fakes/record" <<'STUB'
 if kill -0 "$2" 2>/dev/null; then echo alive > "$FAKE_DIR/$1.alive"; fi
 echo "$2" > "$FAKE_DIR/$1.pid"
 STUB
-chmod +x "$fakes/record"
+link_fakes "$fakes/record"
 
 # Swift Testing output, then silence, with a grandchild. It ends in `exec sleep`, so the pid it records for
 # itself is the process that sleeps.
@@ -150,7 +209,8 @@ cat > "$fakes/plain-hang" <<'STUB'
 for i in $(seq 25); do printf 'fakeline-%02d\n' "$i"; done
 sleep 300
 STUB
-chmod +x "$fakes"/*
+link_fakes "$fakes"/*
+check "the fakes of this suite are links to the one runner" linked "$fakes"/{record,hang,talk,exit3,slow-build,steady,plain-hang}
 
 run 5 -- "$fakes/talk"
 check "a passing command exits 0" code_is 0
@@ -195,8 +255,8 @@ run 3 -- "$fakes/steady"
 check "steady output for longer than the limit is not a hang" code_is 0
 check "steady output is relayed to the end" out_has "progress 20"
 
-# No Swift Testing lines: the last 20 lines are the report. 5 s, because a new file's first run can take
-# over a second to start on a busy Mac, and a 1 s limit could leave the report empty.
+# No Swift Testing lines: the last 20 lines are the report. 5 s, because on a busy Mac the fake can take over a
+# second to print, and a 1 s limit could leave the report empty.
 run 5 -- "$fakes/plain-hang"
 check "a hang without Swift Testing lines exits 124" code_is 124
 check "the last line is in the report" err_has "fakeline-25"
@@ -235,7 +295,7 @@ echo '{"kind":"event","payload":{"kind":"testStarted","testID":"M.S/wiredThrough
 # Bounded so an unguarded run ends, with status 0, instead of hanging this test.
 sleep 15
 STUB
-chmod +x "$fakes/bin/swift"
+link_fakes "$fakes/bin/swift"
 code=0
 PATH="$fakes/bin:$PATH" FAKE_DIR="$dir" BELLHOP_TEST_HANG_SECONDS=1 "$TEST_SH" unit >"$dir/out" 2>"$dir/err" </dev/null || code=$?
 out="$(cat "$dir/out")"
@@ -395,7 +455,7 @@ sleep 300 &
 } >> "$FAKE_EVENTS"
 exec sleep 300
 STUB
-chmod +x "$fakes/garbled"
+link_fakes "$fakes/garbled"
 
 : > "$dir/events.jsonl"
 forget fake grandchild
@@ -417,7 +477,7 @@ if kill -0 "$(cat "$FAKE_DIR/fake.pid")" 2>/dev/null; then echo alive > "$FAKE_D
 echo "python3 broke" >&2
 exit 1
 STUB
-chmod +x "$fakes/pybin/python3"
+link_fakes "$fakes/pybin/python3"
 : > "$dir/events.jsonl"
 forget fake grandchild
 rm -f "$dir/py.state"
@@ -439,7 +499,7 @@ cat > "$fakes/many-issues" <<'STUB'
 } >> "$FAKE_EVENTS"
 exec sleep 300
 STUB
-chmod +x "$fakes/many-issues"
+link_fakes "$fakes/many-issues"
 : > "$dir/events.jsonl"
 FAKE_EVENTS="$dir/events.jsonl" run 2 --after "Test run started" --events "$dir/events.jsonl" -- "$fakes/many-issues"
 check "a run with many issues still ends in 124" code_is 124
@@ -468,7 +528,7 @@ if [ -n "${FAKE_HANG:-}" ]; then
 fi
 exit "${FAKE_EXIT:-0}"
 STUB
-chmod +x "$fakes/detach"
+link_fakes "$fakes/detach"
 # shellcheck disable=SC2329  # these are invoked through check
 run_dir_gone() { [ -s "$dir/tmpdir" ] && [ ! -e "$(cat "$dir/tmpdir")" ]; }
 # shellcheck disable=SC2329
@@ -557,7 +617,7 @@ cat > "$fakes/psfail/ps" <<'STUB'
 #!/bin/bash
 exit 1
 STUB
-chmod +x "$fakes/psfail/ps"
+link_fakes "$fakes/psfail/ps"
 # shellcheck disable=SC2329  # invoked through check
 with_failing_ps() {
   local saved="$PATH" status=0
@@ -585,7 +645,7 @@ cat > "$fakes/bystand" <<'STUB'
 echo "$TMPDIR" > "$FAKE_DIR/tmpdir"
 until [ -e "$FAKE_DIR/go" ]; do /bin/sleep 0.1; done
 STUB
-chmod +x "$fakes/bystand"
+link_fakes "$fakes/bystand"
 forget live lookalike orphan
 rm -f "$dir/tmpdir" "$dir/go"
 code=0
@@ -734,7 +794,7 @@ echo "${pgid:-lookup-failed}" > "$FAKE_DIR/pgid"
 until [ -e "$FAKE_DIR/go" ]; do /bin/sleep 0.05; done
 exit "${FAKE_EXIT:-0}"
 STUB
-chmod +x "$fakes/sleepbin/sleep" "$fakes/finish-late"
+link_fakes "$fakes/sleepbin/sleep" "$fakes/finish-late"
 # shellcheck disable=SC2329  # invoked through check
 found_its_group() { case "$(cat "$dir/pgid" 2>/dev/null)" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 rm -f "$dir/sleeps" "$dir/go" "$dir/pgid"
@@ -768,7 +828,7 @@ cat > "$fakes/structured" <<'STUB'
 # Bounded so a guard that never fires ends the run with status 0.
 exec /bin/sleep "${FAKE_SILENCE:-15}"
 STUB
-chmod +x "$fakes/structured"
+link_fakes "$fakes/structured"
 for records in compact spaced started-only; do
   : > "$dir/events.jsonl"
   forget fake
@@ -792,7 +852,7 @@ echo "$TMPDIR" > "$FAKE_DIR/tmpdir"
 "$FAKE_DIR/fakes/record" grandchild $!
 exec /bin/sleep 300
 STUB
-chmod +x "$fakes/quiet"
+link_fakes "$fakes/quiet"
 mkdir -p "$fakes/sleepfail"
 cat > "$fakes/sleepfail/sleep" <<'STUB'
 #!/bin/bash
@@ -807,7 +867,7 @@ if [ "$n" -eq 3 ]; then
 fi
 exec /bin/sleep "$@"
 STUB
-chmod +x "$fakes/sleepfail/sleep"
+link_fakes "$fakes/sleepfail/sleep"
 # shellcheck disable=SC2329  # invoked through check
 reader_ended() { [ "$reader_state" = ended ]; }
 forget fake grandchild
@@ -864,7 +924,7 @@ sh -c 'trap "" TERM; while :; do /bin/sleep 1; done' >/dev/null 2>&1 </dev/null 
 echo "after the start"
 exit "${FAKE_EXIT:-0}"
 STUB
-chmod +x "$fakes/straggler"
+link_fakes "$fakes/straggler"
 forget straggler stubborn
 run 5 -- "$fakes/straggler"
 check "a command that leaves helpers behind still exits 0" code_is 0
@@ -924,7 +984,7 @@ echo "◇ Test run started."
 echo "◇ Test b() started."
 wait
 STUB
-chmod +x "$fakes/darwin/uname" "$fakes/linux/uname" "$fakes/sample" "$fakes/swiftpm-testing-helper" "$fakes/test-driver"
+link_fakes "$fakes/darwin/uname" "$fakes/linux/uname" "$fakes/sample" "$fakes/swiftpm-testing-helper" "$fakes/test-driver"
 # shellcheck disable=SC2329  # invoked through check
 in_order() { # TEXT... : each text appears in the guard's stderr, on a later line than the one before
   local last=0 text n
