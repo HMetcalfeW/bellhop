@@ -237,7 +237,8 @@ public enum HookDialect: Equatable, Sendable {
     }
 
     /// `s.count > n` without walking the rest of a long string: a tool call can carry a whole file, and the
-    /// agent waits while the hook runs. Not `utf8.count` first: a string parsed from JSON walks itself for that.
+    /// agent waits while the hook runs. Not `utf8.count` first: a string parsed from JSON walks itself
+    /// for that when any of it is not ASCII.
     static func isLonger(_ s: String, than n: Int) -> Bool {
         guard let end = s.index(s.startIndex, offsetBy: n, limitedBy: s.endIndex) else { return false }
         return end != s.endIndex
