@@ -15,8 +15,16 @@ done
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK="$HERE/check-banned.sh"
 TMP="$(mktemp -d)"
-# Checks still running after an early exit write here, so they end before it goes.
-trap 'wait; rm -rf "$TMP"' EXIT
+# Checks still running after an early exit write here, so they end before it goes. They are told to, because a
+# background job ignores Ctrl-C.
+# shellcheck disable=SC2329  # invoked through the EXIT trap
+cleanup() {
+  local pid
+  for pid in $(jobs -p); do kill "$pid" 2>/dev/null || true; done
+  wait
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
 
 PASS=0
 FAIL=0
@@ -88,6 +96,31 @@ for sh in "${SHELLS[@]}"; do
     fi
   done
 done
+
+# Ctrl-C stops checks that are still running. This script runs itself with a check that sleeps and then leaves
+# a file, in a process group of its own, as a terminal would. perl restores an INT that the caller ignored.
+if [ -z "${CHECK_SCRIPT:-}" ]; then
+  mkdir "$TMP/stuck" "$TMP/stuck-tmp"
+  # shellcheck disable=SC2016  # the fake expands these, not this script
+  echo ': >"$STUCK/started.$$"; exec perl -e "sleep 60; open(F, q(>), shift)" "$STUCK/ran-on"' >"$TMP/stuck.sh"
+  set -m
+  STUCK="$TMP/stuck" CHECK_SCRIPT="$TMP/stuck.sh" TMPDIR="$TMP/stuck-tmp" \
+    perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die' "$BASH" "$HERE/test-check-banned.sh" >/dev/null 2>&1 &
+  stuck=$!
+  set +m
+  until [ "$(find "$TMP/stuck" -name 'started.*' | wc -l)" -eq $((${#SHELLS[@]} * ${#LOCALES[@]})) ] \
+    || ! kill -0 "$stuck" 2>/dev/null; do sleep 0.1; done
+  kill -INT -- "-$stuck" 2>/dev/null || true
+  rc=0
+  wait "$stuck" || rc=$?
+  left="$(ls "$TMP/stuck-tmp")"
+  # 130, or 129 from bash 3.2 when the signal ends its `wait`.
+  if [ "$rc" -gt 128 ] && [ ! -e "$TMP/stuck/ran-on" ] && [ -z "$left" ] && ! kill -0 -- "-$stuck" 2>/dev/null; then
+    PASS=$((PASS + 1)); echo "ok   - Ctrl-C stops the checks that are running"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL - Ctrl-C did not stop the running checks (exit $rc, left '$left')"
+  fi
+fi
 
 # The signal check (d) needs the one file that may signal, and every pinned file with its pinned lines:
 # a missing file or line is a stale pin. Each baseline repo holds them, as the real tree does.
