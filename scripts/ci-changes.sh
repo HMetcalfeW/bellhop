@@ -29,7 +29,7 @@ is_docs() { # PATH
 # and IslandSurfaceTests.swift counts because it is read to check the annotations test.sh writes.
 affects_runner_tests() { # PATH
   case "$1" in
-    scripts/test.sh|scripts/hang-guard.sh|scripts/blocking-test-suites.txt|scripts/test-*) return 0 ;;
+    scripts/test.sh|scripts/hang-guard.sh|scripts/build-slot.py|scripts/blocking-test-suites.txt|scripts/test-*) return 0 ;;
     scripts/ci-changes.sh|.github/workflows/*) return 0 ;;
     Tests/BellhopTests/IslandSurfaceTests.swift) return 0 ;;
     # Another spelling of a path, or several in one, could hide any of the above.

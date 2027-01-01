@@ -13,9 +13,11 @@ unset GITHUB_ACTIONS BELLHOP_BUILD_SLOTS BELLHOP_BUILD_SLOT_HELD BELLHOP_BUILD_S
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-build-slot-tests.XXXXXXXX")"
 dir="$(cd "$dir" && pwd -P)"
 pids=()
+stopped=""  # the process group of a waiter under SIGSTOP
 # shellcheck disable=SC2329  # invoked by the trap
 cleanup() {
   local p
+  [ -z "$stopped" ] || kill -KILL -- "-$stopped" 2>/dev/null || true
   for p in ${pids[@]+"${pids[@]}"}; do kill -KILL "$p" 2>/dev/null || true; done
   rm -rf "$dir"
 }
@@ -89,12 +91,49 @@ start() { # NAME: sets $owner
 }
 stop() { kill -KILL "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; }
 
+# Two takes that overlap say nothing while there is a slot for each. The first is held just after its first
+# lock, which makes the overlap certain and leaves nothing to which of two starts is faster.
+cat > "$dir/paused-take.py" <<'PY'
+import fcntl, os, runpy, sys, time
+locked, go, script = sys.argv[1:4]
+real = fcntl.flock
+def flock(fd, mode):
+    real(fd, mode)
+    fcntl.flock = real
+    open(locked, "w").close()
+    parent = os.getppid()
+    while not os.path.exists(go) and os.getppid() == parent:
+        time.sleep(0.05)
+fcntl.flock = flock
+sys.argv = [script] + sys.argv[4:]
+runpy.run_path(script, run_name="__main__")
+PY
+cat > "$dir/paused-owner" <<'STUB'
+#!/bin/bash
+python3 -I "$FAKE_DIR/paused-take.py" "$FAKE_DIR/p.locked" "$FAKE_DIR/p.go" "$SLOT" take --for $$ >"$FAKE_DIR/p.holder"
+: >"$FAKE_DIR/p.done"
+exec sleep 600
+STUB
+bash "$dir/paused-owner" 2>"$dir/p.err" &
+p=$!; pids+=("$p")
+check "a take reaches its first lock" until_true test -e "$dir/p.locked"
+start a; a=$owner
+check "a take that overlaps it gets the other slot" until_true has_slot a
+check "and says nothing" empty "$dir/a.err"
+: >"$dir/p.go"
+check "the first take goes on" until_true has_slot p
+check "and says nothing either" empty "$dir/p.err"
+stop "$p"
+stop "$a"
+check "both slots are free again" until_true held_is 0
+
 # Two run, a third waits, and it goes on when one of them ends.
 start a; a=$owner
 start b; b=$owner
 check "two takers get a slot" until_true has_slot a
 check "the second taker too" until_true has_slot b
 check "a taker that does not wait says nothing" empty "$dir/a.err"
+check "nor does the second" empty "$dir/b.err"
 check "take prints the holder's pid" grep -Eqx '[0-9]+' "$dir/a.holder"
 check "the holder is alive" alive "$(cat "$dir/a.holder")"
 check "two slots are held" held_is 2
@@ -107,17 +146,43 @@ for name in a b; do
     grep -Eq "pid $pid \\(owner $name\\) in $PWD since [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}" "$dir/c.err"
 done
 check "the third taker has no slot" test ! -e "$dir/c.done"
-# A fourth waits behind the third, in the order they came.
 start d; d=$owner
 check "a fourth taker waits" until_true waiting d
+# shellcheck disable=SC2329  # invoked through until_true
+one_goes_on() { has_slot c || has_slot d; }
+# shellcheck disable=SC2329  # invoked through check
+not_both() { ! { has_slot c && has_slot d; }; }
 stop "$a"
-check "the third taker goes on when a slot's owner ends" until_true has_slot c
-check "the fourth taker still waits" test ! -e "$dir/d.done"
+check "a waiting taker goes on when a slot's owner ends" until_true one_goes_on
+check "the other still waits" not_both
 stop "$b"
-check "the fourth taker goes on next" until_true has_slot d
+check "the other goes on when the second slot's owner ends" until_true has_slot c
+check "so that both have had a slot" until_true has_slot d
 stop "$c"
 stop "$d"
 check "SIGKILL of the owners frees both slots" until_true held_is 0
+
+# A waiter that is stopped holds nothing up: the slots it waited for go to the next run.
+start a; a=$owner
+start b; b=$owner
+until_true has_slot a; until_true has_slot b
+set -m
+start c; c=$owner
+set +m
+stopped="$c"
+check "a taker waits before it is stopped" until_true waiting c
+kill -STOP -- "-$c"
+stop "$a"
+stop "$b"
+check "the slots are free while the waiter is stopped" until_true held_is 0
+start d; d=$owner
+check "a run goes ahead past a stopped waiter" until_true has_slot d
+check "and says nothing about waiting" empty "$dir/d.err"
+kill -KILL -- "-$c" 2>/dev/null || true
+wait "$c" 2>/dev/null || true
+stopped=""
+stop "$d"
+check "the slot is freed after it" until_true held_is 0
 
 # The slot follows the owner, not what the owner started.
 for kqueue in kqueue no-kqueue; do
@@ -177,7 +242,7 @@ said_twice() { [ "$(grep -c 'waiting for a slot' "$dir/c.err")" -ge 2 ]; }
 check "a wait says again who holds the slots" until_true said_twice
 stop "$c"
 
-# A waiter whose owner is killed goes too, whether it waits for a slot or behind another waiter.
+# A waiter whose owner is killed goes too, each of them when there are several.
 mkfifo "$dir/w1.pipe" "$dir/w2.pipe"
 for w in w1 w2; do
   { cat "$dir/$w.pipe" >"$dir/$w.err"; : >"$dir/$w.eof"; } &
@@ -187,13 +252,12 @@ for w in w1 w2; do
   pids+=("$!")
   until_true waiting "$w"
 done
-check "the waiter behind another waits" waiting w2
 # shellcheck disable=SC2154  # set by eval
 stop "$w2"
-check "a queued waiter ends when its owner is killed" until_true test -e "$dir/w2.eof"
+check "a second waiter ends when its owner is killed" until_true test -e "$dir/w2.eof"
 # shellcheck disable=SC2154
 stop "$w1"
-check "a polling waiter ends when its owner is killed" until_true test -e "$dir/w1.eof"
+check "the first waiter ends when its owner is killed" until_true test -e "$dir/w1.eof"
 
 # Nothing queues, and the directory is not even made, when no slot is wanted. Both real slots are taken.
 take() { # [ENV...]: a take by this script, its status in $code
@@ -229,8 +293,8 @@ if [ "$(id -u)" -ne 0 ]; then
   unusable "another user's directory" /usr "belongs to another user"
 fi
 mkdir "$dir/trap"
-ln -s "$dir/trap-target" "$dir/trap/queue"
-unusable "a symlinked lock file" "$dir/trap" "trap/queue"
+ln -s "$dir/trap-target" "$dir/trap/slot-1"
+unusable "a symlinked lock file" "$dir/trap" "trap/slot-1"
 check "the symlinked lock file's target is not made" test ! -e "$dir/trap-target"
 mkdir -m 755 "$dir/open"
 take BELLHOP_BUILD_SLOTS_DIR="$dir/open"
@@ -311,7 +375,8 @@ for script in test.sh gate.sh; do
     if [ "$script" = test.sh ]; then
       TMPDIR="$dir/tmp" "$TEST_SH" hook >"$dir/signal.log" 2>&1 &
     else
-      BELLHOP_GATE_SWIFT=/usr/bin/true "$GATE_SH" --out "$dir/gate-out" >"$dir/signal.log" 2>&1 &
+      BELLHOP_GATE_SWIFT=/usr/bin/true BELLHOP_GATE_TEST=/usr/bin/false \
+        "$GATE_SH" --out "$dir/gate-out" >"$dir/signal.log" 2>&1 &
     fi
     waiter=$!; pids+=("$waiter")
     set +m
@@ -333,6 +398,54 @@ for script in test.sh gate.sh; do
 done
 stop "$a"
 stop "$b"
+
+# A TERM that lands before the background job has become `take` is lost, so the scripts send it until the job
+# is gone. This stand-in for `take` ignores the first one. /bin/bash is 3.2 on a Mac.
+mkdir -p "$dir/stubborn/scripts"
+cp "$TEST_SH" "$GATE_SH" "$dir/stubborn/scripts/"
+cat > "$dir/stubborn/scripts/build-slot.py" <<'PY'
+import os, signal, time
+seen = []
+def term(*_):
+    if seen:
+        os._exit(0)
+    seen.append(True)
+signal.signal(signal.SIGTERM, term)
+with open(os.path.join(os.environ["FAKE_DIR"], "stubborn.ready"), "w") as ready:
+    ready.write(str(os.getpid()))
+parent = os.getppid()
+while os.getppid() == parent:
+    time.sleep(0.05)
+PY
+# gate.sh reads HEAD before it waits.
+(
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+  git -C "$dir/stubborn" init -q
+  git -C "$dir/stubborn" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init
+)
+for interp in bash /bin/bash; do
+  for script in test.sh gate.sh; do
+    rm -rf "$dir/stubborn.ready" "$dir/stubborn-out"
+    if [ "$script" = test.sh ]; then
+      TMPDIR="$dir/tmp" "$interp" "$dir/stubborn/scripts/test.sh" hook >"$dir/stubborn.log" 2>&1 &
+    else
+      BELLHOP_GATE_SWIFT=/usr/bin/true BELLHOP_GATE_TEST=/usr/bin/false \
+        "$interp" "$dir/stubborn/scripts/gate.sh" --out "$dir/stubborn-out" >"$dir/stubborn.log" 2>&1 &
+    fi
+    waiter=$!; pids+=("$waiter")
+    check "[$interp] $script waits on its take" until_true test -s "$dir/stubborn.ready"
+    kill -TERM "$waiter"
+    if until_true gone "$waiter"; then
+      code=0
+      wait "$waiter" || code=$?
+    else
+      stop "$waiter"
+      code=none
+    fi
+    check "[$interp] $script sends TERM again when the first is lost, and exits 143" test "$code" = 143
+    check "[$interp] $script leaves no take behind" until_true gone "$(cat "$dir/stubborn.ready")"
+  done
+done
 check "no slot is held at the end" until_true held_is 0
 
 [ "$fail" -eq 0 ] && echo "build slot tests passed"

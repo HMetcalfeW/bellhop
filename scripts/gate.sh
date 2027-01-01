@@ -6,9 +6,10 @@
 #
 #   scripts/gate.sh [--out NEW_DIR] [--runs N] [--post-status]     N is 1 to 999, default 1
 #
-# It first queues for one of two build slots shared by every session on the machine (scripts/build-slot.py),
-# and holds it until it exits; the test runs do not queue again. BELLHOP_BUILD_SLOTS=off skips the queue, as
-# does GITHUB_ACTIONS=true.
+# Before it builds, it waits for one of two build slots shared by every session on the machine
+# (scripts/build-slot.py), and holds it until it exits; the test runs do not wait again.
+# BELLHOP_BUILD_SLOTS=off skips the wait, as does GITHUB_ACTIONS=true. The checkout and --out are checked
+# before the wait, and read again after it, so the run reports the commit and tree it builds.
 #
 # NEW_DIR (default a new temp dir) keeps the logs, renders and build. It must be new or empty: SwiftPM warns
 # only when it compiles a file, so a cached build would hide warnings. In a sandbox, set
@@ -56,19 +57,6 @@ fi
 cd "$(dirname "$0")/.."
 # `--untracked-files=normal` keeps a caller's status.showUntrackedFiles=no from hiding new files.
 tree_status() { git status --porcelain --untracked-files=normal; }
-if tree="$(tree_status)"; then tree_known=1; else tree_known=0; fi
-# Read before anything is created, so an unreadable HEAD is refused with nothing left behind.
-head="$(git rev-parse HEAD)" || {
-  echo "could not read HEAD (git rev-parse HEAD failed): run the gate in a git checkout that has a commit" >&2
-  exit 2; }
-if [ "$post_status" -eq 1 ]; then
-  # Before the output directory exists, so a refusal leaves nothing. If git cannot report the tree's state,
-  # the tree is not taken as clean.
-  [ "$tree_known" -eq 1 ] || { echo "--post-status could not inspect the working tree (git status failed)" >&2; exit 2; }
-  [ -z "$tree" ] || {
-    echo "--post-status needs a clean tree (git status --porcelain must print nothing): a status describes one commit. Commit or remove the changes, then run again." >&2
-    exit 2; }
-fi
 swift_cmd="${BELLHOP_GATE_SWIFT:-swift}"
 test_cmd="${BELLHOP_GATE_TEST:-scripts/test.sh}"
 gh_cmd="${BELLHOP_GATE_GH:-gh}"
@@ -96,32 +84,76 @@ inside_checkout() {
     d="${d%/*}"; [ -n "$d" ] || d=/
   done
 }
-if [ -n "$out" ]; then
-  if [ -e "$out" ] || [ -L "$out" ]; then
-    [ -d "$out" ] || { echo "--out $out exists and is not a directory: use a new, empty directory" >&2; exit 2; }
-    # -H follows a symlink given as --out; find prints the path, so a file named with a newline shows up.
-    listing="$(find -H "$out" -mindepth 1 -maxdepth 1 -print -quit)" || {
-      echo "--out $out cannot be read: use a new, empty directory" >&2; exit 2; }
-    [ -z "$listing" ] || {
-      echo "--out $out is not empty: use a new, empty directory (old logs and an old release build in it can hide warnings)" >&2
+# Sets tree_known, tree and head, and refuses a checkout or output directory that cannot be used. It creates
+# nothing.
+preflight() {
+  if tree="$(tree_status)"; then tree_known=1; else tree_known=0; fi
+  head="$(git rev-parse HEAD)" || {
+    echo "could not read HEAD (git rev-parse HEAD failed): run the gate in a git checkout that has a commit" >&2
+    exit 2; }
+  if [ "$post_status" -eq 1 ]; then
+    # If git cannot report the tree's state, the tree is not taken as clean.
+    [ "$tree_known" -eq 1 ] || { echo "--post-status could not inspect the working tree (git status failed)" >&2; exit 2; }
+    [ -z "$tree" ] || {
+      echo "--post-status needs a clean tree (git status --porcelain must print nothing): a status describes one commit. Commit or remove the changes, then run again." >&2
       exit 2; }
   fi
-  anc="$(nearest_dir "$out")" || {
-    echo "--out $out runs through something that is not a directory, or uses . or .. below what exists: use a new, empty directory" >&2
-    exit 2; }
-else
-  base="${TMPDIR:-/tmp}"
-  [ -d "$base" ] || { echo "TMPDIR ($base) is not a directory, and no --out was given" >&2; exit 2; }
-  anc="$(cd -P "$base" && pwd -P)"
-fi
-if [ "$post_status" -eq 1 ] && inside_checkout "$anc"; then
   if [ -n "$out" ]; then
-    echo "--post-status needs --out outside the checkout (its logs would count as changes): $out" >&2
+    if [ -e "$out" ] || [ -L "$out" ]; then
+      [ -d "$out" ] || { echo "--out $out exists and is not a directory: use a new, empty directory" >&2; exit 2; }
+      # -H follows a symlink given as --out; find prints the path, so a file named with a newline shows up.
+      listing="$(find -H "$out" -mindepth 1 -maxdepth 1 -print -quit)" || {
+        echo "--out $out cannot be read: use a new, empty directory" >&2; exit 2; }
+      [ -z "$listing" ] || {
+        echo "--out $out is not empty: use a new, empty directory (old logs and an old release build in it can hide warnings)" >&2
+        exit 2; }
+    fi
+    anc="$(nearest_dir "$out")" || {
+      echo "--out $out runs through something that is not a directory, or uses . or .. below what exists: use a new, empty directory" >&2
+      exit 2; }
   else
-    echo "--post-status needs TMPDIR outside the checkout (the output directory is made under it, and its logs would count as changes): $base" >&2
+    base="${TMPDIR:-/tmp}"
+    [ -d "$base" ] || { echo "TMPDIR ($base) is not a directory, and no --out was given" >&2; exit 2; }
+    anc="$(cd -P "$base" && pwd -P)"
   fi
-  exit 2
-fi
+  if [ "$post_status" -eq 1 ] && inside_checkout "$anc"; then
+    if [ -n "$out" ]; then
+      echo "--post-status needs --out outside the checkout (its logs would count as changes): $out" >&2
+    else
+      echo "--post-status needs TMPDIR outside the checkout (the output directory is made under it, and its logs would count as changes): $base" >&2
+    fi
+    exit 2
+  fi
+}
+
+# The wait is in the background because bash holds a trap back while a foreground command runs. It is ended
+# with TERM, since a background job of a script ignores SIGINT. A TERM that comes before the job has become
+# the new program is lost, so it is sent until the job is gone.
+slot_take="" slot_signal=0
+stop_slot_wait() { # STATUS
+  while kill -TERM "$slot_take" 2>/dev/null; do sleep 0.1 || true; done
+  wait "$slot_take" 2>/dev/null || true
+  exit "$1"
+}
+take_slot() {
+  trap 'slot_signal=129' HUP
+  trap 'slot_signal=130' INT
+  trap 'slot_signal=143' TERM
+  python3 -I scripts/build-slot.py take --for $$ --command "$slot_command" >/dev/null &
+  slot_take=$!
+  trap 'stop_slot_wait 129' HUP
+  trap 'stop_slot_wait 130' INT
+  trap 'stop_slot_wait 143' TERM
+  [ "$slot_signal" -eq 0 ] || stop_slot_wait "$slot_signal"
+  wait "$slot_take" || echo "build slots: not queueing, scripts/build-slot.py failed" >&2
+  trap - HUP INT TERM
+  export BELLHOP_BUILD_SLOT_HELD=1
+}
+
+# Once before the wait, so that a refusal is immediate, and again with the slot: the wait can be long.
+preflight
+take_slot
+preflight
 [ -n "$out" ] || out="$(mktemp -d "$base/bellhop-gate.XXXXXX")"
 mkdir -p "$out"
 # A `..` after a symlink means one directory to the shell and another to the kernel, so such a path is
@@ -161,27 +193,6 @@ fail_gate() { # STEP [STATUS]
   fi
   exit 1
 }
-
-# The wait is in the background because bash holds a trap back while a foreground command runs. It is ended
-# with TERM, since a background job of a script ignores SIGINT.
-slot_take="" slot_signal=0
-stop_slot_wait() { # STATUS
-  kill -TERM "$slot_take" 2>/dev/null || true
-  wait "$slot_take" 2>/dev/null || true
-  exit "$1"
-}
-trap 'slot_signal=129' HUP
-trap 'slot_signal=130' INT
-trap 'slot_signal=143' TERM
-python3 -I scripts/build-slot.py take --for $$ --command "$slot_command" >"$out/build-slot.pid" &
-slot_take=$!
-trap 'stop_slot_wait 129' HUP
-trap 'stop_slot_wait 130' INT
-trap 'stop_slot_wait 143' TERM
-[ "$slot_signal" -eq 0 ] || stop_slot_wait "$slot_signal"
-wait "$slot_take" || echo "build slots: not queueing, scripts/build-slot.py failed" >&2
-trap - HUP INT TERM
-export BELLHOP_BUILD_SLOT_HELD=1
 
 echo "== release build (fresh build path)"
 rc=0

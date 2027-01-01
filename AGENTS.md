@@ -59,7 +59,7 @@ swift build -c release                # must finish with zero warnings (CI fails
 - **Process limit.** Many parallel builds and test runs exhaust the per-user process limit
   ("fork failed: resource temporarily unavailable"), and that breaks every session on the Mac. Run
   at most two `scripts/test.sh` or release builds at once across all sessions. `scripts/test.sh`
-  (every mode but `portable`) and `scripts/gate.sh` queue for those two slots by themselves
+  (every mode but `portable`) and `scripts/gate.sh` wait for one of those two slots by themselves
   (`scripts/build-slot.py`), so write no lock or wait loop of your own; a waiting run names who holds
   them. A direct `swift build` does not queue and still counts. Give builders focused runs; one
   session runs the full gate. If a shell says "fork failed", wait 30 s and retry.

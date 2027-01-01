@@ -10,8 +10,8 @@
 # this script and hang-guard.sh). A new stage belongs to `mac` unless it is proven on a hosted Linux
 # runner; scripts/test-test-entry.sh pins the groups.
 #
-# Every mode but `portable` first queues for one of two build slots shared by every session on the machine
-# (scripts/build-slot.py), and holds it until it exits. What it runs does not queue again.
+# Every mode but `portable` first waits for one of two build slots shared by every session on the machine
+# (scripts/build-slot.py), and holds it until it exits. What it runs does not wait again.
 #
 # Exit status: 1 if a stage failed or a selected stage was not run (one failure does not stop the rest), 2 for
 # a usage error or a bad setting, 129, 130 or 143 for SIGHUP, SIGINT or SIGTERM.
@@ -165,9 +165,10 @@ remove_tmp_home() {
 # Signals the guard and waits for it (it stops its command first), then ends tee, so nothing still writes
 # to the temp files when they are removed.
 stop_guard() { # SIGNAL
-  # A wait for a build slot ends with TERM: a background job of a script ignores SIGINT.
+  # A wait for a build slot ends with TERM: a background job of a script ignores SIGINT. A TERM that comes
+  # before the job has become the new program is lost, so it is sent until the job is gone.
   if [ -n "$slot_take_pid" ]; then
-    kill -TERM "$slot_take_pid" 2>/dev/null || true
+    while kill -TERM "$slot_take_pid" 2>/dev/null; do sleep 0.1 || true; done
     wait "$slot_take_pid" 2>/dev/null || true
     slot_take_pid=""
   fi

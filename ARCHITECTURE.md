@@ -278,6 +278,9 @@ Usage is in [CONTRIBUTING.md](CONTRIBUTING.md).
   tests) and `scripts` (everything else), one hosted macOS job each. On some PRs the second job adds
   `--skip-runner-tests`, which leaves out test-entry and hang-guard, the two stages that test only the test
   runner.
+- `scripts/build-slot.py`: gives `scripts/test.sh` (every mode but `portable`) and `scripts/gate.sh` one
+  of two build slots shared by every session on the machine. A run that finds both taken waits and says
+  who holds them. `BELLHOP_BUILD_SLOTS=off` skips the wait, and so does GitHub Actions.
 - `scripts/hang-guard.sh`: runs a command in its own process group and stops it, naming the unfinished
   tests, when it prints nothing for `BELLHOP_TEST_HANG_SECONDS` (default 300). `scripts/test.sh` runs
   each `swift test` pass, the hook build and every script stage in it.

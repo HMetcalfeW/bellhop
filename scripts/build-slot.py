@@ -4,10 +4,10 @@
     python3 -I scripts/build-slot.py take --for PID [--command TEXT]
 
 PID is the caller itself: the process that needs the slot starts `take` directly. `take` blocks until a
-slot is free, starts a holder that keeps it until PID is gone, prints the holder's pid and exits 0. While it
-waits, stderr says who holds the slots. It takes nothing and prints no pid, with status 0, when no slot is
-wanted or when the lock directory cannot be used, which one line on stderr says. Status 1: PID is gone.
-Status 2: a usage error.
+slot is free, starts a holder that keeps it until PID is gone, prints the holder's pid and exits 0. While
+it waits, stderr says who holds the slots. Runs that wait are served in no particular order. It takes
+nothing and prints no pid, with status 0, when no slot is wanted or when the lock directory cannot be used,
+which one line on stderr says. Status 1: PID is gone. Status 2: a usage error.
 
 Environment:
   GITHUB_ACTIONS=true                 never queue
@@ -36,7 +36,6 @@ class Unusable(Exception):
 
 
 def say(text):
-    # os.write, because the SIGALRM handler writes too and buffered output is not reentrant.
     try:
         os.write(2, ("build slots: %s\n" % text).encode("utf-8", "replace"))
     except OSError:
@@ -66,72 +65,47 @@ def open_lock(directory, name):
     return os.open(os.path.join(directory, name), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
 
 
-def try_lock(fd, mode):
-    try:
-        fcntl.flock(fd, mode | fcntl.LOCK_NB)
-        return True
-    except BlockingIOError:
-        return False
+def take_free_slot(directory):
+    """Returns the descriptor of a slot that is now locked, or None when both are held."""
+    for name in SLOTS:
+        fd = open_lock(directory, name)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            os.close(fd)
+    return None
 
 
 def holders(directory):
+    # Read without a lock: any lock taken here could make a free slot look held to another run.
     found = []
     for name in SLOTS:
         fd = open_lock(directory, name)
         try:
-            # A shared probe: closing the descriptor drops it again.
-            if try_lock(fd, fcntl.LOCK_SH):
-                continue
-            try:
-                info = json.loads(os.pread(fd, 8192, 0).decode("utf-8"))
-                found.append("pid %d (%s) in %s since %s" % (info["pid"], info["command"], info["cwd"], info["since"]))
-            except (ValueError, KeyError, TypeError):
-                found.append("a run that has not written its details")
+            info = json.loads(os.pread(fd, 8192, 0).decode("utf-8"))
+            found.append("pid %d (%s) in %s since %s" % (info["pid"], info["command"], info["cwd"], info["since"]))
+        except (ValueError, KeyError, TypeError):
+            found.append("a run that has not written its details")
         finally:
             os.close(fd)
     return found
 
 
-class Waiter:
-    """Says who holds the slots, and ends the wait when the process it is for is gone."""
-
-    def __init__(self, directory, owner):
-        self.directory = directory
-        self.owner = owner
-        self.next_report = None
-        self.every = float(os.environ.get("BELLHOP_BUILD_SLOTS_REPORT_SECONDS") or REPORT_SECONDS)
-
-    def tick(self, *_):
+def wait_for_slot(directory, owner):
+    every = float(os.environ.get("BELLHOP_BUILD_SLOTS_REPORT_SECONDS") or REPORT_SECONDS)
+    next_report = time.monotonic()
+    while True:
         # A caller killed outright cannot stop this wait, which would then take a slot for nobody.
-        if os.getppid() != self.owner:
-            os._exit(1)
-        if self.next_report is not None and time.monotonic() >= self.next_report:
-            self.report()
-
-    def report(self):
-        self.next_report = time.monotonic() + self.every
-        try:
-            held = holders(self.directory)
-        except OSError:
-            held = []
-        say("waiting for a slot; " + ("held by " + "; ".join(held) if held else "queued behind other runs"))
-
-    def wait_for_slot(self):
-        # The queue lock orders the waiters: only the one that has it competes for a slot.
-        queue = open_lock(self.directory, "queue")
-        if not try_lock(queue, fcntl.LOCK_EX):
-            self.report()
-            fcntl.flock(queue, fcntl.LOCK_EX)
-        while True:
-            for name in SLOTS:
-                slot = open_lock(self.directory, name)
-                if try_lock(slot, fcntl.LOCK_EX):
-                    os.close(queue)
-                    return slot
-                os.close(slot)
-            if self.next_report is None:
-                self.report()
-            time.sleep(POLL_SECONDS)
+        if os.getppid() != owner:
+            sys.exit(1)
+        slot = take_free_slot(directory)
+        if slot is not None:
+            return slot
+        if time.monotonic() >= next_report:
+            next_report = time.monotonic() + every
+            say("waiting for a slot; held by " + "; ".join(holders(directory)))
+        time.sleep(POLL_SECONDS)
 
 
 def exit_watch(owner):
@@ -228,11 +202,7 @@ def take(owner, command):
             os.close(null)
             break
     directory = lock_directory()
-    waiter = Waiter(directory, owner)
-    signal.signal(signal.SIGALRM, waiter.tick)
-    signal.setitimer(signal.ITIMER_REAL, POLL_SECONDS, POLL_SECONDS)
-    slot = waiter.wait_for_slot()
-    signal.setitimer(signal.ITIMER_REAL, 0)
+    slot = wait_for_slot(directory, owner)
     details = {
         "pid": owner,
         "command": " ".join(command.split())[:200],

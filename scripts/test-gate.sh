@@ -38,6 +38,18 @@ for name in ("slot-1", "slot-2"):
     os.close(fd)
 print(held)
 STUB
+# Takes both slots, makes the file it is given, and keeps them until it is killed or its parent is gone.
+cat > "$fakes/hold.py" <<'STUB'
+import fcntl, os, sys, time
+os.makedirs(sys.argv[1], mode=0o700, exist_ok=True)
+fds = [os.open(os.path.join(sys.argv[1], name), os.O_RDWR | os.O_CREAT, 0o600) for name in ("slot-1", "slot-2")]
+for fd in fds:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+parent = os.getppid()
+while os.getppid() == parent:
+    time.sleep(0.05)
+STUB
 
 # Fake Bellhop: renders FAKE_SHOTS (space separated names) into the --snapshot dir, or fails. It exits
 # FAKE_RENDER_EXIT when that is set, and exits 0 without making the directory when FAKE_RENDER_NO_DIR is.
@@ -166,20 +178,27 @@ fail=0
 out=""
 code=0
 
-# run ARGS...: fresh state, runs gate.sh under $interp with the fakes and --out $dir/out (FAKE_NO_OUT leaves
-# --out off). SEAM_SWIFT, SEAM_TEST and SEAM_GH replace a seam, and empty means unset.
-run() {
-  rm -rf "$dir/out" "$dir"/{swift.log,test.log,bellhop.log,gh.log,gh-posts.log,git-status.log,git-rev-parse.log,leak-run.log,marker.log,slot.log}
-  code=0
+# gate ARGS...: gate.sh under $interp with the fakes and --out $dir/out (FAKE_NO_OUT leaves --out off).
+# SEAM_SWIFT, SEAM_TEST and SEAM_GH replace a seam, and empty means unset.
+gate() {
   local outarg
   outarg=(--out "$dir/out")
   [ -z "${FAKE_NO_OUT:-}" ] || outarg=()
-  out="$(FAKE_DIR="$dir" FAKE_SHOTS="${FAKE_SHOTS-0-idle-notch.png zz-brand-new.png}" \
+  FAKE_DIR="$dir" FAKE_SHOTS="${FAKE_SHOTS-0-idle-notch.png zz-brand-new.png}" \
     FAKE_GH_CWD="$(dirname "$SCRIPT")/.." FAKE_REAL_GIT="$real_git" \
     BELLHOP_GATE_SWIFT="${SEAM_SWIFT-$fakes/swift}" BELLHOP_GATE_TEST="${SEAM_TEST-$fakes/test.sh}" \
     BELLHOP_GATE_GH="${SEAM_GH-$fakes/gh}" \
     PATH="$fakes/shim:${FAKE_PATH_PREFIX:+$FAKE_PATH_PREFIX:}$PATH" \
-    "$interp" "$SCRIPT" ${outarg[@]+"${outarg[@]}"} "$@" 2>&1)" || code=$?
+    "$interp" "$SCRIPT" ${outarg[@]+"${outarg[@]}"} "$@"
+}
+fresh() {
+  rm -rf "$dir/out" "$dir"/{swift.log,test.log,bellhop.log,gh.log,gh-posts.log,git-status.log,git-rev-parse.log,leak-run.log,marker.log,slot.log}
+}
+# run ARGS...: fresh state, then gate, with its output in $out and its status in $code.
+run() {
+  fresh
+  code=0
+  out="$(gate "$@" 2>&1)" || code=$?
 }
 
 check() { # NAME CONDITION...
@@ -493,6 +512,100 @@ rm "$repo/staged.txt"
 run --post-status
 check "the refusal clears once the tree is clean" test "$code" -eq 0
 
+# A wait for a slot can be long, so what the gate vouches for is read once it has one. Another process holds
+# both slots of a directory of its own while the checkout changes under a waiting gate.
+busy="$dir/busy-slots"
+holder=0
+gate_pid=0
+# Waits for a state. The cap only bounds a broken run.
+# shellcheck disable=SC2329
+until_true() { # CONDITION...
+  local end=$((SECONDS + 120))
+  while ! "$@"; do
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 0.05
+  done
+}
+# shellcheck disable=SC2329
+gone() { ! kill -0 "$1" 2>/dev/null; }
+# shellcheck disable=SC2329
+waiting() { grep -q 'build slots: waiting for a slot' "$dir/bg.log" 2>/dev/null; }
+# shellcheck disable=SC2329
+queued_or_gone() { waiting || gone "$gate_pid"; }
+free_slots() { kill "$holder" 2>/dev/null || true; wait "$holder" 2>/dev/null || true; }
+# start_gate ARGS...: as run, in the background, with both slots taken.
+start_gate() {
+  rm -f "$dir/held" "$dir/bg.log"
+  fresh
+  python3 -I "$fakes/hold.py" "$busy" "$dir/held" &
+  holder=$!
+  until_true test -e "$dir/held"
+  BELLHOP_BUILD_SLOTS_DIR="$busy" gate "$@" >"$dir/bg.log" 2>&1 &
+  gate_pid=$!
+  until_true queued_or_gone || true
+}
+# Lets the gate go on, then sets $out and $code.
+finish_gate() {
+  free_slots
+  code=0
+  wait "$gate_pid" || code=$?
+  out="$(cat "$dir/bg.log")"
+}
+move_head() { git -C "$repo" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m "during the wait"; }
+
+start_gate --post-status
+check "a gate with no free slot waits" waiting
+check "and has made nothing while it waits" nothing_ran
+move_head
+new="$(git -C "$repo" rev-parse HEAD)"
+finish_gate
+check "a commit made during the wait is the one gated" has "Gate for $new"
+check "that gate passes" test "$code" -eq 0
+check "and posts for the commit it built" grep -q "statuses/$new state=success" "$dir/gh-posts.log"
+git -C "$repo" reset -q --hard "$sha"
+
+start_gate
+move_head
+new="$(git -C "$repo" rev-parse HEAD)"
+: > "$repo/untracked.txt"
+finish_gate
+check "a plain run names the commit it built after a wait" has "PASS $new + uncommitted changes"
+rm "$repo/untracked.txt"
+git -C "$repo" reset -q --hard "$sha"
+
+start_gate --post-status
+: > "$repo/untracked.txt"
+finish_gate
+check "--post-status refuses a file made during the wait, before anything is built" refused
+check "that refusal is the clean-tree one" has "--post-status needs a clean tree"
+rm "$repo/untracked.txt"
+
+start_gate
+mkdir -p "$dir/out"
+: > "$dir/out/old.log"
+finish_gate
+check "an --out filled during the wait is refused" test "$code" -eq 2
+check "and nothing is built in it" test ! -e "$dir/swift.log"
+
+# What can be refused at once is refused without waiting for a slot.
+: > "$repo/untracked.txt"
+start_gate --post-status
+check "an unclean tree is refused while both slots are taken" until_true gone "$gate_pid"
+finish_gate
+check "without waiting for one" lacks "waiting for a slot"
+check "with exit 2" refused
+rm "$repo/untracked.txt"
+start_gate --runs 0
+check "a bad --runs is refused while both slots are taken" until_true gone "$gate_pid"
+finish_gate
+check "without waiting for one either" lacks "waiting for a slot"
+: > "$dir/afile"
+FAKE_NO_OUT=1 start_gate --out "$dir/afile"
+check "a bad --out is refused while both slots are taken" until_true gone "$gate_pid"
+finish_gate
+check "without waiting for a slot" lacks "waiting for a slot"
+rm "$dir/afile"
+
 # Is this volume case-insensitive, as APFS is by default? Then the second mkdir fails.
 mkdir "$dir/CaseProbe"
 if mkdir "$dir/caseprobe" 2>/dev/null; then case_insensitive=0; rmdir "$dir/caseprobe"; else case_insensitive=1; fi
@@ -526,7 +639,10 @@ regression_checks() {
   FAKE_PATH_PREFIX="$fakes/gitshim" FAKE_GIT_STATUS_FAILS_FROM=1 run --post-status
   check "$t a git status that fails before the run is refused with exit 2" refused
   check "$t a git status that fails before the run says so" has "--post-status could not inspect the working tree (git status failed)"
+  # The checkout is read before the wait for a slot and again with it, so the read after the run is the third.
   FAKE_PATH_PREFIX="$fakes/gitshim" FAKE_GIT_STATUS_FAILS_FROM=2 run --post-status
+  check "$t a git status that fails once the slot is held is refused with exit 2" refused
+  FAKE_PATH_PREFIX="$fakes/gitshim" FAKE_GIT_STATUS_FAILS_FROM=3 run --post-status
   check "$t a git status that fails after the run exits 1" test "$code" -eq 1
   check "$t a git status that fails after the run says so" has "FAIL could not inspect the working tree after the run"
   check "$t a git status that fails after the run posts nothing and never calls gh" test "$(gh_calls)" -eq 0
@@ -685,6 +801,8 @@ regression_checks() {
   check "$t a bin path lookup that fails posts failure" posted_as failure "gate.sh: snapshot render failed (no release binary)"
 
   FAKE_PATH_PREFIX="$fakes/gitshim" FAKE_GIT_STATUS_FAILS_FROM=99999 FAKE_GIT_REVPARSE_FAILS_FROM=2 run --post-status
+  check "$t a git rev-parse that fails once the slot is held is refused with exit 2" refused
+  FAKE_PATH_PREFIX="$fakes/gitshim" FAKE_GIT_STATUS_FAILS_FROM=99999 FAKE_GIT_REVPARSE_FAILS_FROM=3 run --post-status
   check "$t a git rev-parse that fails after the run exits 1" test "$code" -eq 1
   check "$t a git rev-parse that fails after the run says so" has "FAIL could not read HEAD after the run"
   check "$t a git rev-parse that fails after the run posts nothing and never calls gh" test "$(gh_calls)" -eq 0
