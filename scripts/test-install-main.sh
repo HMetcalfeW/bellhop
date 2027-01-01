@@ -4,6 +4,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/install-main.sh"
+# shellcheck source=/dev/null
+. scripts/test-linked-fakes.bash
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-install-tests.XXXXXXXX")"
 holder_pid=""
@@ -37,7 +39,7 @@ echo "$wt_dir $*" >> "$FAKE_DIR/build.log"
 echo "lock=$(cat "$lock_file" 2>/dev/null || echo none) parent=$PPID" >> "$FAKE_DIR/lock-at-build.log"
 [ -z "${FAKE_BUILD_FAILS:-}" ]
 STUB
-chmod +x "$dir/proj/scripts/build.sh"
+link_fakes "$dir/proj/scripts/build.sh"
 git -C "$dir/proj" add scripts
 git -C "$dir/proj" commit -q -m "first build"
 git -C "$dir/proj" push -q origin main
@@ -315,7 +317,7 @@ echo "$holder_pid" > "$LOCK/pid"
 
 mkdir -p "$dir/fake-ps-fail"
 printf '#!/bin/bash\nexit 1\n' > "$dir/fake-ps-fail/ps"
-chmod +x "$dir/fake-ps-fail/ps"
+link_fakes "$dir/fake-ps-fail/ps"
 echo "$other_pid" > "$LOCK/pid"
 PATH="$dir/fake-ps-fail:$PATH" install
 check "a failing ps fails closed and respects the lock" test "$code" -ne 0

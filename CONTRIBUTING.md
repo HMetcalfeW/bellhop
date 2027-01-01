@@ -56,8 +56,8 @@ and check that its output reports a non-zero test count. A green run with no cou
 GitHub Actions runs **Swift and hook tests** and **Static checks** on every pull request to `main`.
 Two macOS jobs split `scripts/test.sh mac` between them, which is every stage except the three that test
 Linux-portable scripts (`scripts/test.sh portable`: check-banned, ci-workflows and ci-changes, run by **Static
-checks** on Linux): **Swift tests** (`unit`) and **Hook, script and release checks** (a zero-warning release
-build, then `scripts`). **Swift and hook tests** passes only when both do. On a pull request that changes
+checks** on Linux): **Swift tests** (`unit`) and **Hook, script and release checks** (`scripts`, with a
+zero-warning release build beside it). **Swift and hook tests** passes only when both do. On a pull request that changes
 nothing the `test-entry` and `hang-guard` stages read (`scripts/ci-changes.sh` lists the paths), the second job
 adds `--skip-runner-tests` and leaves out those two, which test only the test runner; pushes to `main` and the
 nightly run keep them. A bare `scripts/test.sh` runs both `mac` and `portable`. After the hosted

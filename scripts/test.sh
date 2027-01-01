@@ -7,8 +7,8 @@
 #   scripts/test.sh unit [--filter PATTERN]   Swift tests only; --filter runs the matching ids in one process
 #   scripts/test.sh hook                  scripts/test-task-hook.py and scripts/test-hook.sh only
 # `mac` and `scripts` take --skip-runner-tests, which leaves out test-entry and hang-guard (they test only
-# this script and hang-guard.sh). A new stage belongs to `mac` unless it is proven on a hosted Linux
-# runner; scripts/test-test-entry.sh pins the groups.
+# this script, hang-guard.sh and Tests/TestOrphanGuard). A new stage belongs to `mac` unless it is proven on a
+# hosted Linux runner; scripts/test-test-entry.sh pins the groups.
 #
 # Every mode but `portable` first waits for one of two build slots shared by every session on the machine
 # (scripts/build-slot.py), and holds it until it exits. What it runs does not wait again.
@@ -481,14 +481,23 @@ with open(sys.argv[2], encoding="utf-8", errors="replace") as log:
 PY
 }
 
+# With only the Command Line Tools, Swift Testing sits in a Frameworks directory SwiftPM does not search, and
+# plain `swift test` runs nothing. The hook build takes the same flags: with others, it and the tests would each
+# recompile the modules they share.
+flags=()
+CLT=/Library/Developer/CommandLineTools/Library/Developer
+if [ -d "$CLT/Frameworks/Testing.framework" ]; then
+  flags=(-Xswiftc -F"$CLT/Frameworks"
+         -Xlinker -rpath -Xlinker "$CLT/Frameworks"
+         -Xlinker -rpath -Xlinker "$CLT/usr/lib")
+fi
+
 # swift_pass SLOT LABEL MIN SHOW_FLOOR SWIFT_TEST_ARGS...: one swift test process, its result in the pass_*
 # slot. Non-zero, with pass_failure set, if it failed, printed no passing count or ran under MIN.
 # SHOW_FLOOR=1 (focused runs only) puts the floor in the count message.
 swift_pass() {
   local i="$1" label="$2" min="$3" show_floor="$4" code count last
   shift 4
-  local flags=()
-  local CLT=/Library/Developer/CommandLineTools/Library/Developer
   pass_n=$((i + 1))
   pass_exit[i]=0
   pass_watchdog[i]=0
@@ -496,13 +505,6 @@ swift_pass() {
   pass_log[i]=""
   pass_events[i]=""
   pass_failure[i]="$label could not start."
-  # With only the Command Line Tools, Swift Testing sits in a Frameworks directory SwiftPM does not search,
-  # and plain `swift test` runs nothing.
-  if [ -d "$CLT/Frameworks/Testing.framework" ]; then
-    flags=(-Xswiftc -F"$CLT/Frameworks"
-           -Xlinker -rpath -Xlinker "$CLT/Frameworks"
-           -Xlinker -rpath -Xlinker "$CLT/usr/lib")
-  fi
   pass_log[i]="$(mktemp "${TMPDIR:-/tmp}/bellhop-swift-test.XXXXXX")" || { pass_log[i]=""; return 1; }
   # swift test prints in big blocks into a pipe, so the guard watches the event file too.
   pass_events[i]="$(mktemp "${TMPDIR:-/tmp}/bellhop-test-events.XXXXXX")" || { pass_events[i]=""; return 1; }
@@ -594,7 +596,7 @@ unit_stage() {
 # line, so the guard never counts its silence.
 hook_build_stage() {
   guarded /dev/null --after 'Build complete' -- \
-    "$swift_cmd" build ${swiftpm[@]+"${swiftpm[@]}"} --product bellhop-hook || return 1
+    "$swift_cmd" build ${swiftpm[@]+"${swiftpm[@]}"} --product bellhop-hook ${flags[@]+"${flags[@]}"} || return 1
   return "$guard_code"
 }
 
