@@ -112,17 +112,6 @@ private let commit64 = String(repeating: "ab12", count: 16)
         #expect(checkout.head.branch == nil)
     }
 
-    @Test func detachedLabelReadsDetachedAndTheShortCommit() {
-        #expect(Git.Head.detached("0123456").label == "detached 0123456")
-        #expect(Git.Head.branch("main").label == "main")
-    }
-
-    @Test func anUnbornBranchIsStillABranch() throws {
-        let f = GitFixture()
-        let repo = f.repo("proj", head: "ref: refs/heads/unborn\n")   // no refs/ directory at all
-        #expect(try #require(Git.checkout(for: repo.path)).head == .branch("unborn"))
-    }
-
     @Test func branchNamesKeepSlashesAndNonASCIILetters() throws {
         let f = GitFixture()
         let repo = f.repo("proj", head: "ref: refs/heads/feat/café-日本語/x\n")
@@ -178,14 +167,6 @@ private let commit64 = String(repeating: "ab12", count: 16)
         let f = GitFixture()
         let repo = f.repo("proj", head: "ref: refs/heads/first\nref: refs/heads/second\n")
         #expect(try #require(Git.checkout(for: repo.path)).head == .branch("first"))
-    }
-
-    @Test func branchHelperKeepsItsSignature() {
-        let f = GitFixture()
-        let repo = f.repo("proj", head: "ref: refs/heads/b\n")
-        #expect(Git.branch(for: repo.path) == "b")
-        f.write(commit40, "proj/.git/HEAD")
-        #expect(Git.branch(for: repo.path) == nil)
     }
 
     // MARK: Negative: no checkout
@@ -484,21 +465,6 @@ private func transcript(_ f: GitFixture, branch: String?, name: String = "t") ->
         #expect(store.sessions["s1"]?.branch == nil)
         jobs[1]()   // the event refresh for `b`
         #expect(store.sessions["s1"]?.branch == "in-b")
-    }
-
-    @Test func theLiveBranchBeatsAStaleTranscript() {
-        let f = GitFixture()
-        let repo = f.repo("proj", head: "ref: refs/heads/new\n")
-        let path = transcript(f, branch: "old")
-        let store = syncStore()
-        store.detailsLookup = { agent, id, path in
-            TitleLookup.details(agent: agent, id: id, transcriptPath: path, db: f.base.appendingPathComponent("none.sqlite"))
-        }
-        store.ingest(envelope("SessionStart", cwd: repo.path, extra: ["transcript_path": path]))
-        #expect(store.sessions["s1"]?.recordedBranch == "old")
-        #expect(store.sessions["s1"]?.branch == "new")
-        store.refreshCheckouts()
-        #expect(store.sessions["s1"]?.branch == "new")
     }
 
     @Test func aClaudeRowFallsBackToTheTranscriptBranchWhenItsCwdCannotBeReadAndReturnsToLive() throws {

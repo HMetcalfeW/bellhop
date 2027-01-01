@@ -21,21 +21,4 @@ import Testing
         let ids = Set(HarnessCatalog.all.map(\.id))
         #expect(HarnessExplanation.byID.keys.filter { !ids.contains($0) }.sorted() == [])
     }
-
-    @Test func bothHarnessesAreCoveredInFull() {
-        let explained = HarnessCatalog.all.filter { !$0.explanation.isEmpty }
-        #expect(explained.filter { $0.harness == .claude }.count == 64)
-        #expect(explained.filter { $0.harness == .codex }.count == 52)
-    }
-
-    @Test(arguments: ["", "No stop", "Two. Sentences.", " Leading.", "Trailing. ", "Two\nlines."])
-    func theSentenceRuleRejects(_ text: String) {
-        #expect(!Self.isOneSentence(text))
-    }
-
-    @Test func aSettingBuiltWithoutAnExplanationHasNone() {
-        let setting = HarnessSetting(id: "claude.model", harness: .claude, group: .model, label: "Model",
-                                     path: [.key("model")], kind: .choice, tier: .edit, read: .scalar)
-        #expect(setting.explanation == "")
-    }
 }

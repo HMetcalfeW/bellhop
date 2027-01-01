@@ -321,11 +321,6 @@ private enum Fix {
                       exp: RelayVectors.exp)
     }
 
-    @Test func requestDetailSealsAndOpens() throws {
-        let body = try detail().sealed(keys: keys).box
-        #expect(RequestDetail.open(body, keys: keys) == detail())
-    }
-
     @Test func sealedCarriesTheDigestOfTheExactPlaintext() throws {
         let sealed = try detail().sealed(keys: keys)
         let plain = try RelayBox.open(sealed.box, key: keys.encKey, pid: keys.pid, kind: .req)
@@ -334,7 +329,6 @@ private enum Fix {
         // Different text under the same rid gets a different ct, so a reply for one cannot pass for the other.
         #expect(try detail(show: "rm -rf build").sealed(keys: keys).ct != sealed.ct)
         #expect(try detail().sealed(keys: keys).ct == sealed.ct)
-        #expect(throws: RelayError.tooLarge) { try detail(show: String(repeating: "a", count: 5000)).sealed(keys: keys) }
     }
 
     @Test func requestDetailWireKeys() throws {

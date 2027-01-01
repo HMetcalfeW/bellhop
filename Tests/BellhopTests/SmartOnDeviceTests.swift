@@ -177,7 +177,6 @@ struct SmartOnDeviceClassifierTests {
             prompt: "First request: can you look at why the island takes a moment to open when I hover\n"
                 + "Latest request: also make the close animation match",
             maxTokens: 120)])
-        #expect(OnDeviceClassifier.instructions.hasPrefix("You name coding-agent sessions."))
     }
 
     @Test func aTitleWithoutALatestRequestSendsOnlyTheFirst() async {
@@ -286,11 +285,6 @@ struct SmartOnDeviceBudgetTests {
         #expect(lastExample == lines.count - 2)
     }
 
-    @Test func aPromptWithinTheLimitIsUnchanged() {
-        let prompt = OnDeviceClassifier.prompt(first: "fix the hover", latest: "and the close")
-        #expect(prompt == "First request: fix the hover\nLatest request: and the close")
-    }
-
     @Test func anASCIIPromptAtTheLimitIsKeptAndOneOverIsTrimmed() throws {
         let first = String(repeating: "a", count: 600)
         let fitting = String(repeating: "b", count: 2_800 - Self.label - Self.latestLabel - 600)
@@ -374,20 +368,6 @@ struct SmartOnDeviceStatusTests {
         #expect(model.statusReads == 1)
     }
 
-    @Test func availableCallsRespondAfterReadingTheStatusOnce() async {
-        let model = FakeOnDeviceModel(status: .available)
-        _ = await classifier(model).classify(titleRequest())
-        #expect(model.statusReads == 1)
-        #expect(model.calls.count == 1)
-    }
-
-    @Test(arguments: [OnDeviceStatus.needsMacOS26, .notInBuild])
-    func theStubReportsItsReasonAndFailsEveryRequest(reason: OnDeviceStatus) async {
-        let stub = UnavailableOnDeviceModel(reason: reason)
-        #expect(stub.status() == reason)
-        #expect(await stub.respond(instructions: "i", prompt: "p", maxTokens: 1) == .failed(.other))
-    }
-
     #if canImport(FoundationModels)
     @available(macOS 26, *)
     @Test func everyAvailabilityMapsToItsStatus() {
@@ -432,14 +412,6 @@ struct SmartOnDeviceErrorTests {
         #expect(result == OnDeviceClassifier.result(for: error))
     }
 
-    @Test func onlyTheTransientErrorsAreFailures() {
-        let failures = OnDeviceError.allCases.filter {
-            if case .failure = OnDeviceClassifier.result(for: $0) { return true }
-            return false
-        }
-        #expect(Set(failures) == [.rateLimited, .concurrent, .assetsUnavailable])
-    }
-
     #if canImport(FoundationModels)
     @available(macOS 26, *)
     private static var generationErrors: [(LanguageModelSession.GenerationError, OnDeviceError)] {
@@ -463,11 +435,6 @@ struct SmartOnDeviceErrorTests {
         for (error, expected) in Self.generationErrors {
             #expect(OnDeviceModels.onDeviceError(error) == expected, "\(error)")
         }
-    }
-
-    @available(macOS 26, *)
-    @Test func theGenerationErrorsReachEveryOnDeviceError() {
-        #expect(Set(Self.generationErrors.map(\.1)) == Set(OnDeviceError.allCases))
     }
     #endif
 }

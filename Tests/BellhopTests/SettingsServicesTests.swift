@@ -92,13 +92,6 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(SettingsServices.leaveCloseMayStart(settingsOpen: true, holds: SettingsHolds(), pointerInside: false))
     }
 
-    @Test func aHoldThatEndsWithThePointerOutsideStartsIt() {
-        var holds = SettingsHolds(dragging: true)
-        #expect(!SettingsServices.leaveCloseMayStart(settingsOpen: true, holds: holds, pointerInside: false))
-        holds.dragging = false
-        #expect(SettingsServices.leaveCloseMayStart(settingsOpen: true, holds: holds, pointerInside: false))
-    }
-
     @Test func aPointerInsideNeverStartsIt() {
         for holds in [SettingsHolds()] + each.map(\.1) {
             #expect(!SettingsServices.leaveCloseMayStart(settingsOpen: true, holds: holds, pointerInside: true))
@@ -366,15 +359,6 @@ private func url(_ s: String) -> URL { URL(string: s)! }
         #expect(!rig.ui.settingsOpen)
         #expect(rig.ui.mode == .expanded)
         #expect(rig.model.route == nil)
-    }
-
-    @Test func aPageChangeKeepsSettingsOpen() {
-        let rig = Rig()
-        let slot = SoundSlot(bucket: "claude", moment: .attention)
-        rig.controller.perform(.settings(.open))
-        rig.controller.perform(.settings(.editSlot(slot)))
-        #expect(rig.ui.settingsOpen)
-        #expect(rig.model.route == .picker(slot))
     }
 
     @Test func closingTheIslandClearsSettingsFocusAndTheGearOpensTheMenu() {

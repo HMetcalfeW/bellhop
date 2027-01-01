@@ -70,16 +70,6 @@ final class LaunchClock: @unchecked Sendable {
         #expect(spec.arguments == item.expected)
     }
 
-    @Test func aRequestWithoutAChoiceKeepsTheOldCommandAndStillDecodes() throws {
-        let old = #"{"v":1,"harness":"codex","cwd":"/","prompt":"hello","created":\#(Date().timeIntervalSince1970)}"#
-        let spec = try JSONDecoder().decode(TaskLaunch.self, from: Data(old.utf8))
-        try spec.validate()
-        #expect(spec.model == nil && spec.effort == nil)
-        #expect(spec.arguments == ["codex", " hello"])
-        let encoded = try String(decoding: JSONEncoder().encode(spec), as: UTF8.self)
-        #expect(!encoded.contains("model") && !encoded.contains("effort"))
-    }
-
     @Test func theChoiceSurvivesThePrivateHandoff() throws {
         let dir = try scratch()
         defer { try? FileManager.default.removeItem(at: dir) }

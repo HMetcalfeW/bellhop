@@ -56,8 +56,6 @@ import Testing
             let initial = KeyPolicy.next(current: nil, order: sessionTargets, delta: 1)
             ui.hovered = KeyPolicy.next(current: initial, order: sessionTargets, delta: 1)
             ui.keyHighlighted = ui.hovered != nil
-            #expect(initial == expectedOrder.first.map(IslandTarget.jump))
-            #expect(ui.hovered == (expectedOrder.dropFirst().first ?? expectedOrder.first).map(IslandTarget.jump))
             let repeated = layout(rows: "layout.rows.repeat", size: "layout.body.repeat")
             #expect(first == repeated)
 

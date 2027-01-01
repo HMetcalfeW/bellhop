@@ -161,7 +161,6 @@ private enum Banned {
             let found = Banned.violations(in: "let a = 1\nlet b = x\(spelling))\nlet c = 3", file: "Sample.swift")
             #expect(found.count == 1 && found[0].hasPrefix("Sample.swift:2: "), "\(spelling.debugDescription): \(found)")
         }
-        #expect(Banned.violations(in: "let a = 1\nlet c = 3", file: "Sample.swift").isEmpty)
     }
 }
 

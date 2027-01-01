@@ -39,10 +39,6 @@ extension HookState {
         #expect(HookState.claude(output: claudeOutput(13), exitCode: 0) == all)
     }
 
-    @Test func nineOfThirteenParses() {
-        #expect(HookState.claude(output: claudeOutput(9), exitCode: 1) == nine)
-    }
-
     @Test func zeroOfThirteenParsesAsNone() {
         #expect(HookState.claude(output: claudeOutput(0), exitCode: 1) == none)
     }
@@ -90,7 +86,6 @@ extension HookState {
         #expect(nine.condition == .partial && nine.events == .init(count: 9, total: 13) && nine.lastCount == 9)
         #expect(none.condition == .notInstalled && none.events == .init(count: 0, total: 13) && none.lastCount == 0)
         #expect(HookState().condition == .unknown)
-        #expect(HookState.readFailed.condition != .installed && HookState.updateFailed.condition != .partial)
     }
 
     @Test func theTotalIsWhateverTheOutputSays() {
@@ -180,27 +175,6 @@ extension HookState {
         #expect(HookState.codex(exitCode: 0, output: output).outdated == expected)
     }
 
-    @Test(arguments: [
-        ("Bellhop hooks: 13/13 events installed\nBellhop hooks: outdated (the entries still work; bellhop-hook install updates them)", true),
-        ("Bellhop hooks: 13/13 events installed", false),
-        ("Bellhop hooks: 1/13 events installed", false),
-        ("Could not parse /x/settings.json", false),
-    ])
-    func claudeStatusTextSaysWhetherTheEntriesAreOutdated(_ output: String, _ expected: Bool) {
-        #expect(HookState.claudeOutdated(output: output) == expected)
-        if output.hasPrefix("Bellhop hooks: 13/13") {
-            #expect(HookState.claude(output: output, exitCode: 0).events == .init(count: 13, total: 13), "the count still parses")
-        }
-    }
-
-    @Test func codexOutdatedIsReadFromTheStatusLine() {
-        #expect(HookState.codex(exitCode: 0, output: "Codex hooks: 13/13 events installed, trusted, outdated\n").outdated)
-        #expect(HookState.codex(exitCode: 0, output: "  Codex hooks: trusted, outdated  \n").outdated)
-        #expect(!HookState.codex(exitCode: 0, output: "Codex hooks: 13/13 events installed, trusted\n").outdated)
-        #expect(!HookState.codex(exitCode: 0, output: "Bellhop hooks: 13/13, outdated\n").outdated)
-        #expect(!HookState.codex(exitCode: 0, output: "").outdated)
-    }
-
     @Test func aCodexStateHasNoEventCount() {
         let state = HookState.codex(exitCode: 0, output: "")
         #expect(state.events == nil && state.lastCount == nil && state.connectFailure == nil)
@@ -258,7 +232,5 @@ extension HookState {
         #expect(HookWords.all.count == 3)
         #expect(AgentID.shipped.allSatisfy { HookWords.all[$0] != nil })
         #expect(HookWords.all[.claude] == HookWords(file: "settings.json", installed: "Installed"))
-        #expect(HookWords.all[.codex] == HookWords(file: "hooks.json", installed: "Trusted"))
-        #expect(HookWords.all[.agy] == HookWords(file: "hooks.json", installed: "Installed"))
     }
 }

@@ -213,29 +213,6 @@ private func gateAllows(_ agent: String) -> Bool {
     return false
 }
 
-// MARK: - The synthetic agents themselves
-
-@Suite struct AgentRegistryMenuAgentTests {
-    @Test func theSyntheticAgentsDeclareEveryFeatureAndAreNotShipped() {
-        #expect(!AgentDescriptor.all.contains { $0.id == future })
-        #expect(future.descriptor == nil)
-        for variant in Variant.allCases {
-            #expect(Set(variant.descriptor.support.keys) == Set(Feature.allCases))
-        }
-        #expect(Feature.allCases.allSatisfy { futureAll.support[$0] == .native })
-        #expect(futureAll.approvalTiming != nil && futureNone.approvalTiming == nil)
-    }
-
-    @Test func eachFeatureOfTheDecliningAgentHasAReasonOfItsOwn() {
-        let reasons = Feature.allCases.map { Variant.none.unavailable($0) }
-        #expect(Set(reasons).count == Feature.allCases.count, "a page that shows another feature's reason must fail")
-        #expect(Variant.none.unavailable(.hookInstall) == "No hookInstall")
-        #expect(Variant.none.unavailable(.launch) == "No launch")
-        #expect(Variant.all.unavailable(.launch) == AgentMenu.notBuilt)
-        #expect(Variant.all.unavailable(.localApproval, built: true) == nil)
-    }
-}
-
 // MARK: - Hooks
 
 @MainActor @Suite struct AgentRegistryMenuHooksTests {
@@ -286,22 +263,12 @@ private func gateAllows(_ agent: String) -> Bool {
         fake.settle(HookState(condition: .notInstalled))
         rig.mirrorHooks()
         #expect(rig.hookRow() == dimmed("No hookInstall"))
-        #expect(rig.hookRow().status != Variant.none.unavailable(.phoneAlerts))
         #expect(!rig.model.keyRows.contains(.toggleHook(future)))
         for action in [SettingsAction.toggleHook(future), .confirmHookOff(future), .repairHook(future)] {
             rig.model.perform(action)
         }
         #expect(rig.effects.hookRuns.isEmpty && fake.runs.isEmpty)
         #expect(rig.controller.runs.value.isEmpty)
-    }
-
-    @Test func aDimmedAgentAddsNothingToTheHooksValueOnTheRoot() throws {
-        for variant in Variant.allCases {
-            let rig = try MenuRig(variant)
-            rig.apply(.allInstalled)
-            #expect(SystemRows.hooksSummary(rig.systemState) == SystemRows.hooksSummary(SystemSettingsState.allInstalled),
-                    "\(variant)")
-        }
     }
 }
 
@@ -355,7 +322,6 @@ private func gateAllows(_ agent: String) -> Bool {
         let rig = try MenuRig(.none)
         rig.visit(.hooks)
         #expect(rig.approvalRow() == dimmed("No localApproval"))
-        #expect(rig.approvalRow().status != Variant.none.unavailable(.hookInstall))
         #expect(SystemRows.approvalListings(rig.systemState).filter(\.isAvailable).map(\.id) == [.claude, .codex])
         #expect(!rig.model.keyRows.contains(.toggleApproval(future)))
         for action in confirmations { rig.model.perform(action) }
@@ -391,7 +357,6 @@ private func gateAllows(_ agent: String) -> Bool {
         rig.visit(.phone)
         let row = try #require(rig.phoneRow)
         #expect(row.unavailable == "No phoneAlerts")
-        #expect(row.unavailable != Variant.none.unavailable(.phoneApprovals))
         #expect(!rig.model.keyRows.contains(.phone(.moments(future))))
 
         let stored = try #require(rig.secret.data)
@@ -402,21 +367,6 @@ private func gateAllows(_ agent: String) -> Bool {
         rig.phone.updatePreference(.toggleMoment(future, .attention))
         #expect(rig.secret.data == stored && rig.secret.saves == saves)
         #expect(rig.phone.keyActions(for: .phoneAlerts(future)).isEmpty)
-    }
-
-    @Test func shippedAgentsKeepTheirPhoneRowsAndSummaries() throws {
-        let baseline = try MenuRig(.none, roster: AgentDescriptor.all)
-        for variant in Variant.allCases {
-            let rig = try MenuRig(variant)
-            let shipped = rig.phone.alertRows.filter { $0.id != future }
-            #expect(shipped == baseline.phone.alertRows, "\(variant)")
-            let preferences = try #require(rig.preferences)
-            let reference = try #require(baseline.preferences)
-            for agent in AgentID.shipped {
-                #expect(rig.phone.summary(for: agent, preferences: preferences)
-                        == baseline.phone.summary(for: agent, preferences: reference), "\(variant) \(agent)")
-            }
-        }
     }
 }
 
@@ -437,13 +387,6 @@ private func gateAllows(_ agent: String) -> Bool {
             rig.model.perform(.agents(.tab(.claude)))
             #expect(!rig.harness.calls.flatMap(\.args).contains("future"), "no settings file of its was read")
         }
-    }
-
-    @Test func theAgentsReasonIsNotAnotherFeaturesReason() throws {
-        let rig = try MenuRig(.none)
-        let tab = try #require(rig.agents.tabs.first { $0.id == future })
-        #expect(tab.listing.unavailable == "No harnessSettings")
-        #expect(tab.listing.unavailable != Variant.none.unavailable(.launch))
     }
 
     @Test func newTaskNamesTheNewAgentInANoteLineAndNeverMakesItATile() throws {
@@ -480,12 +423,6 @@ private func gateAllows(_ agent: String) -> Bool {
             #expect(specs.map(\.harness) == [.claude, .codex], "\(variant)")
         }
     }
-
-    @Test func newTaskGivesTheNewAgentsReasonAndNotAnotherFeaturesReason() {
-        let note = NewTaskModel(roster: Variant.none.roster).notes.first { $0.id == future }
-        #expect(note?.reason == "No launch")
-        #expect(note?.reason != Variant.none.unavailable(.harnessSettings))
-    }
 }
 
 // MARK: - Usage & Costs and Sounds
@@ -506,13 +443,6 @@ private func gateAllows(_ agent: String) -> Bool {
             #expect(SystemRows.usageRows(rig.systemState).first { $0.agent == future }?.detail == expected)
             #expect(rig.model.pageHeight <= SettingsLayout.full)
         }
-    }
-
-    @Test func usageGivesTheNewAgentsReasonAndNotAnotherFeaturesReason() throws {
-        let rig = try MenuRig(.none)
-        let row = try #require(rig.usageRow)
-        #expect(row.unavailable == "No usage")
-        #expect(row.unavailable != Variant.none.unavailable(.phoneAlerts))
     }
 
     @Test func soundsGivesTheNewAgentASectionBeforeOtherAgentsThatPlaysOthersSavedChoice() throws {

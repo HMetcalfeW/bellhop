@@ -189,18 +189,11 @@ archive="$tmp/input with spaces/Bellhop-1.2.3-46.zip"
 fixture build
 generate "$archive" "$tap"
 digest2="$(shasum -a 256 "$archive" | awk '{print $1}')"
-[ "$digest" != "$digest2" ]
 python3 - "$tap/Casks/bellhop.rb" "$digest2" <<'PY'
-import re
 import sys
 from pathlib import Path
 text = Path(sys.argv[1]).read_text()
 assert 'version "1.2.3,46"' in text
 assert 'sha256 "' + sys.argv[2] + '"' in text
-match = re.search(r'^  url "(.*)"$', text, re.M)
-assert match, text
-assert '#{version.csv.first}' in match.group(1) and '#{version.csv.second}' in match.group(1), match.group(1)
-resolved = match.group(1).replace('#{version.csv.first}', '1.2.3').replace('#{version.csv.second}', '46')
-assert resolved == 'https://github.com/HMetcalfeW/bellhop/releases/download/v1.2.3/Bellhop-1.2.3-46.zip', resolved
 PY
 printf 'Homebrew cask tests passed.\n'

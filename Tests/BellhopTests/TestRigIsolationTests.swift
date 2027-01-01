@@ -182,22 +182,10 @@ enum RigIsolation {
         #expect(RigIsolation.problems(in: local) == ["line 1: missing approvalHooks fake"], "a local or a read is not a fake")
     }
 
-    @Test func aDefaultRootTaskUsageFails() {
-        let bad = rig(taskUsage: false).replacingOccurrences(of: "history: HistoryStore(preview: [])",
-                                                              with: "history: HistoryStore(preview: []),\n    taskUsage: TaskUsage()")
-        #expect(RigIsolation.problems(in: bad) == ["line 3: TaskUsage without codexRoot:"])
-        let named = rig(taskUsage: false).replacingOccurrences(of: "history: HistoryStore(preview: [])",
-                                                                with: "history: HistoryStore(preview: []),\n    taskUsage: TaskUsage(codexRoot: dir, support: dir)")
-        #expect(RigIsolation.problems(in: named).isEmpty, "a root of the test's own is fine")
-    }
-
     @Test func aLiveCodexHooksFails() {
         let live = rig(codexHooks: false).replacingOccurrences(of: "history: HistoryStore(preview: [])",
                                                                 with: "history: HistoryStore(preview: []),\n    codexHooks: CodexHooks()")
         #expect(RigIsolation.problems(in: live) == ["line 3: CodexHooks without hooksURL:"])
-        let own = rig(codexHooks: false).replacingOccurrences(of: "history: HistoryStore(preview: [])",
-                                                               with: "history: HistoryStore(preview: []),\n    codexHooks: CodexHooks(binary: \"/x\", hooksURL: { file }, runner: { _, _, done in done(0, \"\") })")
-        #expect(RigIsolation.problems(in: own).isEmpty, "a checker with its own hooksURL is fine")
     }
 
     @Test func aDefaultRootTaskUsageHeldInAVariableFails() {

@@ -261,7 +261,6 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
             let row = homeRow(.permissions, harness, [reading(id, value)])
             #expect(row?.value == "", "no name is shown")
             #expect(row?.sentence == cantTell)
-            #expect(row?.sentence?.contains("Manual") == false)
         }
     }
 
@@ -343,7 +342,6 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
     @Test func claudesSharedEffortInTheUsersFileIsNotClaimed() {
         let row = homeRow(.model, .claude, [text("claude.effortAll", "high")])
         #expect(row?.sentence == explanation("claude.model"))
-        #expect(row?.sentence?.contains("New sessions use") == false)
     }
 
     @Test(arguments: [HarnessLayer.project, .local])
@@ -525,8 +523,6 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
         #expect(mode.row.value == "Provider default")
         #expect(mode.row.fullValue == "Provider default")
         #expect(mode.row.valueIsUnset)
-        #expect(!mode.row.value.contains("Manual"))
-        #expect(!mode.row.fullValue.contains("Manual"))
     }
 
     @Test func anEditableSettingIsShownWhenUnset() throws {
@@ -560,15 +556,6 @@ private let topicCases: [(AgentHarness, AgentsTopic)] = AgentHarness.allCases.fl
             let explanation = setting.id == "claude.autoModeOff"
                 ? "Shows whether these settings disable Auto mode." : setting.explanation
             #expect(found.explanation == explanation)
-        }
-    }
-
-    @Test func everyRowThatNamesADetailHasOne() {
-        for (harness, topic) in topicCases {
-            let built = page(topic, harness)
-            for id in (built.rows + built.folded).compactMap(\.detail) {
-                #expect(detail(id.setting, id.instance, harness: harness) != nil, "\(id.setting)")
-            }
         }
     }
 

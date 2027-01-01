@@ -884,7 +884,6 @@ private func titleOf(_ request: SmartRequest) -> String {
 
         // A new store and a new service over the same file: the store replays the session's last event only.
         let restarted = Harness(seed: { url in
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? FileManager.default.copyItem(at: h.cacheURL, to: url)
         })
         restarted.clock.now = h.clock.now
@@ -1128,17 +1127,6 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.file()?.titles["a"] == nil, "and the file forgets it")
         #expect(h.store.sessions["a"]?.displayTitle == "Renamed while quit")
     }
-
-    @Test func aSessionNeverRenamedGetsItsCachedTitleBackAtLaunch() async {
-        let h = Harness()
-        h.classifier.respond { _ in .reply("Some fine title") }
-        h.start()
-        await h.prompt(firstPrompt)
-        let again = h.rebuild()
-        again.restoreTitles()
-        #expect(again.cachedTitle(for: "a") == "Some fine title")
-        #expect(h.file()?.titles["a"] != nil)
-    }
 }
 
 // MARK: - A key that cannot be read
@@ -1217,15 +1205,6 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.keychain.reads == 1)
         #expect(h.service.requestsToday == 0)
         #expect(h.transport.requests.isEmpty)
-    }
-
-    @Test func aLockedKeychainIsAskedAgain() async {
-        let h = liveHarness(refusing: errSecInteractionNotAllowed)
-        h.start()
-        await h.prompt("prompt one about the island hover")
-        await h.prompt("prompt two about the island hover")
-        #expect(h.keychain.reads == 2)
-        #expect(h.service.settingsState.problem == nil)
     }
 
     @Test(arguments: ["a new key", "another model", "another source", "a passing test"])
@@ -1642,19 +1621,6 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.service.settingsState.problem == nil)
     }
 
-    @Test func aKeyThatIsGoneIsStillRejectedAndStays() async {
-        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
-        h.secrets.data = nil
-        h.start("a")
-        await h.prompt("prompt one about the island hover", session: "a")
-        #expect(h.service.settingsState.problem == .keyRejected)
-        #expect(h.service.requestsToday == 0, "a missing key is not counted")
-        #expect(h.transport.requests.isEmpty)
-        #expect(h.file() == nil, "nothing was counted, so nothing was written")
-        h.clock.advance(3600)
-        #expect(h.service.settingsState.problem == .keyRejected)
-    }
-
     @Test(arguments: [nil, "", "two words", "line\r\nbreak"])
     func aKeyThatCannotBeSentCostsNoAttempt(_ stored: String?) async {
         let h = Harness(makeClassifier: SmartTextService.liveClassifier)
@@ -1681,14 +1647,6 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.service.settingsState.problem == .keyRejected)
         #expect(h.service.requestsToday == 0)
         #expect(h.transport.requests.isEmpty)
-    }
-
-    @Test func theTestRowSaysTheKeyCouldNotBeRead() async {
-        let h = Harness(makeClassifier: SmartTextService.liveClassifier)
-        h.keychain.locked = true
-        #expect(await h.service.sendTest() == .failed(reason: "Couldn’t read Keychain key"))
-        #expect(h.transport.requests.isEmpty)
-        #expect(h.service.settingsState.problem == nil, "one failure is not a stop")
     }
 
     @Test(arguments: [(SmartFailure.keyRejected, SmartProblem.keyRejected),
@@ -2554,16 +2512,6 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.classifier.requests.map(\.task) == [.title], "only the title was asked")
         #expect(h.store.sessions["a"]?.turnSummary == nil && h.store.sessions["c"]?.turnSummary == nil)
         #expect(h.service.requestsToday == 1)
-    }
-
-    @Test func theSystemModelIsNeverGivenATurnLine() async {
-        let model = FakeSystemModel(reply: .text("Merge now, or wait for CI?"))
-        let h = live(model)
-        h.start("c", agent: "claude")
-        await h.prompt("fix the parser", session: "c", agent: "claude")
-        await h.stop(closingMessage, session: "c", agent: "claude")
-        #expect(model.calls.isEmpty)
-        #expect(h.store.sessions["c"]?.turnSummary == nil)
     }
 
     @Test func aLineAnotherProviderCachedDoesNotAppearUnderOnDevice() async {

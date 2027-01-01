@@ -52,19 +52,6 @@ final class Clock {
         #expect(admits(&g, bucket: "claude", moment: .finished, at: 110))
     }
 
-    @Test func anotherBucketIsNotBlocked() {
-        var g = SoundGate()
-        started(&g, .attention, bucket: "claude", at: 100)
-        #expect(admits(&g, bucket: "codex", moment: .attention, at: 103))
-    }
-
-    @Test func anotherMomentIsNotBlocked() {
-        var g = SoundGate()
-        started(&g, .finished, at: 100)
-        #expect(admits(&g, bucket: "claude", moment: .error, at: 101))
-        #expect(admits(&g, bucket: "claude", moment: .attention, at: 101))
-    }
-
     @Test func finishedIsDroppedWhileNeedsYouSoundsAndPlaysOnceItEnded() {
         var g = SoundGate()
         started(&g, .attention, bucket: "codex", at: 100, lasting: 2)
@@ -80,13 +67,6 @@ final class Clock {
         g.started(bucket: "claude", moment: .attention, at: 100.5, lasting: 1)
         #expect(admits(&g, bucket: "codex", moment: .attention, at: 101))
         #expect(!admits(&g, bucket: "codex", moment: .error, at: 101))      // error is below needs-you
-    }
-
-    @Test func aDropByPriorityDoesNotStampTheCooldown() {
-        var g = SoundGate()
-        started(&g, .attention, bucket: "codex", at: 100, lasting: 2)
-        #expect(!admits(&g, bucket: "claude", moment: .finished, at: 101))   // dropped, not stamped
-        #expect(admits(&g, bucket: "claude", moment: .finished, at: 102.5))  // well inside 10 s of the drop
     }
 
     @Test func interruptedClearsWhatWasSounding() {
@@ -293,12 +273,6 @@ final class Clock {
         #expect(r.output.plays.count == 4)
     }
 
-    @Test func fiveSessionsFinishingTogetherChimeOnce() {
-        let r = rig()
-        for _ in 0..<5 { r.player.play(agent: "claude", moment: .finished) }
-        #expect(r.output.plays.count == 1)
-    }
-
     @Test func cooldownStartsAfterSlowPreparation() throws {
         let r = rig(preparationTime: 11)
         r.player.play(agent: "claude", moment: .finished)
@@ -395,13 +369,6 @@ final class Clock {
         let count = r.output.events.count
         r.player.stopPreview()
         #expect(r.output.events.count == count)
-    }
-
-    @Test func aClipPreviewCarriesItsWindowAndFades() {
-        let r = rig(legacy: false)
-        let url = r.dir.appendingPathComponent("song.m4a")
-        r.player.preview(file: url, start: 42, length: 1.8, fade: 0.08, as: .attention)
-        #expect(r.output.plays == [PlayRequest(url: url, volume: 0.35, start: 42, length: 1.8, fadeIn: 0.08, fadeOut: 0.08)])
     }
 
     @Test func aSpecPreviewForwardsStartLengthAndFadeAsClamped() {

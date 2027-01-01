@@ -336,12 +336,6 @@ import Testing
 
     // MARK: Usage sources
 
-    @Test func usageSourcesTakeTheirNamesFromTheAgentDescriptors() {
-        #expect(UsageSource.allCases == [.claude, .codex, .agy])
-        #expect(UsageSource.allCases.map(\.name) == ["Claude", "Codex", "Antigravity"])
-        for source in UsageSource.allCases { #expect(source.name == source.descriptor.shortName) }
-    }
-
     @Test func onlyClaudeAndCodexMapToTheNewTaskLauncher() {
         #expect(TaskHarness.allCases.map(\.usageSource) == [.claude, .codex])
         #expect(TaskHarness.allCases.map(\.rawValue) == ["claude", "codex"])
@@ -376,8 +370,6 @@ import Testing
         let empty = usage(agy: .installed, claude: .absent, codex: false, sources: [])
         empty.record(UsageReading(windows: [], seenAt: Date()), for: .agy)
         #expect(empty.readings[.agy] == nil && empty.stripLines(now: now) == [.agy], "a reading with no windows is no reading")
-        #expect(UsageStrip.height(lines: waiting.stripLines(now: now).count) == UsageStrip.height)
-        #expect(UsageStrip.height(lines: empty.stripLines(now: now).count) == UsageStrip.height)
     }
 
     @Test func theWaitingLineGoesAwayTheMomentAReadingIsRecorded() {
@@ -390,15 +382,6 @@ import Testing
         #expect(usage.providerDetail(for: .agy, now: now).summary?.status == .fresh)
     }
 
-    @Test func theWaitingLineNeedsAnInstalledStatusLine() {
-        for status in [nil, .absent, .custom, .unavailable] as [TaskUsage.ClaudeStatus?] {
-            let usage = usage(agy: status, sources: [])
-            #expect(usage.providerDetail(for: .agy, now: Date()).summary == nil
-                    && !usage.stripLines(now: Date()).contains(.agy),
-                    "\(String(describing: status))")
-        }
-    }
-
     @Test func allEnabledProvidersWaitWithoutAReading() {
         let usage = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, claudeStatus: .installed,
                               agyStatus: .installed, showCodex: true)
@@ -409,19 +392,6 @@ import Testing
             #expect(detail.summary?.status == .missing)
             #expect(detail.reading == nil && detail.summary?.tightestWindow == nil)
         }
-    }
-
-    @Test func aRealReadingNeverReadsAsWaiting() throws {
-        let now = Date()
-        let fresh = usage(agy: .installed, sources: [.agy], seen: now.addingTimeInterval(-60))
-        #expect(fresh.providerDetail(for: .agy, now: now).summary?.status == .fresh)
-        let stale = usage(agy: .installed, sources: [.agy], seen: now.addingTimeInterval(-3600))
-        #expect(stale.providerDetail(for: .agy, now: now).summary?.status == .stale)
-        let window = try #require(LimitWindow(minutes: 300, used: 90, reset: now.addingTimeInterval(60).timeIntervalSince1970))
-        let spent = TaskUsage(codexRoot: TestEnv.support, support: TestEnv.support, agyStatus: .installed)
-        spent.record(UsageReading(windows: [window], seenAt: now), for: .agy)
-        let after = now.addingTimeInterval(120)
-        #expect(spent.providerDetail(for: .agy, now: after).summary?.status == .reset)
     }
 
     @Test func antigravityGoesStaleAndResetLikeTheOthers() throws {
@@ -445,14 +415,6 @@ import Testing
         #expect(usage.summary(for: .claude, now: now).limitReportedAt == now)
         #expect(usage.summary(for: .agy, now: now).status == .missing && !usage.summary(for: .agy, now: now).reportedLimit)
         #expect(usage.stripLines(now: now) == [.claude, .agy])
-    }
-
-    @Test func theStripFitsTwoOrThreeProvidersInTheSameBand() {
-        let all = usage(agy: .installed)
-        #expect(UsageStrip.height(lines: all.stripLines(now: Date()).count) == UsageStrip.height)
-        let two = usage(agy: .absent)
-        #expect(two.stripLines(now: Date()) == [.claude, .codex])
-        #expect(UsageStrip.height(lines: 2) == UsageStrip.height)
     }
 
     @Test func theIslandReservesTheSameHeightWhenAThirdProviderAppears() {

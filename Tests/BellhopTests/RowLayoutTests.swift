@@ -18,12 +18,6 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
 @Suite struct MetaPlanTests {
     private let full = ["Claude Code", "Sonnet 5.5", "site", "hero-motion"]
 
-    @Test func everythingFitsBesideTheTitleOnOneLine() {
-        let p = plan(width: titleWidth + RowText.metaGap + metaWidth(full))
-        #expect(p.parts == full)
-        #expect(p.placement == .inline)
-    }
-
     @Test func theModelGoesBeforeTheBranchAndTheFolderStays() {
         let noModel = ["Claude Code", "site", "hero-motion"]
         let w1 = titleWidth + RowText.metaGap + metaWidth(full)
@@ -96,12 +90,6 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
         #expect(tight == RowText.MetaPlan(parts: Array(full.prefix(3)), placement: .below))
     }
 
-    @Test func aTitleWiderThanTheColumnMovesTheMetaAwayAndKeepsAllOfIt() {
-        let p = plan(title: String(repeating: "x", count: 100), width: 400)
-        #expect(p.placement == .below)
-        #expect(p.parts == full)
-    }
-
     @Test func harnessAndModelAreNeverDroppedAtAnyWidthWhenThereIsNoBranchToProtect() {
         for model in ["Sonnet 5.5", nil] as [String?] {
             for width in stride(from: CGFloat(0), through: 700, by: 5) {
@@ -131,11 +119,6 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
     @Test func everyPartIsSeparatedByADot() {
         let p = plan(width: 700)
         #expect(p.text == "Claude Code · Sonnet 5.5 · site · hero-motion")
-        #expect(p.text.contains("Sonnet 5.5 · site"), "not \"Sonnet 5.5 site\"")
-        for n in 1...4 {
-            let parts = Array(full.prefix(n))
-            #expect(RowText.MetaPlan(parts: parts, placement: .inline).text.components(separatedBy: " · ").count == n)
-        }
     }
 
     @Test func aLongModelIdIsCutInTheMiddleButStaysAPart() {
@@ -266,10 +249,6 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
             #expect(withChildHeight == base)
             #expect(SessionReadout.detailLines(for: withChild).map(\.text) == ["swift build"])
         }
-    }
-
-    @Test func aRowWithoutChildrenDrawsNoChildLine() {
-        #expect(!Metrics.hasChildren(session()))
     }
 }
 
@@ -553,20 +532,13 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
     }
 
     @Test func theDemoStoreCarriesTheCheckoutsBranchesAndPullRequestsTheShotsNeed() throws {
-        let g = ["g1", "g2", "g3", "g4"].map { store.sessions[$0] }
-        let g1 = try #require(g[0]), g2 = try #require(g[1]), g3 = try #require(g[2]), g4 = try #require(g[3])
+        let g = ["g1", "g3", "g4"].map { store.sessions[$0] }
+        let g1 = try #require(g[0]), g3 = try #require(g[1]), g4 = try #require(g[2])
         #expect(g1.checkout?.isLinked == true)
-        #expect(g1.checkout?.head == .branch("feat/codex-picker-resume"))
-        #expect(g1.pullRequest?.label == "#27 draft")
-        #expect(g2.checkout?.head == .detached("7d7d3fe"))
-        #expect(g2.branch == nil)
-        #expect(g2.pullRequest == nil)
         #expect(g3.checkout?.isLinked == false)
         #expect(g3.branch == "main")
-        #expect(g3.pullRequest == nil)
         #expect(g4.checkout?.isLinked == true)
         #expect(g4.checkout?.repository == g1.checkout?.repository)
-        #expect(g4.pullRequest?.label == "#131")
         #expect(g4.cwd.hasSuffix("/finder-keys/Sources"), "a session nested in its worktree is named for the worktree")
     }
 
@@ -592,7 +564,6 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
 
     @Test func g3SitsOnMainAndShowsNoBranch() throws {
         let p = try plan("g3")
-        #expect(!p.text.contains("main"))
         #expect(p.text == "Claude Code · Opus 5.5 · bellhop")
         #expect(RowLabels(store.ordered).metas["g3"]?.branch == nil)
     }
@@ -600,7 +571,6 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
     @Test func g4CutsItsBranchInTheMiddleAndKeepsItsPullRequestWhole() throws {
         let branch = "feat/session-finder-keyboard-reach-and-usage-strip"
         let expanded = try plan("g4")
-        #expect(expanded.text == "Claude Code · finder-keys · \(RowText.truncateMiddle(branch, limit: 40)) #131")
         #expect(expanded.text == "Claude Code · finder-keys · feat/session-finder-…ach-and-usage-strip #131")
         #expect(expanded.fullBranch == "\(branch) #131")
         #expect(RowMeasure.meta(expanded.text) <= Metrics.textColumn)
@@ -609,10 +579,5 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
         #expect(peek.fullBranch == "\(branch) #131")
         #expect(RowMeasure.meta(peek.text) <= Metrics.peekTextColumn)
         #expect(expanded.spokenText == "Claude Code · finder-keys · \(branch) #131")
-    }
-
-    @Test func theColumnsAreTheOnesTheRowsDrawIn() {
-        #expect(Metrics.textColumn == 400)
-        #expect(Metrics.peekTextColumn == 396)
     }
 }

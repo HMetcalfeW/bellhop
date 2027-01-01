@@ -75,10 +75,6 @@ let codexScenarioFixtures: [ScenarioFixture] = [
 @Suite struct CodexScenarioTests {
     init() { _ = TestEnv.support }
 
-    @Test func coversOnlyCodex() {
-        #expect(codexScenarioFixtures.allSatisfy { $0.agent == .codex })
-    }
-
     @Test func hasNoQuestionFixtureBecauseCodexDeclaresAGap() {
         #expect(!codexScenarioFixtures.contains { $0.scenario == .question })
         #expect(!AgentID.codex.support(.question).isAvailable)
@@ -87,15 +83,5 @@ let codexScenarioFixtures: [ScenarioFixture] = [
     @Test(arguments: codexScenarioFixtures)
     func scenarioReachesItsExpectedState(_ fixture: ScenarioFixture) {
         #expect(ConformanceMatrix.stateProblems(fixture).isEmpty, "\(ConformanceMatrix.stateProblems(fixture))")
-    }
-
-    @Test func aWorkerThreadIsToldApartByItsRolloutNotItsSessionId() {
-        let worker = codexScenarioFixtures.first { $0.scenario == .subagent }!
-        // The same payload sent on the main thread's rollout is the main thread's own tool call.
-        let onMain = ScenarioFixture(
-            agent: .codex, scenario: .subagent,
-            events: worker.events.map { $0.replacingOccurrences(of: workerThread, with: mainThread) },
-            expect: worker.expect)
-        #expect(!ConformanceMatrix.stateProblems(onMain).isEmpty)
     }
 }

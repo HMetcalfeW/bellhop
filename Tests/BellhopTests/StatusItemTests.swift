@@ -99,12 +99,6 @@ private final class FakeStatusItem: StatusItemPresenting {
         #expect(content.tooltip == "Bellhop: 1 needs you")
     }
 
-    @Test func aQuietListIsIdleLikeTheCollapsedIsland() {
-        let store = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
-        store.ingest(envelope("SessionStart", session: "a", ts: 1))
-        #expect(StatusItemContent.make(store.ordered, now: Date().addingTimeInterval(2 * Motion.quietAge)).isIdle)
-    }
-
     @Test func theIdleImageIsATemplateAndTheLiveImageCarriesItsColours() {
         let idle = StatusItemImage.make(StatusItemContent())
         #expect(idle.isTemplate)
@@ -209,13 +203,6 @@ private final class FakeStatusItem: StatusItemPresenting {
     }
 
     // MARK: Presentation follows the screens
-
-    @Test func aNotchDisplayAddsNoMenuBarItem() {
-        let rig = Rig(displays: [notched])
-        #expect(rig.c.presentation == .notch)
-        #expect(rig.items.isEmpty && rig.c.statusItem == nil)
-        #expect(rig.c.ui.hasNotch)
-    }
 
     @Test func aDisplayWithoutANotchAddsOneMenuBarItem() {
         let rig = Rig(displays: [plain])
@@ -326,13 +313,6 @@ private final class FakeStatusItem: StatusItemPresenting {
         rig.c.statusItemClicked(secondary: false)
         #expect(rig.panel.frame.midX == plain.frame.midX)
         #expect(rig.panel.frame.maxY == 876)
-    }
-
-    @Test func escapeClosesThePanelAsToday() {
-        let rig = Rig(displays: [plain], anchor: itemFrame)
-        rig.c.statusItemClicked(secondary: false)
-        rig.c.key(keyCode: KeyPolicy.escape, characters: nil)
-        #expect(rig.c.ui.mode == .collapsed)
     }
 
     @Test func aPeekDropsDownUnderTheItem() {

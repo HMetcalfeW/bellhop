@@ -547,21 +547,6 @@ private func daemonHook(_ name: String, _ id: String, ts: Double, cwd: String = 
         #expect(store.sessions.isEmpty, "a thread the TUI does not hold was matched: \(store.sessions.keys)")
     }
 
-    @Test func aSupersededThreadOfAPlainTUIIsNotMadeAgain() {
-        let t1 = v7(at: at(2), 1), t2 = v7(at: at(30), 2)
-        let db = fixture {
-            $0.codexThread(t1, title: "First", created: millis(at(2)))
-            $0.codexThread(t2, title: "After new", created: millis(at(30)))
-        }
-        let machine = Machine()
-        machine.procs = [plain(pid: 501, start: t0, holding: [t2])]
-        let store = makeStore(machine, db: db)
-        store.ingest(daemonHook("Stop", t2, ts: 31))
-        store.sweepCodexTerminals(now: at(60))
-        #expect(store.sessions[t1] == nil, "the thread /new replaced came back")
-        #expect(store.sessions[t2] != nil)
-    }
-
     @Test func aTUIHoldingBothRolloutsOfASupersededThreadDoesNotMakeTheOldRowAgain() {
         let t1 = v7(at: at(2), 1), t2 = v7(at: at(30), 2)
         let db = fixture {

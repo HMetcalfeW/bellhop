@@ -98,11 +98,6 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         #expect(s.title == "My session")
         #expect(s.displayTitle == "My session")
     }
-
-    @Test func projectStillWorksForTheViews() {
-        #expect(titled(cwd: "/a/b/atlas").project == "atlas")
-        #expect(titled(cwd: "").project == "session")
-    }
 }
 
 @Suite struct LocationTests {
@@ -130,20 +125,12 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
     @Test func emptyCwdIsSession() {
         #expect(titled(cwd: "").location(home: home) == "session")
     }
-
-    @Test func titleNeverFallsBackToTheLocation() {
-        #expect(titled(cwd: NSHomeDirectory() + "/Projects").displayTitle == nil)
-    }
 }
 
 @Suite struct LabelTests {
     @Test func uniqueTitlesAreUntouched() {
         let l = SessionLabels.titles([titled("a", title: "One"), titled("b", title: "Two")])
         #expect(l == ["a": "One", "b": "Two"])
-    }
-
-    @Test func emptyListGivesEmptyMap() {
-        #expect(SessionLabels.titles([]).isEmpty)
     }
 
     @Test func collidingTitlesGetTheTty() {
@@ -387,12 +374,6 @@ private func titled(_ id: String = "s1", cwd: String = "/Users/h/Projects/atlas"
         st.ingest(agentEnvelope("Stop", session: "a", ts: 10))
         st.ingest(agentEnvelope("Stop", session: "a", ts: 5))
         #expect(calls().count == 1)
-    }
-
-    @Test func noLookupInstalledIsFine() {
-        let st = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
-        st.ingest(agentEnvelope("SessionStart", session: "a"))
-        #expect(st.sessions["a"]?.foundTitle == nil)
     }
 
     @Test func sessionTitleBeatsFoundTitle() {

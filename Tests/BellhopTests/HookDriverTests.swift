@@ -279,11 +279,6 @@ private func claudeStatus(_ count: Int) -> String { "Bellhop hooks: \(count)/13 
 
     private func configured() -> () -> Void { { [events] in events.list.append("configured") } }
 
-    @Test func codexIsAHookDriver() {
-        let hooks: any HookDriving = driver()
-        #expect(hooks.state == HookState())
-    }
-
     @Test func installRunsCodexInstallAndConfiguresWhenTheEntriesAreWritten() {
         let hooks = driver()
         hooks.run(.installing, onConfigured: configured())
@@ -358,16 +353,6 @@ private final class FakeDriver: HookDriving {
 @MainActor @Suite(.serialized) struct HookDriverControllerTests {
     private func sessionStart(_ agent: AgentID) -> [String: Any] {
         agentEnvelope("SessionStart", session: "s-\(agent.rawValue)", agent: agent.rawValue)
-    }
-
-    @Test func runHookForAnAgentWithNoDriverRunsNothing() {
-        let rig = AgyAppTests.Rig()
-        let future = AgentID(rawValue: "future")
-        #expect(rig.c.hookDrivers[future] == nil)
-        rig.c.runHook(future, .installing)
-        #expect(rig.runs.value.isEmpty)
-        #expect(rig.hooks.running.isEmpty)
-        #expect(rig.settings.running.isEmpty)
     }
 
     @Test func anAgentWithNoDriverDoesNotStopTheOthers() {

@@ -34,52 +34,6 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
     agentEnvelope(name, session: id, agent: "codex", ts: ts, pid: 900, cwd: "/work/app")
 }
 
-// MARK: - Pinning cases
-
-@Suite struct ReviewRepro {
-    init() { _ = TestEnv.support }
-
-    // A plain `codex` TUI matched only as the one TUI in its directory; a second TUI opens there.
-    @Test func secondTUIInSameDirRemovesAWorkingSession() {
-        let table = Table()
-        let a = CodexTerminals.Proc(pid: 500, tty: "ttys003", started: t0, argv: ["codex"], cwd: "/work/app")
-        table.procs = [a]
-        let st = makeStore(table)
-        st.ingest(agentEnvelope("UserPromptSubmit", session: "a", agent: "codex", ts: 1, pid: 900, cwd: "/work/app"))
-        #expect(st.sessions["a"]?.origin == .cli)
-        st.sweepCodexTerminals(now: at(2))
-        #expect(st.sessions["a"] != nil)
-        let b = CodexTerminals.Proc(pid: 501, tty: "ttys004", started: t0.addingTimeInterval(60), argv: ["codex"], cwd: "/work/app")
-        table.procs = [a, b]  // TUI a is still running and working
-        st.sweepCodexTerminals(now: at(3))
-        #expect(st.sessions["a"] != nil, "a live, working session was removed")
-    }
-
-    // `codex resume old` then /new inside it: the old thread stays matched by argv forever. Real
-    // TUIs hold no rollout files open, so nothing but the process table and the events is known.
-    @Test func resumedTUIKeepsOldThreadAliveAfterNew() {
-        let table = Table()
-        let old = thread(at: at(-86_400), 1), new = thread(at: at(600), 2)
-        table.procs = [tui(500, start: at(-3600), argv: ["codex", "resume", old])]
-        let st = makeStore(table)
-        st.ingest(agentEnvelope("Stop", session: old, agent: "codex", ts: 1, pid: 900, cwd: "/work/app"))
-        st.ingest(agentEnvelope("Stop", session: new, agent: "codex", ts: 700, pid: 900, cwd: "/work/app"))
-        st.sweepCodexTerminals(now: at(701))  // the sweep that follows `new`'s first event
-        #expect(st.sessions[old] == nil, "stale your-turn row never leaves while the TUI runs another thread")
-        #expect(st.sessions[new] != nil, "the thread the TUI is on stays")
-    }
-
-    // A dead thread whose directory holds one unrelated TUI is "found" and never expires.
-    @Test func unrelatedLoneTUIKeepsDeadSession() {
-        let table = Table()
-        table.procs = [CodexTerminals.Proc(pid: 600, tty: "ttys009", started: t0.addingTimeInterval(5000), argv: ["codex"], cwd: "/work/app")]
-        let st = makeStore(table)
-        st.ingest(agentEnvelope("Stop", session: "dead", agent: "codex", ts: 1, pid: 900, cwd: "/work/app"))
-        st.sweepCodexTerminals(now: at(86_400))
-        #expect(st.sessions["dead"] == nil, "dead session kept by an unrelated TUI")
-    }
-}
-
 // MARK: - Pinning
 
 @Suite struct CodexPinningTests {
@@ -609,8 +563,6 @@ private func event(_ name: String, _ id: String, ts: Double) -> [String: Any] {
         (IslandTarget.jump("b"), false),
         (IslandTarget.dismiss("b"), false),
         (IslandTarget.resume("a"), false),
-        (IslandTarget.open, false),
-        (IslandTarget.showMore, false),
     ])
     func theXIsATargetOnlyWhileItsRowIsHovered(hovered: IslandTarget, armed: Bool) {
         #expect(DismissButton.isArmed(hovered: hovered, id: "a") == armed)

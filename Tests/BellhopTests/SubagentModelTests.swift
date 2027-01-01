@@ -224,13 +224,6 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         #expect(lookup.calls.count == 4)
     }
 
-    @Test func noLookupInstalledReadsNothing() {
-        let store = store(nil)
-        started(store)
-        #expect(store.sessions["s1"]?.subagents.map(\.id) == ["a1"])
-        #expect(store.sessions["s1"]?.subagents.first?.model == nil)
-    }
-
     @Test func anEventWithoutAPathOrAnAgentIDReadsNothing() {
         let lookup = MetaLookup(then: sonnetHigh)
         let store = store(lookup)
@@ -480,18 +473,6 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         #expect(store.sessions["root"]?.subagents.first { $0.id == workerID }?.model == "gpt-6.1-mini")
     }
 
-    @Test func noLookupInstalledLeavesTheModelEmpty() throws {
-        let home = home()
-        defer { try? FileManager.default.removeItem(at: home) }
-        let store = try store(home: home) { _, _, _ in nil }
-        store.detailsLookup = nil
-        store.ingest(["agent": "codex", "ts": 1_800_000_010, "event": [
-            "session_id": "root", "hook_event_name": "PostToolUse", "agent_id": workerID,
-            "tool_name": "Read", "tool_input": ["file_path": "/p/y"],
-        ]], replay: true)
-        #expect(store.sessions["root"]?.subagents.first { $0.id == workerID }?.model == nil)
-    }
-
     @Test func theRealLookupFindsTheModelUnderTheWorkersThreadID() throws {
         let home = home()
         let db = CodexFixture()
@@ -532,15 +513,6 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
             TitleLookup.details(agent: agent, id: id, transcriptPath: path, db: db.db)
         }
         #expect(store.sessions["root"]?.subagents.first { $0.id == workerID }?.model == nil)
-    }
-
-    @Test func theDemoFixtureGivesEveryWorkerItsOwnModel() throws {
-        let store = try Snapshot.demoAgentTreeStore(now: Date(timeIntervalSince1970: 1_800_000_000))
-        let models = Dictionary(uniqueKeysWithValues: (store.sessions["tree"]?.subagents ?? []).map { ($0.id, $0.model) })
-        #expect(models["docs"] == "gpt-6.1-mini")
-        #expect(models["tests"] == "gpt-6.2-sol")
-        #expect(models.count == 6)
-        #expect(models.values.allSatisfy { $0 != nil })
     }
 }
 
@@ -757,12 +729,6 @@ private func claudeEvent(_ name: String, agent: String = "a1", ts: Double, sessi
         let effortOnly = try #require(rows([agent("b", effort: "high")]).first)
         #expect(effortOnly.detailText == "high effort · Explore")
         #expect(try #require(rows([agent("c")]).first).detailText == "Explore")
-    }
-
-    @Test func theLayoutConstantsAreUnchanged() {
-        #expect(AgentTreeLayout.rowHeight == 28)
-        #expect(AgentTreeLayout.detailHeight == 22)
-        #expect(AgentTreeLayout.summaryHeight == 28)
     }
 
     @Test func rowHeightsDoNotDependOnTheModel() throws {

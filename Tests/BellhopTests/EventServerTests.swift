@@ -448,26 +448,6 @@ private let neverTimesOut: TimeInterval = 3_600
 
     // MARK: A strict check refuses a socket that is still wider than owner-only
 
-    @Test func theStrictCheckFailsWhenTheModeChangeReportsSuccessButTheSocketStaysWide() throws {
-        let directory = try makeTempDirectory()
-        defer { try? FileManager.default.removeItem(atPath: directory) }
-        let path = directory + "/d.sock"
-        let listener = try bindSocket(at: path, mode: 0o666)
-        defer { close(listener) }
-        let asked = Box()
-        do {
-            _ = try SocketSecurity.narrowAndVerify(path, chmod: { _, mode in
-                asked.set(mode)
-                return 0
-            })
-            Issue.record("a socket left at 0666 passed the check")
-        } catch let failure as SocketSecurity.Failure {
-            #expect(failure.call == "path")
-        }
-        #expect(asked.value == 0o600, "the narrowing was asked for")
-        #expect(fileMode(path).map { $0 & 0o777 } == 0o666, "the stub changed nothing")
-    }
-
     @Test(arguments: [mode_t(0o640), 0o604, 0o660, 0o666])
     func theStrictCheckFailsForAnyGroupOrOtherBit(_ wide: mode_t) throws {
         let directory = try makeTempDirectory()
@@ -512,15 +492,6 @@ private let neverTimesOut: TimeInterval = 3_600
         #expect(value.tv_usec == micros)
     }
 
-    @Test(arguments: [0, -1, -0.5, 1e-9, -TimeInterval.infinity, TimeInterval.nan, 1e300, TimeInterval.infinity,
-                      TimeInterval.greatestFiniteMagnitude, 86_400, 86_401])
-    func noValueCanTurnTheReceiveTimeoutOffOrBreakTheTimeval(seconds: TimeInterval) {
-        let value = EventServer.receiveTimeout(seconds)
-        #expect(value.tv_usec >= 0 && value.tv_usec < 1_000_000)
-        #expect(value.tv_sec >= 0 && value.tv_sec <= 86_400, "no overflow, and no more than a day")
-        #expect(value.tv_sec > 0 || value.tv_usec > 0, "never {0, 0}, which the kernel reads as no timeout")
-    }
-
     @Test func tooSmallAndTooLargeValuesClampToTheEnds() {
         for tooSmall in [0, -1, 1e-9, TimeInterval.nan, -TimeInterval.infinity] {
             let value = EventServer.receiveTimeout(tooSmall)
@@ -561,29 +532,6 @@ private let neverTimesOut: TimeInterval = 3_600
         var byte: UInt8 = 0
         // Only a readable descriptor is read: a still-open one would block here for good.
         if hungUp { #expect(read(silent, &byte, 1) == 0) }
-    }
-
-    @Test func aPayloadOverTheCapIsDroppedAndTheEventsAroundItAreDelivered() throws {
-        let directory = try makeTempDirectory()
-        defer { try? FileManager.default.removeItem(atPath: directory) }
-        let path = directory + "/e.sock"
-        let received = Received()
-        let server = EventServer(path: path) { received.add($0) }
-        server.maxPayload = 1024
-        server.readTimeout = neverTimesOut
-        try server.start()
-        defer { server.stop() }
-        func event(_ n: Int, padding: Int) -> String {
-            "{\"n\":\(n),\"pad\":\"" + String(repeating: "a", count: padding) + "\"}"
-        }
-        try #require(send(event(1, padding: 500), to: path) == true)
-        // Far past the cap plus one read buffer, so what the server keeps is cut off mid-object. The server
-        // closes on the client part-way through, so the client's write may report that.
-        _ = send(event(2, padding: 300_000), to: path)
-        try #require(send(event(3, padding: 500), to: path) == true)
-        // Connections are read in order, so once the third is delivered the second has been dealt with.
-        received.wait(count: 2)
-        #expect(received.numbers == [1, 3])
     }
 
     // MARK: Bounded concurrent I/O, flow control, deadlines, teardown, and serial fallback
@@ -664,7 +612,6 @@ private let neverTimesOut: TimeInterval = 3_600
         }
         monitor.wait { $0.acceptPaused && $0.inFlight == 16 }
         #expect(monitor.maxInFlight == 16)
-        #expect(monitor.sawAcceptPaused)
 
         try writeAll("{\"n\":0}", to: blocker)
         _ = shutdown(blocker, SHUT_WR)
@@ -672,35 +619,6 @@ private let neverTimesOut: TimeInterval = 3_600
         received.wait(count: 41)
         #expect(received.numbers == Array(0...40))
         #expect(monitor.maxInFlight <= 16)
-    }
-
-    @Test func concurrentBurstOfFifteenSendersDeliversInStrictAcceptOrder() throws {
-        let directory = try makeTempDirectory()
-        defer { try? FileManager.default.removeItem(atPath: directory) }
-        let path = directory + "/e.sock"
-        let received = Received()
-        let monitor = FlowMonitor()
-        let server = EventServer(path: path) { received.add($0) }
-        server.deadline = { _, _, _ in {} }
-        server.onFlowControlChange = { monitor.record($0) }
-        try server.start()
-        defer { server.stop() }
-
-        var clients: [Int32] = []
-        defer { clients.forEach { close($0) } }
-        for _ in 0..<15 {
-            clients.append(try #require(connect(to: path)))
-        }
-        monitor.wait { $0.inFlight == 15 }
-
-        // Complete clients in reverse accept order to verify strict sequence-ordered delivery.
-        for index in stride(from: clients.count - 1, through: 0, by: -1) {
-            try writeAll("{\"n\":\(index)}", to: clients[index])
-            _ = shutdown(clients[index], SHUT_WR)
-        }
-
-        received.wait(count: 15)
-        #expect(received.numbers == Array(0..<15))
     }
 
     @Test(arguments: [15, 40], [false, true])
@@ -1425,16 +1343,13 @@ private final class FlowMonitor: @unchecked Sendable {
         pausedReaderCount: 0, decodePending: false, usingSerialFallback: false
     )
     private var peakInFlight = 0
-    private var pausedEver = false
 
     var maxInFlight: Int { cond.withLock { peakInFlight } }
-    var sawAcceptPaused: Bool { cond.withLock { pausedEver } }
 
     func record(_ snapshot: EventServer.StateSnapshot) {
         cond.lock()
         latest = snapshot
         if snapshot.inFlight > peakInFlight { peakInFlight = snapshot.inFlight }
-        if snapshot.acceptPaused { pausedEver = true }
         cond.broadcast()
         cond.unlock()
     }

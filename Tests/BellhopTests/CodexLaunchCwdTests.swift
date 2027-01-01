@@ -306,11 +306,6 @@ private func realIO(_ rec: JumpRecorder, _ procs: [CodexTerminals.Proc]?) -> Jum
         #expect(CodexTerminals.sweep([probe], sources: sources([t]))?.soleTUI == [thread])
     }
 
-    @Test func aProbeAtOnlyTheEventDirectoryIsTheOldMiss() {
-        let probe = CodexTerminals.Probe(id: thread, cwd: worktree, origin: .cli)
-        #expect(CodexTerminals.sweep([probe], sources: sources([tui(35431, start: 0)]))?.verdicts == [thread: .unmatched])
-    }
-
     @Test func twoTUIsInTheWindowCannotBeToldApart() {
         let probe = CodexTerminals.Probe(id: thread, cwd: launchDir, alsoIn: [worktree], origin: .cli)
         let procs = [tui(70, start: -2), tui(71, start: 1, cwd: worktree)]

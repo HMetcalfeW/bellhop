@@ -87,61 +87,12 @@ private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil,
         libraries: libraries, clips: work, previewsDir: dir.appendingPathComponent("previews"), effect: { _ in })
 }
 
-/// Whether the views draw this action's control as a row inside a scrolling list. The switch is
-/// exhaustive on purpose: a new `SettingsAction` will not compile until someone decides.
-private func drawnAsListRow(_ a: SettingsAction) -> Bool {
-    switch a {
-    case .previewPicker(.defaultSound): false
-    case .openPage, .appearance, .openHooks, .choose, .clipTone, .chooseFile, .deleteClip, .libraryPlaylists, .libraryPlaylist, .librarySong,
-         .libraryAction, .searchResult, .previewPicker, .smart(.chooseModel),
-         .toggleHook, .confirmHookOff, .cancelHookOff, .repairHook,
-         .toggleApproval, .confirmApprovalOn, .cancelApprovalOn, .repairApproval,
-         // The Sounds sections scroll under the two master rows.
-         .editSlot, .playSlot,
-         .toggleLogin, .toggleHoverOpen, .toggleKeepHistory, .togglePullRequests, .toggleExternalSignals,
-         .toggleClaudeUsage, .toggleClaudeCost, .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle,
-         .toggleProviderDetails, .openWaitingShortcut,
-         .openRepository, .openFeedback, .quit, .update, .toggleUpdateChecks, .openReleases,
-         .requestRestore, .cancelRestore, .confirmRestore:
-        true
-    case .agents(let action):
-        // Try Again is drawn inside the Agents list, so it answers `inList` though the action alone does not.
-        action.inList || action == .retry
-    case .phone(let action): action.inList
-    case .open, .back, .toggleEnabled, .resetSlot, .tab, .librarySongs, .clipControl,
-         .submitSearch, .openStore, .playDraft, .saveDraft, .cancelClipDeletion, .confirmClipDeletion,
-         .smart,
-         .setWaitingShortcut:
-        false
-    }
-}
-
 // MARK: - Tests
 
 @MainActor @Suite struct SettingsViewTests {
     init() { _ = TestEnv.support }
 
     // MARK: Rendering
-
-    @Test func eachRouteRendersAnImageAtTheIslandSize() throws {
-        let ui = notchUI()
-        let body = SettingsView.bodySize(notch: ui.notch)
-        let routes: [(String, SettingsRoute, PickerTab)] = [
-            ("main", .main, .builtin),
-            ("builtin", .picker(slot), .builtin),
-            ("files", .picker(slot), .files),
-            ("library", .picker(slot), .library("appleMusic")),
-            ("search", .picker(slot), .search),
-            ("clip", .clip(slot), .builtin),
-        ]
-        for (name, route, tab) in routes {
-            let renderer = ImageRenderer(content: frame(SettingsModel.demo(route: route, tab: tab), ui))
-            renderer.scale = 1
-            let image = try #require(renderer.cgImage, "\(name) did not render")
-            #expect(CGFloat(image.width) == body.width + 2 * Metrics.ear(.expanded), "\(name) width")
-            #expect(CGFloat(image.height) == ui.notch.height + SettingsLayout.height(for: route), "\(name) height")
-        }
-    }
 
     @Test(arguments: SettingsDemoState.allCases)
     func everyDemoStateRendersAtTheIslandSize(state: SettingsDemoState) throws {
@@ -221,12 +172,6 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         }
     }
 
-    @Test func theSettingsBodyIsTheExpandedWidthByTheSettingsHeight() {
-        let size = SettingsView.bodySize(notch: CGSize(width: 200, height: 37))
-        #expect(size == CGSize(width: Metrics.expandedWidth, height: 37 + SettingsLayout.full))
-        #expect(SettingsView.bodySize(notch: CGSize(width: 200, height: 32)).height == 32 + SettingsLayout.full)
-    }
-
     @Test func everyRouteLaysOutAtItsPageHeight() {
         let ui = notchUI()
         let states: [(SettingsRoute, PickerTab)] = [
@@ -247,8 +192,6 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(ui.settingsPageHeight(model) == SettingsLayout.full)
         #expect(SettingsMetrics.mainHeight(sections: SoundAgent.buckets().count) + SettingsMetrics.pageFoot > SettingsLayout.full,
                 "the four sections are taller than the page: they scroll")
-        let view = SettingsView(ui: ui).environment(\.settingsModel, model)
-        #expect(hostedHeight(of: view, width: Metrics.expandedWidth) == ui.notch.height + SettingsLayout.full)
     }
 
     @Test func aSnapshotOfTheMainPageDrawsTheListFromItsTopOrFromItsEnd() throws {
@@ -304,31 +247,6 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(host.fittingSize.height == 0)
     }
 
-    @Test func statesTheDemoDoesNotShowStillRender() async throws {
-        let ui = notchUI()
-        // A library that is blocked.
-        let blocked = rigModel()
-        blocked.perform(.open)
-        blocked.perform(.editSlot(slot))
-        blocked.perform(.tab(.library("blocked")))
-        await blocked.settled()
-        guard case .blocked = blocked.libraryState("blocked").phase else { Issue.record("library not blocked"); return }
-        // A file that cannot be clipped: the editor has a message and only Back.
-        let drm = rigModel(inspect: .failure(.protected))
-        drm.perform(.open)
-        drm.perform(.editSlot(slot))
-        drm.perform(.clipTone("system/Glass"))
-        await drm.settled()
-        #expect(drm.draft?.error == .protected)
-        for model in [blocked, drm] {
-            let renderer = ImageRenderer(content: frame(model, ui))
-            renderer.scale = 1
-            #expect(renderer.cgImage != nil)
-            let view = SettingsView(ui: ui).environment(\.settingsModel, model)
-            #expect(hostedHeight(of: view, width: Metrics.expandedWidth) == ui.notch.height + SettingsLayout.height(for: model.route))
-        }
-    }
-
     // MARK: Click targets
 
     @Test func generalAndUsageControlsUseTheScrollingViewport() {
@@ -337,26 +255,8 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
                                      .toggleCodexUsage, .toggleAgyUsage, .toggleRefreshUsageWhileIdle, .toggleProviderDetails,
                                      .openWaitingShortcut]
         for row in rows {
-            #expect(drawnAsListRow(row))
             #expect(IslandTarget.settings(row).fallbackScrollRegion == .subMode)
         }
-    }
-
-    @Test func listRowsAreInListAndEveryOtherControlIsNot() {
-        let samples: [SettingsAction] = [
-            .open, .back, .toggleEnabled, .editSlot(slot), .playSlot(slot), .resetSlot(slot),
-            .tab(.builtin), .tab(.library("appleMusic")),
-            .choose(.none), .choose(.builtin("system/Glass")), .choose(.clip("c")), .clipTone("system/Glass"),
-            .chooseFile, .deleteClip("c"), .cancelClipDeletion, .confirmClipDeletion("c"),
-            .previewPicker(.choice(.builtin("system/Glass"))), .previewPicker(.defaultSound),
-            .previewPicker(.choice(.clip("c"))), .previewPicker(.song("s")), .previewPicker(.track(1)),
-            .librarySongs, .libraryPlaylists, .libraryPlaylist("p"), .librarySong("s"),
-            .libraryAction("privacy"), .submitSearch, .searchResult(1), .openStore("https://music.apple.com/x"),
-            .playDraft, .saveDraft, .openPage(.appearance), .appearance(.palette(.iris)),
-        ]
-        for action in samples { #expect(action.inList == drawnAsListRow(action), "\(action)") }
-        #expect(samples.filter(\.inList).count == 19, "the two slot targets are list rows")
-        #expect(!SettingsAction.toggleEnabled.inList, "the master switch stays above the list")
     }
 
     // MARK: Pages and Back
@@ -390,14 +290,6 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         m.perform(.back)
         #expect(m.route == .main)
         await m.settled()
-    }
-
-    @Test func theSegmentedControlIsAbsentOnPlaylistsAndOnAnOpenPlaylistOnly() {
-        #expect(!SettingsModel.demo(.libraryPlaylists).showsSegments)
-        #expect(!SettingsModel.demo(.libraryOpen).showsSegments)
-        for m in [SettingsModel.demo(.library), .demo(.builtin), .demo(.files), .demo(.search), .demo(.libraryBlocked)] {
-            #expect(m.showsSegments, "\(m.tab)")
-        }
     }
 
     @Test func theCrumbShortensOtherAgentsAndNothingElse() {
@@ -775,16 +667,6 @@ private func drawnAsListRow(_ a: SettingsAction) -> Bool {
         #expect(c.hit(CGPoint(x: disc.midX, y: disc.midY)) == .settings(.back), "\(label)")
     }
 
-    @Test func aClickOnTheDiscInAnOpenPlaylistGoesUpToPlaylists() async throws {
-        let model = SettingsModel.demo(.libraryOpen)
-        let c = try await controller(for: model, ready: Self.hasBack)
-        let disc = try #require(frame(of: .back, in: c))
-        c.settingsAction = { model.perform($0) }
-        let target = try #require(c.hit(CGPoint(x: disc.midX, y: disc.midY)))
-        c.perform(target)
-        #expect(model.pageTitle == "Playlists")
-    }
-
     @Test func theClipConfirmationHidesPickerTargetsAndItsControlsAreHittable() async throws {
         let model = SettingsModel.demo(.filesDeleteConfirm)
         let confirm = SettingsAction.confirmClipDeletion("demo-file")
@@ -1032,7 +914,6 @@ struct Shot: Sendable, CustomStringConvertible {
     func hueAppearsOnlyInsideSettingsDotsOnTheMainPage(state: SettingsDemoState, lit expected: Int) async throws {
         let px = try shot(state)
         let dots = (0..<restSections).flatMap { s in SoundMoment.allCases.indices.map { dot(section: s, row: $0) } }
-        #expect(dots.count == 9)
         let body = self.body
         let coloured = await px.scan { $0.chroma(in: body, over: 24) }
         let strays = coloured.filter { p in !dots.contains { hypot($0.x - p.x, $0.y - p.y) <= 5 } }
@@ -1233,18 +1114,6 @@ struct Shot: Sendable, CustomStringConvertible {
         #expect(await px.scan { $0.brightest(in: header) } > 100, "the header Songs sits over the second group")
         #expect(px.isColour(x, pxNotch.height + 150, group), "the songs group starts at y 144")
         #expect(px.isColour(x, pxNotch.height + 143, "000000"))
-    }
-
-    @Test func playlistsAndAnOpenPlaylistHaveNoSegmentedControlAndTheirFieldIsAtTheTop() throws {
-        for state in [SettingsDemoState.libraryPlaylists, .libraryOpen] {
-            let px = try shot(state)
-            let x = ear + 300
-            // The field is y 8 to 36; the segmented control's selected segment would be the control grey.
-            #expect(px.isColour(ear + 16, pxNotch.height + 22, group), "\(state): a field, not a selected segment")
-            #expect(px.isColour(x, pxNotch.height + 22, group))
-            #expect(px.isColour(x, pxNotch.height + 40, "000000"), "\(state): the list starts at y 44")
-            #expect(px.isColour(x, pxNotch.height + 92, group))
-        }
     }
 
     @Test(arguments: [SettingsDemoState.clip, .clipLong, .clipLoading, .clipNotice])

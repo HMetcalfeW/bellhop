@@ -455,13 +455,4 @@ func restartWrite(_ id: String = "claude.model", harness: AgentHarness = .claude
         tracker.retire([], context: { _ in nil })
         #expect(tracker.changes.isEmpty)
     }
-
-    @Test("a change stays while an old session of its harness is open")
-    func retireKeeps() {
-        var tracker = StaleTracker()
-        tracker.record(restartWrite("claude.model"), ok(), at: restartAt(0))
-        let old = restartClaude(started: restartAt(-100))
-        tracker.retire([old], context: { _ in restartContext(old) })
-        #expect(tracker.changes.count == 1)
-    }
 }

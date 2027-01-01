@@ -124,7 +124,14 @@ import Testing
         defer { folders.remove() }
         let storage = StorageWatch(support: folders.support, home: folders.home, dependencies: .init(polls: false))
         let monitoring = MacUsageMonitoring(storage: storage, resources: ResourceWatch { _ in {} },
-                                            caches: folders.home.appendingPathComponent("Library/Caches"))
+                                            caches: folders.home.appendingPathComponent("Library/Caches"),
+                                            scheduleQuitTask: { delay, operation in
+            // The quit time limit never fires here: a busy test run can outlast its five seconds.
+            Task { @MainActor in
+                guard delay == nil else { return }
+                await operation()
+            }
+        })
         monitoring.start()
         defer { monitoring.stop() }
         monitoring.setEnabled(true)

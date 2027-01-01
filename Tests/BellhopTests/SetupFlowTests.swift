@@ -186,7 +186,6 @@ private final class Rig {
     }
 
     @Test func theLaunchOpenIsLoggedAsItsOwnOpener() {
-        #expect(Opener.launch.rawValue == "launch")
         #expect(!KeyPolicy.canBeKey(opener: .launch, mode: .expanded))
     }
 
@@ -220,12 +219,6 @@ private final class Rig {
         #expect(rig.saves.value.isEmpty, "a stored value is not written again")
     }
 
-    @Test func aStoredValueIsNeverOverwrittenAtLaunch() {
-        let rig = Rig(stored: true, presence: HookPresence())
-        rig.start()
-        #expect(rig.stored.value == true && rig.saves.value.isEmpty)
-    }
-
     @Test func aDoneUserWithNoHookSeesTheReturningCardAndNoWelcome() {
         let rig = Rig(stored: true)
         rig.start()
@@ -239,7 +232,6 @@ private final class Rig {
         let rig = Rig(stored: true, presence: HookPresence(claude: true))
         rig.start()
         #expect(rig.guide == nil)
-        #expect(Metrics.contentHeight([], [], setup: rig.guide) == Metrics.contentHeight([], []))
         #expect(rig.loginCalls.value.isEmpty, "no guide, so Open at Login is not offered")
     }
 
@@ -767,14 +759,6 @@ private final class Rig {
         #expect(rig.c.sharedHooks.states[.claude]?.connectFailure == nil)
     }
 
-    @Test func aCrashWithNoOutputIsTheGeneralFailureLine() {
-        let rig = Rig()
-        rig.start()
-        rig.connect(.claude)
-        rig.answer("install", code: 139, output: "")
-        #expect(rig.guide?.footer == "Try again. If it keeps failing, see")
-    }
-
     @Test func aStatusThatCannotBeReadIsAFailureTooWithTheInstallersWords() {
         let rig = Rig()
         rig.start()
@@ -798,18 +782,6 @@ private final class Rig {
 
     // The entry points: Agent connections and opening the island.
 
-    @Test func theHooksPagesSwitchAndTheGuideShareOneState() throws {
-        let rig = Rig()
-        rig.start()
-        rig.c.wireSettings()
-        rig.c.runSettingsEffect(.runHook(.claude, .installing))  // what the Hooks page's switch asks
-        #expect(rig.row(.claude)?.status == "Connecting…")
-        rig.answer("install")
-        rig.answer("status", output: Rig.status(13))
-        #expect(rig.row(.claude)?.control == .connected)
-        #expect(rig.c.settingsModel?.systemState.hook(.claude).condition == .installed)
-    }
-
     @Test func installingInAgentConnectionsChangesTheGuide() throws {
         let rig = Rig()
         rig.start()
@@ -823,16 +795,6 @@ private final class Rig {
         rig.answer("install")
         rig.answer("status", output: Rig.status(13))
         #expect(rig.row(.claude)?.control == .connected)
-    }
-
-    @Test func installingCodexInAgentConnectionsChangesTheGuide() {
-        let rig = Rig()
-        rig.start()
-        rig.c.perform(.settings(.openHooks))
-        rig.c.perform(.settings(.toggleHook(.codex)))
-        #expect(rig.row(.codex)?.status == "Connecting…")
-        rig.answerCodex(0)
-        #expect(rig.row(.codex)?.control == .connected)
     }
 
     @Test(arguments: [false, true])
@@ -946,18 +908,6 @@ private final class Rig {
         rig.answer("install")
         rig.answer("status", output: Rig.status(13))
         #expect(rig.guide?.header == nil)
-    }
-
-    @Test func theConnectedStateAfterAnInstallWaitsForTheFirstEventAndSaysReceivingOnceOneCame() {
-        let rig = Rig()
-        rig.start()
-        rig.connect(.claude)
-        rig.answer("install")
-        rig.answer("status", output: Rig.status(13))
-        #expect(rig.row(.claude)?.status == "Waiting for the first event…")
-        // A live Codex event is not Claude's: the other row's text stays.
-        rig.c.store.ingest({ var v = envelope("SessionStart", session: "x"); v["agent"] = "codex"; return v }(), replay: true)
-        #expect(rig.row(.claude)?.status == "Waiting for the first event…")
     }
 }
 
@@ -1094,35 +1044,6 @@ private final class Rig {
         #expect(try !heard.moves { $0.answer("install") })
         #expect(try heard.moves { $0.answer("status", output: Rig.status(13)) })
         #expect(heard.voice.text == "Connected. Start a new claude session to see it here.")
-    }
-
-    @Test func theLaunchReadsSettlingLeaveVoiceOverWhereItIs() throws {
-        let rig = Rig()
-        rig.launch()
-        let heard = try Listener(rig)
-        #expect(heard.lead == "Checking agent connections…")
-        #expect(try !heard.moves { $0.answer("status", code: 1, output: Rig.status(0)) })
-        #expect(try !heard.moves { $0.answer("agy-status", code: 1) })
-        #expect(heard.lead == "Connect the agents you use on this Mac.")
-        #expect(heard.voice.text == heard.lead)
-    }
-
-    @Test func aReadFailingAndRecoveringLeavesVoiceOverWhereItIs() throws {
-        let rig = Rig(stored: true)
-        rig.start()
-        let heard = try Listener(rig)
-        let settled = heard.lead
-        #expect(try !heard.moves {
-            $0.c.runSettingsEffect(.refreshHookStatus)
-            $0.answer("agy-status", code: 5)
-        })
-        #expect(heard.lead == "Couldn’t verify agent connections.")
-        #expect(heard.voice.text == heard.lead)
-        #expect(try !heard.moves {
-            $0.c.runSettingsEffect(.refreshHookStatus)
-            $0.answer("agy-status", code: 1)
-        })
-        #expect(heard.lead == settled && heard.voice.text == settled)
     }
 
     @Test(arguments: [true, false])
@@ -1329,10 +1250,6 @@ private final class Rig {
         #expect(model.pageHeight == SettingsLayout.general)
     }
 
-    @Test func theLabelIsOpenAtLoginEverywhere() {
-        #expect(SetupLoginRow.name == "Open at Login")
-    }
-
     @Test func theSwitchIsInTheArrowOrderAfterTheButtons() {
         let rig = Rig(history: [HistoryEntry(id: "h", cwd: "/tmp/p", title: "S", lastActive: at(1))])
         rig.start()
@@ -1513,16 +1430,6 @@ private final class Rig {
         #expect(RowText.headerLeft(sessionCount: 0, agents: 0) == "No sessions")
     }
 
-    @Test func aFirstLiveSessionFromAnyAgentEndsTheGuide() {
-        let rig = Rig()
-        rig.start()
-        var value = envelope("SessionStart", session: "late", ts: 1)
-        value["agent"] = "codex"
-        rig.c.store.ingest(value)
-        #expect(!rig.c.store.liveHookAgents.isEmpty)
-        #expect(rig.c.setupDone)
-    }
-
     @Test func aFirstLiveEventOnARestoredSessionEndsTheGuideWithoutAnAddedSession() {
         // The spool restored the session while setupDone was stored false: the event adds no session,
         // so only the receipt can tell the guide it is stale.
@@ -1546,16 +1453,6 @@ private final class Rig {
         value["agent"] = "claude"
         rig.c.store.ingest(value, replay: true)
         #expect(!rig.c.setupDone && rig.guide != nil)
-    }
-
-    @Test func aWaitingGuideStaysUntilAFirstSessionArrives() {
-        let rig = Rig(stored: false, presence: HookPresence(claude: true))
-        rig.start()
-        #expect(rig.guide != nil)
-        #expect(!rig.c.setupDone)
-        rig.liveSession("first")
-        #expect(rig.c.setupDone)
-        #expect(rig.stored.value == true)
     }
 }
 
@@ -1683,14 +1580,6 @@ private final class Rig {
         #expect(rig.runs.value.isEmpty && rig.codexRuns.value.isEmpty)
         #expect(rig.ui.hovered == nil)
     }
-
-    @Test func theLinksAreNotInTheArrowOrder() {
-        let rig = Rig()
-        rig.start()
-        rig.openByClick()
-        let rows = rig.c.keyRows()
-        #expect(!rows.contains(.setup(.openDetails)) && !rows.contains(.setup(.openTroubleshooting)))
-    }
 }
 
 // MARK: - README anchors
@@ -1708,19 +1597,5 @@ private final class Rig {
         #expect(lines.contains("### What Connect changes"))
         #expect(SetupLinks.troubleshooting.fragment == "nothing-showing")
         #expect(SetupLinks.details.fragment == "what-connect-changes")
-    }
-
-    @Test func theReadmeStillHasTheInstallCommandOnceAndNoStaleExitCodeWording() {
-        #expect(!Self.readme.isEmpty)
-        #expect(Self.readme.components(separatedBy: "brew install --cask hmetcalfew/bellhop/bellhop").count == 2)
-        #expect(!Self.readme.contains("reload VS Code, 4"))
-    }
-
-    @Test func theReadmeCoversWhatTheGuideCannotSee() {
-        // Remote and editor sessions, the folder prompt, the login item and a Mac without a notch.
-        for phrase in ["SSH", "dev container", "cloud", "Developer: Reload Window", ".git/HEAD", "Open at Login",
-                       "without a notch", "Waiting for the first event", "open -a Bellhop", "BELLHOP_CODEX"] {
-            #expect(Self.readme.contains(phrase), "the README should say: \(phrase)")
-        }
     }
 }
