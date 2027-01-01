@@ -416,7 +416,7 @@ STUB
 chmod +x "$dir/fake-git-broken/git"
 # break_git DIR SUB: list with that git command failing there.
 break_git() { BROKEN_DIR="$1" BROKEN_SUB="$2" PATH="$dir/fake-git-broken:$PATH" wt_lsof list; }
-for sub in status "rev-parse --short" symbolic-ref "rev-parse --verify --quiet HEAD"; do
+for sub in "rev-parse --path-format=absolute --git-common-dir" status "rev-parse --short" symbolic-ref "rev-parse --verify --quiet HEAD"; do
   break_git "$target" "$sub"
   check "a failing git $sub fails the list" test "$code" -ne 0
   check "a failing git $sub names the worktree" has "Could not read all of $target"
@@ -435,8 +435,9 @@ for status in 1 0; do
   PWD_STATUS="$status" BASH_ENV="$dir/pwd-env.sh" wt_lsof list
   check "a pwd that returns $status with no path fails the list" test "$code" -ne 0
   check "a pwd that returns $status names the worktree" has "Could not resolve path: $target"
-  check "a pwd that returns $status still gives the worktree a row" \
-    grep -qxF "$(printf '%-60s %s %-32s%s' "$target" "" "(detached)" " lsof-err")" <<<"$out"
+  rows="$(cd "$dir/proj" && PWD_STATUS="$status" BASH_ENV="$dir/pwd-env.sh" "$SCRIPT" list 2>/dev/null)" || true
+  check "a pwd that returns $status still gives the worktree a row on stdout" \
+    grep -qxF "$(printf '%-60s %s %-32s%s' "$target" "" "(detached)" " lsof-err")" <<<"$rows"
   check "a pwd that returns $status shows no other checkout's data" target_row_lacks "$main_sha" " main " dirty
   check "a pwd that returns $status still lists the other rows" other_rows_listed
 done
@@ -458,7 +459,13 @@ check "an empty .git folder does not show the outer checkout's data" \
   grep -qxF "$(printf '%-60s %s %-32s%s' "$dir/proj/nested" "" "(detached)" "")" <<<"$out"
 check "a clone in a worktree's place is not shown as that worktree" \
   grep -qxF "$(printf '%-60s %s %-32s%s' "$wts/act-three" "" "(detached)" "")" <<<"$out"
-rm -rf "$dir/proj/nested" "$wts/act-three"
+rm -rf "$wts/act-three"
+git clone -q "$dir/proj" "$dir/other-clone"
+git -C "$dir/other-clone" worktree add -q -b feat/other "$wts/act-three"
+wt_lsof list
+check "another clone's worktree in a worktree's place is not shown as that worktree" \
+  grep -qxF "$(printf '%-60s %s %-32s%s' "$wts/act-three" "" "(detached)" "")" <<<"$out"
+rm -rf "$dir/proj/nested" "$wts/act-three" "$dir/other-clone"
 git -C "$dir/proj" worktree prune
 
 # A conflict, no common history and no commit yet are answers, not failures.
@@ -494,7 +501,10 @@ done
 # bash 3.2 keeps here-strings in files, in a system folder whatever TMPDIR says. The sandbox refuses those files.
 no_heredocs='(version 1)(allow default)(deny file-write* (regex #"/sh-thd-[0-9]+$"))'
 # A sandbox cannot start another one, so these cases are skipped inside one, but never on the hosted runner.
-if [ "${GITHUB_ACTIONS:-}" != true ] && ! sandbox-exec -p "$no_heredocs" /usr/bin/true 2>/dev/null; then
+# Status 71 is that refusal; a broken profile has another one and must fail the cases.
+boxed=0
+sandbox-exec -p "$no_heredocs" /usr/bin/true 2>/dev/null || boxed=$?
+if [ "${GITHUB_ACTIONS:-}" != true ] && [ "$boxed" -eq 71 ]; then
   echo "SKIP the cases with no temporary files: sandbox-exec is refused here"
 else
   no_tmp() { # ARGS...: worktree.sh under /bin/bash with no temporary files to be had.

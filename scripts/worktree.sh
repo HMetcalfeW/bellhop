@@ -121,7 +121,7 @@ cmd_role() {
 
 cmd_list() {
   git -C "$main" fetch --quiet origin main || echo "(fetch failed; 'landed' uses the last fetched origin/main)" >&2
-  local path phys flags active_rc landed_rc cwds changes sha branch ok failed
+  local path phys flags active_rc landed_rc cwds own changes sha branch ok failed
   # One snapshot, taken before any row: the git commands of a row run inside the worktree and would count.
   active_cwds || true
   # The loop relies on set -e, which bash turns off under `||`, `&&`, `if` or `!`: never put it under one.
@@ -146,9 +146,13 @@ cmd_list() {
         1) ;;
         *) flags=" lsof-err" ;;
       esac
-      # Without its .git file a worktree gets a bare row: git would answer for a clone put there, or for any
-      # checkout that holds the folder.
+      # A folder that is no longer this repo's worktree gets a bare row: git would answer for what was put there,
+      # or for any checkout that holds the folder.
+      own=""
       if [ -f "$phys/.git" ]; then
+        own="$(git -C "$phys" rev-parse --path-format=absolute --git-common-dir)" && own="$(canonical_path "$own/..")" || ok=0
+      fi
+      if [ "$own" = "$main" ]; then
         changes="$(git -C "$phys" status --porcelain)" || ok=0
         [ -z "$changes" ] || flags=" dirty$flags"
         landed_rc=0
