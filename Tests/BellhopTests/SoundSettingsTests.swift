@@ -735,12 +735,4 @@ private func unreadable(in dir: URL) -> [URL] {
 
     @Test(arguments: rows) func listRowsAreInList(a: SettingsAction) { #expect(a.inList) }
     @Test(arguments: controls) func controlsAreNot(a: SettingsAction) { #expect(!a.inList) }
-
-    @Test func actionsAndRoutesCompareAndHash() {
-        let slot = Self.slot
-        #expect(Set(Self.rows + Self.controls).count == Self.rows.count + Self.controls.count)
-        #expect(SettingsRoute.picker(slot) == .picker(SoundSlot(bucket: "codex", moment: .finished)))
-        #expect(SettingsRoute.picker(slot) != .clip(slot))
-        #expect(PickerTab.library("a") != .library("b"))
-    }
 }

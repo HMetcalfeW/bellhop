@@ -531,7 +531,7 @@ private func metaWidth(_ parts: [String]) -> CGFloat { CGFloat(parts.joined(sepa
         #expect(header.text.hasSuffix("hero #131"), "the narrower approval header says no verdict")
     }
 
-    @Test func theDemoStoreCarriesTheCheckoutsBranchesAndPullRequestsTheShotsNeed() throws {
+    @Test func theDemoStoreCarriesTheCheckoutsAndBranchesTheShotsNeed() throws {
         let g = ["g1", "g3", "g4"].map { store.sessions[$0] }
         let g1 = try #require(g[0]), g3 = try #require(g[1]), g4 = try #require(g[2])
         #expect(g1.checkout?.isLinked == true)

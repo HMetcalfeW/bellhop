@@ -167,6 +167,15 @@ private func stub(_ agent: String, _ scenario: AgentDescriptor.Feature, events: 
     ScenarioFixture(agent: AgentID(rawValue: agent), scenario: scenario, events: events, expect: ExpectedState(phase: .idle))
 }
 
+/// Every pair the descriptors declare available, one stub fixture each.
+private func complete(_ descriptors: [AgentDescriptor]) -> [ScenarioFixture] {
+    descriptors.flatMap { descriptor in
+        AgentDescriptor.Feature.hookScenarios
+            .filter { descriptor.support[$0]?.isAvailable == true }
+            .map { stub(descriptor.id.rawValue, $0) }
+    }
+}
+
 let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures + agyScenarioFixtures
 
 @Suite struct AgentConformanceTests {
@@ -205,6 +214,18 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures + agySc
             #expect(fixture.droppedEvents.isEmpty, "\(fixture.testDescription)")
         }
         #expect(agyScenarioFixtures.contains { !$0.droppedEvents.isEmpty })
+    }
+
+    @Test func aDroppedFixtureIsReportedAsAMissingPair() {
+        let dropped = complete(AgentDescriptor.all).filter { !($0.agent == .claude && $0.scenario == .edit) }
+        #expect(ConformanceMatrix.problems(AgentDescriptor.all, dropped)
+            == ["claude edit: declared supported but has no fixture"])
+    }
+
+    @Test func aFixtureForADeclaredGapIsReportedAsStale() {
+        let stale = complete(AgentDescriptor.all) + [stub("codex", .question)]
+        #expect(ConformanceMatrix.problems(AgentDescriptor.all, stale)
+            == ["codex question: declared unsupported but has a fixture"])
     }
 
     @Test func aFixtureForAnAgentWithNoDialectOpensNoSession() {
