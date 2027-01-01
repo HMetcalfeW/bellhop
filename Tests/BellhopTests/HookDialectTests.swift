@@ -117,6 +117,16 @@ import Testing
         #expect(text((exact["tool_input"] as? [String: Any])?["command"]) == String(repeating: grapheme, count: 1500))
     }
 
+    @Test(arguments: ["a", "é", "e\u{301}", "🇺🇸", "👨\u{200D}👩\u{200D}👧", "\r\n"])
+    func theLengthCheckAgreesWithACountAtEveryBoundary(character: String) {
+        for length in 0...4 {
+            let text = String(repeating: character, count: length)
+            for limit in 0...5 {
+                #expect(HookDialect.isLonger(text, than: limit) == (text.count > limit), "\(length) against \(limit)")
+            }
+        }
+    }
+
     @Test func aListKeepsItsFirstTwentyItems() {
         let out = claude(["tool_input": ["list": Array(0..<25)]])
         let list = (out["tool_input"] as? [String: Any])?["list"] as? [Int]
