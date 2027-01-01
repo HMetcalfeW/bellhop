@@ -357,6 +357,7 @@ import Testing
             let hidden = usage(agy: status)
             #expect(!hidden.shows(.agy) && !hidden.stripLines(now: Date()).contains(.agy), "\(String(describing: status))")
             #expect(hidden.readings[.agy] != nil, "the cached reading is kept, only not drawn")
+            #expect(hidden.providerDetail(for: .agy, now: Date()).summary == nil, "\(String(describing: status))")
         }
         let shown = usage(agy: .installed)
         #expect(shown.shows(.agy) && shown.stripLines(now: Date()) == [.claude, .codex, .agy])

@@ -770,17 +770,16 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
     }
 
     /// Reads the process table until one command contains `marker` or `maxReads` reads have missed it,
-    /// calling `sleep(pause)` between reads and never after the last. A read can miss a live process, so a
+    /// pausing between reads and never after the last. A read can miss a live process, so a
     /// miss is retried; only the count ends the wait. It reads at least once and returns the last table it saw.
     static func waitForCommand(
         containing marker: String, maxReads: Int, pause: Duration,
-        sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         read: () -> [ProcessTree.Descendant]
     ) async throws -> (processes: [ProcessTree.Descendant], found: Bool) {
         var processes: [ProcessTree.Descendant] = []
         var reads = 0
         repeat {
-            if reads > 0 { try await sleep(pause) }
+            if reads > 0 { try await Task.sleep(for: pause) }
             processes = read()
             reads += 1
             if processes.contains(where: { $0.command.contains(marker) }) { return (processes, true) }

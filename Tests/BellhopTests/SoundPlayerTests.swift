@@ -372,7 +372,7 @@ final class Clock {
     }
 
     @Test func aSpecPreviewForwardsStartLengthAndFadeAsClamped() {
-        let r = rig()
+        let r = rig(legacy: false)  // a preview sounds with the master switch off
         let url = r.dir.appendingPathComponent("song.m4a")
         let spec = ClipSpec(start: 9.5, length: 5, fade: 0.9).clamped(to: 10)   // -> 7.0, 3.0, 0.5
         r.player.preview(file: url, spec: spec, as: .finished)

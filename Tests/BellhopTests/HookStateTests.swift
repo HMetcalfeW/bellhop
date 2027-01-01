@@ -169,6 +169,8 @@ extension HookState {
         ("Codex hooks: 0/10 events installed", false),
         ("", false),
         ("outdated", false),
+        ("  Codex hooks: trusted, outdated  \n", true),
+        ("Bellhop hooks: 13/13, outdated\n", false),
     ])
     func statusTextSaysWhetherTheCodexEntriesAreOutdated(_ output: String, _ expected: Bool) {
         #expect(HookState.codexOutdated(output: output) == expected)

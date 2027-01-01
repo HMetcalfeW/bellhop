@@ -542,6 +542,7 @@ extension AgentRegistryMenuUsageAndSoundsTests {
         var hooksValue: HooksSummary
         var usage: [UsageRow]
         var phone: [AgentListing]
+        var summaries: [String]
         var tabs: [AgentsTab]
         var live: [TaskHarness]
         var notes: [NewTaskNote]
@@ -551,7 +552,7 @@ extension AgentRegistryMenuUsageAndSoundsTests {
         var footers: [ApprovalFooter]
     }
 
-    private func shipped(_ rig: MenuRig) -> Shipped {
+    private func shipped(_ rig: MenuRig) throws -> Shipped {
         var state = SystemSettingsState.allInstalled
         state.claudeUsage = .installed
         state.agyUsage = .installed
@@ -559,6 +560,7 @@ extension AgentRegistryMenuUsageAndSoundsTests {
         rig.apply(state)
         let current = rig.systemState
         let ids = AgentID.shipped
+        let preferences = try #require(rig.preferences)
         let task = NewTaskModel(roster: rig.roster)
         rig.visit(.hooks)
         let hooksKeys = rig.model.keyRows
@@ -571,6 +573,7 @@ extension AgentRegistryMenuUsageAndSoundsTests {
             hooksValue: SystemRows.hooksSummary(current),
             usage: SystemRows.usageRows(current).filter { ids.contains($0.agent) },
             phone: rig.phone.alertRows.filter { ids.contains($0.id) },
+            summaries: ids.map { rig.phone.summary(for: $0, preferences: preferences) },
             tabs: rig.agents.tabs.filter { ids.contains($0.id) },
             live: task.liveHarnesses,
             notes: task.notes.filter { ids.contains($0.id) },
@@ -580,9 +583,9 @@ extension AgentRegistryMenuUsageAndSoundsTests {
     }
 
     @Test func everyShippedAgentsRowOnEveryPageEqualsItsRowWithTheShippedRoster() throws {
-        let baseline = shipped(try MenuRig(.none, roster: AgentDescriptor.all))
+        let baseline = try shipped(try MenuRig(.none, roster: AgentDescriptor.all))
         for variant in Variant.allCases {
-            #expect(shipped(try MenuRig(variant)) == baseline, "\(variant)")
+            #expect(try shipped(try MenuRig(variant)) == baseline, "\(variant)")
         }
     }
 

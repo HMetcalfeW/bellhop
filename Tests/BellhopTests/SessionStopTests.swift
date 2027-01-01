@@ -462,6 +462,7 @@ struct SessionStopSequenceTests {
         machine.runNextStep()
         #expect(log.outcomes == [.didNotExit])
         #expect(machine.signals == [4242])
+        #expect(machine.releases == 1)
     }
 
     @Test("a process that exits exactly on the last poll is exited, not didNotExit")

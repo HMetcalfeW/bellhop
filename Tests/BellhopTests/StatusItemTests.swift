@@ -246,6 +246,7 @@ private final class FakeStatusItem: StatusItemPresenting {
         let rig = Rig(displays: [notched])
         rig.changeScreens([notched, DisplayGeometryTests.external])
         #expect(rig.c.presentation == .notch && rig.items.isEmpty)
+        #expect(rig.c.ui.hasNotch)
     }
 
     @Test func unpluggingTheNotchPanelWithAMirroredMonitorUsesTheItem() {
@@ -362,6 +363,7 @@ private final class FakeStatusItem: StatusItemPresenting {
         let rig = Rig(displays: [plain], anchor: itemFrame)
         rig.c.statusItemClicked(secondary: false)
         rig.c.key(keyCode: KeyPolicy.escape, characters: nil)
+        #expect(rig.c.ui.mode == .collapsed)
         #expect(rig.panel.lastOrdering == .front)
         rig.hides.last?.perform()
         #expect(rig.panel.lastOrdering == .out)

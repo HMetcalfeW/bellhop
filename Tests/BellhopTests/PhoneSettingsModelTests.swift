@@ -590,6 +590,7 @@ import Testing
         let content = SettingsLayout.phoneConfigured(agentRows: AgentDescriptor.all.count)
         #expect(content == 528, "488 for two agents and one more row of 40")
         #expect(content > SettingsLayout.full)
+        #expect(SettingsLayout.phoneConfigured(agentRows: 2) == SettingsLayout.full)
         #expect(SettingsLayout.height(for: .phone, phoneConfigured: true) == SettingsLayout.full)
         #expect(SettingsLayout.height(for: .phone, phoneConfigured: true, phoneAgentRows: 2) == SettingsLayout.full)
         #expect(SettingsLayout.height(for: .phone, phoneConfigured: true, phoneAgentRows: 1) < SettingsLayout.full,

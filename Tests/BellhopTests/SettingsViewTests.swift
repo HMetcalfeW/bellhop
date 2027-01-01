@@ -645,6 +645,7 @@ private func rigModel(inspect: Result<TimeInterval, ClipError>? = nil,
             #expect(field.minY >= 37 + 8 && field.maxY <= 37 + 36, "\(state): \(field)")
             #expect(frame(of: .back, in: c) != nil, "\(state): the disc sends Back")
         }
+        #expect(SettingsModel.demo(.libraryBlocked).showsSegments)
     }
 
     /// The header is never inside the list's region, so Back must not be a list row on any page:
@@ -1014,6 +1015,10 @@ struct Shot: Sendable, CustomStringConvertible {
         let top = pxNotch.height + 44
         #expect(!playlists.isColour(x, top + 64 - 0.25, group), "a rule under the second playlist")
         #expect(playlists.isColour(x, top + 6 * 32 - 0.25, group), "no rule under the last playlist")
+    }
+
+    @Test func anOpenPlaylistLeavesBlackBetweenItsFieldAndItsList() throws {
+        #expect(try shot(.libraryOpen).isColour(ear + 300, pxNotch.height + 40, "000000"))
     }
 
     @Test func aHairlineStartsAtTheTextEdge() throws {

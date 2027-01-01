@@ -1105,6 +1105,7 @@ extension UsageHookProcessTests {
         #expect(await eventually { rig.model.system.claudeUsage == .absent }, "the read opening settings has ended")
         rig.controller.perform(.settings(.toggleCodexUsage))
         #expect(!rig.prefs.codex && !rig.usage.showCodex && !rig.usage.shows(.codex))
+        #expect(rig.fake.calls.filter { !Self.reads.contains($0) }.isEmpty)
         rig.controller.perform(.settings(.toggleCodexUsage))
         #expect(rig.prefs.codex && rig.usage.showCodex)
     }

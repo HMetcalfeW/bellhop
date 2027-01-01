@@ -553,6 +553,7 @@ private final class Rig {
 
     @Test func aNewerBundleIsAnUpdateAndAnythingElseIsADifferentVersion() {
         #expect(notice(running: v("0.9.0"), disk: v("0.10.0")) == .restartAfterUpdate)
+        #expect(notice(running: v("0.2.0", "7"), disk: v("0.2.0", "8")) == .restartAfterUpdate, "a later build")
         #expect(notice(running: v("0.10.0"), disk: v("0.9.0")) == .restartAfterDifferentVersion, "a downgrade")
         #expect(notice(running: v("0.2.0"), disk: v("0.2.0-beta")) == .restartAfterDifferentVersion, "cannot be ordered")
         #expect(notice(running: v("0.2.0"), disk: v("0.2.0")) == nil)

@@ -76,6 +76,7 @@ private let commit64 = String(repeating: "ab12", count: 16)
         #expect(checkout == Git.Checkout(path: repo.path, repository: repo.path, head: .branch("feature/x")))
         #expect(!checkout.isLinked)
         #expect(checkout.branch == "feature/x")
+        #expect(checkout.head.label == "feature/x")
     }
 
     @Test func linkedWorktreeWithAnAbsoluteGitdirOwnsItsHead() throws {

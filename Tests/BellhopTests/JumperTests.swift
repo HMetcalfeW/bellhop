@@ -310,7 +310,7 @@ private let pathControls = keystrokeControls.filter { $0 != "\u{00}" }
         #expect(!rec.runs[1].args[1].contains("in window 1"))
     }
 
-    @Test(arguments: ["future", "gemini", "", "Claude", "claude "])
+    @Test(arguments: ["future", "gemini", "agy", "", "Claude", "claude "])
     func anUnknownAgentIsNeverResumedAsClaude(_ agent: String) {
         let rec = JumpRecorder()
         rec.codex = URL(fileURLWithPath: "/x/codex")

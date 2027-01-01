@@ -368,6 +368,13 @@ struct SmartOnDeviceStatusTests {
         #expect(model.statusReads == 1)
     }
 
+    @Test(arguments: [OnDeviceStatus.needsMacOS26, .notInBuild])
+    func theStubReportsItsReasonAndFailsEveryRequest(reason: OnDeviceStatus) async {
+        let stub = UnavailableOnDeviceModel(reason: reason)
+        #expect(stub.status() == reason)
+        #expect(await stub.respond(instructions: "i", prompt: "p", maxTokens: 1) == .failed(.other))
+    }
+
     #if canImport(FoundationModels)
     @available(macOS 26, *)
     @Test func everyAvailabilityMapsToItsStatus() {

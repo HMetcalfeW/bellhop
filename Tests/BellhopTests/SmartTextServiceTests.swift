@@ -1191,6 +1191,9 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.keychain.reads == 1)
         #expect(h.transport.requests.isEmpty)
         #expect(h.service.requestsToday == 0)
+        if status == errSecInteractionNotAllowed {
+            #expect(h.service.settingsState.problem == nil, "one failure is not a stop")
+        }
     }
 
     @Test(arguments: [errSecUserCanceled, errSecAuthFailed])
@@ -1631,6 +1634,7 @@ private func titleOf(_ request: SmartRequest) -> String {
         #expect(h.service.settingsState.problem == .keyRejected)
         #expect(h.service.requestsToday == 0)
         #expect(h.transport.requests.isEmpty)
+        #expect(h.file() == nil, "nothing was counted, so nothing was written")
         h.clipboardText = fakeKey()
         #expect(h.service.pasteKey())
         h.service.select(.claudeAPI)

@@ -226,6 +226,7 @@ private final class Rig {
         #expect(guide?.header == nil)
         #expect(guide?.leadText == "No agent is connected. Connect one to see its sessions here.")
         #expect(rig.ui.mode == .collapsed, "the returning card never opens the island by itself")
+        #expect(rig.saves.value.isEmpty)
     }
 
     @Test func aDoneUserWithAHookNeverSeesTheGuide() {

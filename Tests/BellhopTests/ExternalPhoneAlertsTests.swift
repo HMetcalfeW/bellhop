@@ -575,7 +575,7 @@ private final class ExternalPhoneRig {
         #expect(rig.transport.attempts.count == 5)
     }
 
-    enum ChangeBeforePhoneDelivery: CaseIterable { case none, dismiss, replace }
+    enum ChangeBeforePhoneDelivery: CaseIterable { case none, dismiss, replace, expire, shutdown }
 
     @MainActor
     @Test(arguments: ChangeBeforePhoneDelivery.allCases)
@@ -619,6 +619,10 @@ private final class ExternalPhoneRig {
             let replacement = try rig.makeNotice(id: notice.id, eventID: "replacement", worktree: "", reconcile: true)
             #expect(store.applySnapshot(source: "doorman", notices: [replacement], generation: rig.generation)
                     == .snapshotOK(accepted: 1))
+        case .expire:
+            rig.storeNowUnix = notice.expiresAtUnix
+        case .shutdown:
+            store.deactivate()
         }
         if change != .none {
             await #expect(throws: PhoneNotifications.Failure.cancelled) { try await delivery.value.get() }

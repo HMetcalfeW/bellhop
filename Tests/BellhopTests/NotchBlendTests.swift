@@ -218,6 +218,16 @@ private let notchBody = [
         #expect(corner.a == 255 && (corner.r == 0 || corner.r == 255) && corner.g == 0 && corner.b == 0)
     }
 
+    @Test func theCollapsedIslandIsDrawnAHairWiderThanTheNotchSoNoSeamShows() throws {
+        let px = try render(store(.idle), mode: .collapsed)
+        let y = Int(notch.height / 2 * scale)
+        let leftOfNotch = px.rgba(Int(notchRect.minX * scale) - 1, y)
+        let rightOfNotch = px.rgba(Int(notchRect.maxX * scale), y)
+        #expect((leftOfNotch.r, leftOfNotch.g, leftOfNotch.b) == (0, 0, 0))
+        #expect((rightOfNotch.r, rightOfNotch.g, rightOfNotch.b) == (0, 0, 0))
+        #expect(px.rgba(Int(notchRect.minX * scale) - 6, y) == (255, 0, 0, 255), "but only a hair")
+    }
+
     @Test func theCollapsedIslandAddsNoShadowAroundItself() throws {
         let px = try render(store(.attention), mode: .collapsed)
         let below = px.rgba(Int(canvas.width / 2 * scale), Int((notch.height + 3) * scale))
