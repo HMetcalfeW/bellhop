@@ -764,12 +764,46 @@ matrix_entries="$(awk '
   /^            minutes: / { sub(/^            minutes: /, ""); print group "|" name "|" $0 }
 ' <<<"$parts_job")"
 matrix_groups="$(cut -d'|' -f1 <<<"$matrix_entries" | sort | tr '\n' ' ')"
-matrix_runners="$(awk '
-  /^          - group: / { group = $3 }
-  /^            runner: / { print group "|" $2 }
-' <<<"$parts_job" | sort)"
-check "'unit' runs on macos-26 and 'scripts' on macos-26-intel, with no other runner label" \
-  test "$matrix_runners" = $'scripts|macos-26-intel\nunit|macos-26'
+# runner_is PARTS_JOB GROUP EVENT LABEL: the group's one 'runner:' line, a label or an expression, gives LABEL.
+runner_is() {
+  local value expr
+  value="$(awk -v want="$2" '
+    /^          - group: / { group = $3 }
+    group == want && /^            runner: / { sub(/^            runner: /, ""); print }
+  ' <<<"$1")"
+  [ -n "$value" ] && [ "$(grep -c . <<<"$value")" -eq 1 ] || return 1
+  expr="$(sed -n 's/^\${{ \(.*\) }}$/\1/p' <<<"$value")"
+  [ -n "$expr" ] || expr="'$value'"
+  [ "$(gha_if "($expr) == '$4'" 0 0 "github.event_name=$3" 2>/dev/null)" = 1 ]
+}
+# runners_right PARTS_JOB: only the nightly run moves 'scripts' off the Intel pool, so that the arm64 release
+# and hook still run somewhere.
+runners_right() {
+  local group event label
+  while IFS='|' read -r group event label; do
+    runner_is "$1" "$group" "$event" "$label" || return 1
+  done <<'TABLE'
+unit|pull_request|macos-26
+unit|push|macos-26
+unit|schedule|macos-26
+unit|workflow_dispatch|macos-26
+scripts|pull_request|macos-26-intel
+scripts|push|macos-26-intel
+scripts|schedule|macos-26
+scripts|workflow_dispatch|macos-26-intel
+TABLE
+}
+check "'unit' runs on macos-26 on every event, and 'scripts' on macos-26 on schedule and macos-26-intel otherwise" \
+  runners_right "$parts_job"
+runner_line='^\(            runner: \${{ .*\)'
+check_not "swapping the two labels of the runner expression is caught" runners_right \
+  "$(sed "/$runner_line/ { s/'macos-26'/'SWAP'/; s/'macos-26-intel'/'macos-26'/; s/'SWAP'/'macos-26-intel'/; }" <<<"$parts_job")"
+check_not "a runner expression without the schedule case is caught" runners_right \
+  "$(sed "/$runner_line/ s/github\.event_name == 'schedule' && 'macos-26' || //" <<<"$parts_job")"
+check_not "a third label for the other events is caught" runners_right \
+  "$(sed "/$runner_line/ s/'macos-26-intel'/'macos-15-intel'/" <<<"$parts_job")"
+check_not "a third label for the nightly run is caught" runners_right \
+  "$(sed "/$runner_line/ s/'macos-26'/'macos-15'/" <<<"$parts_job")"
 if [ "$matrix_groups" = "scripts unit " ]; then ok "the matrix has exactly the groups unit and scripts, once each"; else bad "matrix groups are: $matrix_groups"; fi
 check "the matrix has the two job names" test "$(cut -d'|' -f1,2 <<<"$matrix_entries")" = \
   $'unit|Swift tests\nscripts|Hook, script and release checks'
@@ -963,7 +997,8 @@ check "'Run tests' takes its limit from the matrix" grep -qxF '        timeout-m
 guard_s="$(sed -n 's/^limit="${BELLHOP_TEST_HANG_SECONDS-\([0-9][0-9]*\)}"$/\1/p' "$ROOT/scripts/hang-guard.sh")"
 # outlasts_guard MINUTES LONGEST_SECONDS
 outlasts_guard() { [ -n "$1" ] && [ -n "$guard_s" ] && [ $(($1 * 60)) -ge $(($2 + guard_s)) ]; }
-# group|longest hosted seconds. unit is measured on macos-26. scripts is an estimate for macos-26-intel:
+# group|longest hosted seconds. unit is measured on macos-26. scripts is an estimate for macos-26-intel, the
+# slower of its two runners:
 # 417 s measured there without test-entry and hang-guard, plus those two (449 s on macos-26) slowed as much
 # as the release build is (517 s against 312 s), about 1160 s, with room for a slow machine.
 while IFS='|' read -r group longest; do
@@ -991,11 +1026,13 @@ check "'Run tests' runs under bash (pipefail), so tee does not hide a failure" g
 check "'Release build has no warnings' keeps its limit and command" bash -c "
   step_block() { awk -v want='- name: Release build has no warnings' 'index(\$0, want) { f = 1; print; next } f && /^ +- (name|uses):/ { exit } f { print }' '$MACOS'; }
   step_block | grep -q 'timeout-minutes: 20' && step_block | grep -q 'swift build -c release'"
-# The Intel runner builds the release far more slowly than an Apple silicon one.
-# release_covers MINUTES LONGEST_SECONDS: the step limit is at least twice the longest measured build.
+# The Intel runner builds the release far more slowly than an Apple silicon one. 517 s is the longest build
+# measured there on its own. One took 849 s while the script stages ran at the same time, and is left out
+# because the workflow runs the build before the stages, never beside them.
+# release_covers MINUTES LONGEST_SECONDS: the step limit is at least twice the longest build.
 release_covers() { [ -n "$1" ] && [ $(($1 * 60)) -ge $(($2 * 2)) ]; }
 release_limit="$(step_block "$MACOS" "Release build has no warnings" | sed -n 's/^        timeout-minutes: //p')"
-check "the release build's limit is twice its longest measured time on macos-26-intel" release_covers "$release_limit" 517
+check "the release build's limit is twice its longest time measured on its own on macos-26-intel" release_covers "$release_limit" 517
 check_not "a 10 minute limit could cut off a release build on macos-26-intel" release_covers 10 517
 
 # Run the real step with a fake scripts/test.sh, as GitHub runs a `shell: bash` step.
