@@ -682,6 +682,8 @@ function requestPage() {
   const later = (fn, ms) => timers.push({ at: now + ms, fn });
   const page = {
     $,
+    // How far the clock moves each time the screen reads it.
+    creep: 0,
     sends: [],
     reads: [],
     sleeping: () => timers.length,
@@ -700,9 +702,10 @@ function requestPage() {
     },
     // Moves the clock without running timers, as when a phone has put the page to sleep.
     jump: (ms) => { now += ms; },
-    open(rid, { lifetime = 60 } = {}) {
+    // The scroll position stays across requests, as it does on the shared element.
+    open(rid, { lifetime = 60, scrollHeight = 300 } = {}) {
       const mine = ++shown;
-      Object.assign($("req-show"), { clientHeight: 100, scrollHeight: 300 });
+      Object.assign($("req-show"), { clientHeight: 100, scrollHeight });
       showRequestScreen({ rid, exp: NOW / 1000 + lifetime }, $, {
         current: () => mine === shown,
         send: (d) => {
@@ -717,13 +720,20 @@ function requestPage() {
         },
         later,
         sleep: (ms) => new Promise((resolve) => later(resolve, ms)),
-        now: () => now,
+        now: () => {
+          const read = now;
+          now += page.creep;
+          return read;
+        },
         frame: (fn) => fn(),
       });
     },
-    scrollToEnd() {
-      $("req-show").scrollTop = 200;
+    scroll(top) {
+      $("req-show").scrollTop = top;
       $("req-show").onscroll();
+    },
+    scrollToEnd() {
+      page.scroll(200);
     },
     async ready() {
       page.scrollToEnd();
@@ -780,6 +790,36 @@ test("request screen: a tap before the gates pass sends nothing", async () => {
   assert.deepEqual(early.sends.map((s) => s.d), ["allow"]);
 });
 
+test("request screen: only a position within 2 pixels of the end counts", async () => {
+  const page = requestPage();
+  page.open("A");
+  await page.advance(1500);
+  page.scroll(197);
+  assert.equal(page.$("approve").disabled, true);
+  page.scroll(198);
+  assert.equal(page.$("approve").disabled, false);
+});
+
+test("request screen: a text that needs no scrolling can be approved after the wait", async () => {
+  const page = requestPage();
+  page.open("A", { scrollHeight: 100 });
+  await page.advance(1500);
+  assert.equal(page.$("approve").disabled, false);
+  page.tap("approve");
+  assert.deepEqual(page.sends.map((s) => s.d), ["allow"]);
+});
+
+test("request screen: A's scroll position does not count as reading B", async () => {
+  const page = requestPage();
+  page.open("A");
+  page.scrollToEnd();
+  page.open("B");
+  await page.advance(1500);
+  assert.equal(page.$("approve").disabled, true);
+  page.tap("approve");
+  assert.deepEqual(page.sends, []);
+});
+
 test("request screen: deny sends at once", () => {
   const page = requestPage();
   page.open("A");
@@ -807,6 +847,43 @@ test("request screen: expiry counts before the countdown has caught up", async (
   page.tap("approve");
   page.tap("deny");
   assert.deepEqual(page.sends, []);
+});
+
+test("request screen: expiry once seen holds when the clock steps back", async () => {
+  const seenBy = {
+    countdown: (page) => page.advance(60_000),
+    refresh: (page) => { page.jump(60_000); page.scrollToEnd(); },
+    "tap on Approve": (page) => { page.jump(60_000); page.tap("approve"); },
+    "tap on Deny": (page) => { page.jump(60_000); page.tap("deny"); },
+  };
+  for (const [name, see] of Object.entries(seenBy)) {
+    const page = requestPage();
+    const off = () => assert.deepEqual([page.$("approve").disabled, page.$("deny").disabled], [true, true], name);
+    page.open("A");
+    await page.ready();
+    await see(page);
+    off();
+    page.jump(-60_000);
+    page.scrollToEnd();
+    off();
+    page.tap("approve");
+    page.tap("deny");
+    assert.deepEqual(page.sends, [], name);
+    await page.advance(1000);
+    assert.equal(page.$("req-countdown").textContent, "Expired", name);
+  }
+});
+
+test("request screen: expiry in the middle of a redraw does not split the buttons", async () => {
+  const page = requestPage();
+  page.open("A");
+  await page.ready();
+  page.jump(57_500);
+  page.creep = 1000;
+  page.scrollToEnd();
+  assert.equal(page.$("approve").disabled, page.$("deny").disabled);
+  page.scrollToEnd();
+  assert.deepEqual([page.$("approve").disabled, page.$("deny").disabled], [true, true]);
 });
 
 test("request screen: a failed send says so and can be retried", async () => {
@@ -1212,13 +1289,51 @@ test("page: a lookup nobody interrupted opens its request, or says why not", asy
   const page = await standInPage(t, { hash: "#r=A" });
   assert.deepEqual(page.request(), [false, "A", true, false]);
 
-  for (const [rid, status] of [["gone", EXPIRED], ["C", CONFLICT]]) {
+  // "B" has been answered and "D" has expired.
+  const mac = await ackMac(derived.kAck, PID, "B", "applied");
+  const old = sampleRequest({ rid: "D", title: "D", exp: Math.floor(Date.now() / 1000) - 1 });
+  page.topic.push(
+    JSON.stringify({ v: 1, t: "ack", p: PID, rid: "B", r: "applied", mac }),
+    await sealBox(derived.kEnc, PID, "req", JSON.stringify(old)),
+  );
+  for (const [rid, status] of [["gone", EXPIRED], ["B", EXPIRED], ["D", EXPIRED], ["C", CONFLICT]]) {
     await page.goTo(`#r=${rid}`);
     assert.equal(page.$("list").hidden, false, rid);
+    assert.deepEqual([page.$("request").hidden, page.$("req-title").textContent], [true, "A"], rid);
     assert.equal(page.$("list-status").textContent, status, rid);
   }
   await page.goTo("#r=gone");
   assert.equal(page.location.hash, "");
+});
+
+test("page: a short request approved after the wait is signed as allow", async (t) => {
+  const page = await standInPage(t);
+  const { $, pairing } = page;
+  Object.assign($("req-show"), { clientHeight: 100, scrollHeight: 100 });
+  await page.open(0);
+  assert.equal($("approve").disabled, true);
+  await page.tick(1500);
+  assert.equal($("approve").disabled, false);
+  $("approve").onclick();
+  await page.idle();
+  const { body } = page.posts[0];
+  assert.deepEqual([body.rid, body.d], ["A", "allow"]);
+  const a = (await sortData(pairing, page.topic)).requests.get("A");
+  const signed = { pid: PID, rid: "A", d: "allow", sid: a.sid, digest: a.digest, exp: a.exp, ct: a.ct };
+  assert.equal(await verifyReply(page.keys.publicKey, signed, body.sig), true);
+});
+
+test("page: an open request expires by the phone's clock", async (t) => {
+  const page = await standInPage(t);
+  const real = Date.now;
+  let ahead = 0;
+  t.mock.method(Date, "now", () => real() + ahead);
+  await page.open(0);
+  assert.deepEqual(page.request(), [false, "A", true, false]);
+  ahead = 600_000;
+  await page.tick(1000);
+  assert.equal(page.$("req-countdown").textContent, "Expired");
+  assert.deepEqual(page.request(), [false, "A", true, true]);
 });
 
 // The list is on screen, a lookup for `rid` is held at the relay, and B is opened from its rows.

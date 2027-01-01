@@ -644,12 +644,20 @@ export function showRequestScreen(req, $, { current, send, readAcks, later, slee
   let atEnd = false;
   let waited = false;
   let sent = false;
-  const secondsLeft = () => Math.max(0, Math.floor(req.exp - now() / 1000));
-  const may = (d) => current() && !sent && secondsLeft() > 0 && (d !== "allow" || (atEnd && waited));
+  // Once seen, expiry holds: the countdown has stopped, and the phone's clock may step back.
+  let expired = false;
+  const secondsLeft = () => {
+    const left = expired ? 0 : Math.max(0, Math.floor(req.exp - now() / 1000));
+    expired = left === 0;
+    return left;
+  };
+  const may = (d, open = current() && !sent && secondsLeft() > 0) => open && (d !== "allow" || (atEnd && waited));
   const refresh = () => {
     if (!current()) return;
-    approve.disabled = !may("allow");
-    deny.disabled = !may("deny");
+    // One look at the clock, so the two buttons cannot disagree about expiry.
+    const open = may("deny");
+    approve.disabled = !may("allow", open);
+    deny.disabled = !open;
     $("req-hint").hidden = atEnd;
   };
   const checkEnd = () => {
@@ -678,7 +686,8 @@ export function showRequestScreen(req, $, { current, send, readAcks, later, slee
   tick();
 
   const decide = async (d) => {
-    if (!may(d)) return;
+    // The tap may be what finds the request expired, so the buttons are redrawn.
+    if (!may(d)) return refresh();
     sent = true;
     refresh();
     status("Sending...");
