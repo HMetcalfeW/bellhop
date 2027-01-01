@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests scripts/hang-guard.sh against fake commands, and that scripts/test.sh runs through it.
-# Never builds anything. The guard's limits are in real seconds because time is what it measures.
+# Then tests the guard that the test bundle carries (Tests/TestOrphanGuard) in small C programs. Runs no Swift
+# build. The guard's limits are in real seconds because time is what it measures.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 GUARD="$PWD/scripts/hang-guard.sh"
@@ -1122,6 +1123,68 @@ end_orphan_parent
 sleep 0.2
 check "without the guard the process outlives its parent" alive plain
 forget guarded plain
+
+# The same guard with a stand-in for getppid(), which shows its exit status: launchd reaps a real orphan. The
+# parent is launchd after ORPHANED_AFTER calls; 0 is a parent that was gone before the guard loaded.
+cat >"$dir/status.c" <<'EOF'
+#include "TestOrphanGuard.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+pid_t stand_in_getppid(void) {
+    static int calls;
+    return calls++ < atoi(getenv("ORPHANED_AFTER")) ? 2 : 1;
+}
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) return printf("watching=%d\n", testOrphanGuardIsWatching()) < 0;
+    alarm(60);  // a guard that never fires must fail a check, not hang the suite
+    for (;;) pause();
+}
+EOF
+code=0
+cc -Wall -Wextra -Werror -DORPHAN_POLL_MICROSECONDS=1000 -Dgetppid=stand_in_getppid -I "$guard_source/include" \
+  "$guard_source/TestOrphanGuard.c" "$dir/status.c" -o "$dir/other-program" >"$dir/out" 2>"$dir/err" || code=$?
+err="$(cat "$dir/err")"
+check "the orphan guard compiles with a stand-in for getppid" code_is 0
+ln -s other-program "$dir/swiftpm-testing-helper"
+# guard_run ORPHANED_AFTER PROGRAM ARGS...
+guard_run() {
+  local after="$1" program="$2"; shift 2
+  code=0
+  ORPHANED_AFTER="$after" "$dir/$program" "$@" >"$dir/out" 2>"$dir/err" || code=$?
+  out="$(cat "$dir/out")"
+  err="$(cat "$dir/err")"
+}
+stopped_by_guard() { [ "$code" -eq 1 ] && [ "$err" = "test process stopped: the process that started it has ended" ]; }
+guard_run 3 swiftpm-testing-helper
+check "a test process that loses its parent fails and says why" stopped_by_guard
+guard_run 0 swiftpm-testing-helper
+check "a test process whose parent ended before the guard loaded fails and says why" stopped_by_guard
+guard_run 3 other-program
+check "a program that is not SwiftPM's helper is guarded too" stopped_by_guard
+guard_run 0 other-program report
+check "a program that launchd started is not guarded" test "$code $out" = "0 watching=0"
+mkfifo "$dir/full"
+exec 7<>"$dir/full"  # a reader that never reads
+python3 -I - "$dir/full" <<'EOF'
+import os, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_NONBLOCK)
+for size in (4096, 1):
+    try:
+        while True:
+            os.write(fd, b"x" * size)
+    except BlockingIOError:
+        pass
+EOF
+code=0
+# perl opens the pipe and sets the limit: bash would report a program that cannot start into the full pipe, and
+# wait there for ever.
+# shellcheck disable=SC2016  # perl's variables
+ORPHANED_AFTER=3 perl -e 'alarm 60; open(STDERR, ">", shift) or exit 9; { exec @ARGV } exit 9' \
+  "$dir/full" "$dir/swiftpm-testing-helper" || code=$?
+check "a full stderr pipe does not keep an orphan alive" code_is 1
+exec 7>&-
 
 [ "$fail" -eq 0 ] && echo "hang-guard tests passed"
 exit "$fail"

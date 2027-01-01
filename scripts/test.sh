@@ -7,7 +7,7 @@
 #   scripts/test.sh unit [--filter PATTERN]   Swift tests only; --filter runs the matching ids in one process
 #   scripts/test.sh hook                  scripts/test-task-hook.py and scripts/test-hook.sh only
 # `mac` and `scripts` take --skip-runner-tests, which leaves out test-entry and hang-guard (they test only
-# this script and hang-guard.sh). A new stage belongs to `mac` unless it is proven on a hosted Linux
+# this script, hang-guard.sh and Tests/TestOrphanGuard). A new stage belongs to `mac` unless it is proven on a hosted Linux
 # runner; scripts/test-test-entry.sh pins the groups.
 #
 # Exit status: 1 if a stage failed or a selected stage was not run (one failure does not stop the rest), 2 for
