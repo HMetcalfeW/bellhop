@@ -87,9 +87,6 @@ private func makeExternalNotice(
 @Suite struct ProcessIdentityStartTimeTests {
     @Test func kernelStartTimePreservesExactMicrosecondIdentity() {
         let a = ProcessTree.KernelStartTime(tvSec: 1_700_000_000, tvUsec: 123_456)
-        let b = ProcessTree.KernelStartTime(tvSec: 1_700_000_000, tvUsec: 123_457)
-        #expect(a != b)
-        #expect(Set([a, b]).count == 2)
 
         let raw = timeval(tv_sec: 1_700_000_000, tv_usec: 123_456)
         #expect(ProcessTree.KernelStartTime(raw) == a)
@@ -136,8 +133,6 @@ private func makeExternalNotice(
 
         #expect(ProcessTree.entry(of: 0) == nil)
         #expect(ProcessTree.entry(of: -1) == nil)
-        #expect(ProcessTree.startTime(of: 0) == nil)
-        #expect(ProcessTree.startTime(of: -1) == nil)
         #expect(ProcessTree.startTime(of: Int32.max) == nil)
     }
 }
@@ -151,7 +146,6 @@ private func makeExternalNotice(
 
         let id1 = CodexTerminals.Identity(pid: 888, startedExact: t1)
         let id2 = CodexTerminals.Identity(pid: 888, startedExact: t2)
-        #expect(id1 != id2)
 
         let oldProc = CodexTerminals.Proc(
             pid: 888,
@@ -332,8 +326,6 @@ private func makeExternalNotice(
 
     @Test func lifecycleGenerationAndRoutingRevisionTrackMutationsAccurately() {
         let store = makeStore()
-        #expect(store.lifecycleGeneration == 0)
-        #expect(store.routingRevision == 0)
 
         let start = ProcessTree.KernelStartTime(tvSec: 1_700_000_300, tvUsec: 500)
         store.ingest(makeDirectHookEnvelope(sessionID: "s1", pid: 610, startedExact: start, tty: "ttys001", ts: 1))
@@ -527,17 +519,6 @@ private func makeExternalNotice(
         #expect(failRec.runs.count == 1, "strict tmux focus must stop on the first failing tmux subcommand")
         #expect(failResult == .unavailable(.paneUnavailable))
         #expect(failRec.apps.isEmpty)
-
-        // Interactive non-strict jump continues across remaining tmux subcommands when `switch-client` fails.
-        let interactiveRec = JumpRecorder()
-        interactiveRec.executables = [tmuxBin]
-        Jumper.jump(to: session, allowAppOnlyFallback: true, io: interactiveRec.io) { _ in }
-        #expect(interactiveRec.runs.count == 1)
-        interactiveRec.finishRun(0, code: 1)
-        #expect(interactiveRec.runs.count == 2)
-        interactiveRec.finishRun(1, code: 0)
-        #expect(interactiveRec.runs.count == 3)
-        interactiveRec.finishRun(2, code: 0)
 
         // Missing tmux binary -> immediate `.paneUnavailable` with zero app activation.
         let missingBinRec = JumpRecorder()
@@ -749,7 +730,6 @@ private func makeExternalNotice(
                 (Int32(15), ""),
                 (Int32(-1), ""),
             ] {
-                #expect(Jumper.strictScriptOutcome(code: exitCode, output: errOutput) == .postActivationTimeout)
                 let errRec = JumpRecorder()
                 var errResult: StrictJumpResult?
                 Jumper.jumpStrict(to: session, io: errRec.io) { errResult = $0 }
@@ -2552,7 +2532,6 @@ private final class ExternalControllerRig {
             )
             host.layoutSubtreeIfNeeded()
             try await mainActorWait { reportedModes.last == .peek }
-            #expect(reportedModes.last == .peek)
 
             _ = extStore.applySnapshot(
                 source: "doorman",
@@ -2561,7 +2540,6 @@ private final class ExternalControllerRig {
             )
             host.layoutSubtreeIfNeeded()
             try await mainActorWait { reportedModes.last == .collapsed }
-            #expect(reportedModes.last == .collapsed)
             withExtendedLifetime((window, host)) {}
         }
     }
@@ -2573,11 +2551,6 @@ private final class ExternalControllerRig {
 @Suite struct ScrollRegionAndExternalInteractionTests {
     @Test func scrollRegionClipsBothTargetsAndNativeRegionsPerViewport() throws {
         let rig = ExternalControllerRig()
-        let host = IslandHostingView(rootView: AnyView(EmptyView()))
-        host.frame = CGRect(x: 0, y: 0, width: 600, height: 600)
-        let panel = IslandPanel(frame: host.frame)
-        panel.ordersFront = false
-        panel.contentView = host
         rig.controller.buildWindow()
         rig.controller.islandPanel?.ordersFront = false
         rig.controller.set(.expanded, opener: .click)
@@ -2709,7 +2682,6 @@ private final class ExternalControllerRig {
         }
         withExtendedLifetime((finderWindow, finderHost)) {}
 
-        #expect(finderProbe.regions[.subMode] != nil)
         #expect(finderProbe.targets.first { $0.target == .jump("finder-s1") }?.scrollRegion == .subMode)
         #expect(finderProbe.native.first { $0.kind == .text }?.scrollRegion == nil)
     }

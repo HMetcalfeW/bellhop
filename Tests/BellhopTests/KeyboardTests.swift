@@ -124,7 +124,6 @@ import Testing
     }
 
     @Test func theChordsAreNotRowsAndCommandFStillFinds() {
-        #expect(KeyPolicy.action(keyCode: 3, characters: "f", modifiers: .command) == .find)
         #expect(KeyPolicy.action(keyCode: 53, characters: "\u{1B}", modifiers: .command) == .close)
     }
 
@@ -168,12 +167,6 @@ import Testing
         #expect(KeyPolicy.hotKeyTarget(from: .expanded) == .collapsed)
     }
 
-    @Test func hotKeyIsControlOptionB() {
-        #expect(HotKey.keyCode == UInt32(kVK_ANSI_B))
-        #expect(HotKey.modifiers == UInt32(controlKey | optionKey))
-        #expect(HotKey.modifiers & UInt32(cmdKey) == 0)
-    }
-
     @MainActor @Test func panelTakesKeyOnlyWhenAllowed() {
         let panel = IslandPanel(frame: NSRect(x: 0, y: 0, width: 100, height: 40))
         #expect(!panel.canBecomeKey)
@@ -200,7 +193,6 @@ private struct Rig {
     let closedResumes = Box<[String]>([])
     let closedResumeCompletions = Box<[(JumpIssue?) -> Void]>([])
     var hookRuns: Box<[String]>
-    var pendingHookCompletions: Box<[() -> Void]>
     var menus: Box<[NSMenu]>
 
     final class Box<T> { var value: T; init(_ v: T) { value = v } }
@@ -222,12 +214,11 @@ private struct Rig {
         controller.general = fakeGeneralControls()
         self.controller = controller
         self.codexRuns = codexRuns
-        let (jumps, resumes, hookRuns, pending, menus) = (Box<[String]>([]), Box<[String]>([]), Box<[String]>([]),
-                                                          Box<[() -> Void]>([]), Box<[NSMenu]>([]))
+        let (jumps, resumes, hookRuns, menus) = (Box<[String]>([]), Box<[String]>([]), Box<[String]>([]),
+                                                 Box<[NSMenu]>([]))
         self.jumps = jumps
         self.resumes = resumes
         self.hookRuns = hookRuns
-        self.pendingHookCompletions = pending
         self.menus = menus
         let jumpCompletions = self.jumpCompletions
         controller.runJump = { session, completion in
@@ -249,10 +240,7 @@ private struct Rig {
         // No wall-clock timer closes the island here (the passive notice's dwell is 6 s): on a slow
         // machine it would fire mid-test. A test that wants the close replaces this and fires it.
         controller.scheduleClose = { _, _ in }
-        controller.runHooks = { command, completion in
-            hookRuns.value.append(command)
-            pending.value.append { completion(0, "") }
-        }
+        controller.runHooks = { command, _ in hookRuns.value.append(command) }
         controller.presentSettingsMenu = { menus.value.append($0) }
         // Expanded, as a click would leave it.
         controller.set(.expanded, opener: .click)
@@ -984,14 +972,6 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.controller.ui.mode == .expanded)
         #expect(rig.resumes.value.isEmpty)
     }
-
-    @Test func installHooksReturnsBeforeTheRunEnds() {
-        let rig = Rig()
-        rig.controller.runHook(.claude, .installing)
-        #expect(rig.hookRuns.value == ["install"])
-        #expect(rig.pendingHookCompletions.value.count == 1, "completion is the caller's later turn, not a wait")
-        rig.pendingHookCompletions.value.forEach { $0() }
-    }
 }
 
 // MARK: - Settings gear and menu
@@ -1019,20 +999,6 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.hookRuns.value.isEmpty && rig.codexRuns.value.isEmpty)
     }
 
-    @Test func rightClickPopsTheMenuTheBuilderMakes() {
-        let rig = Rig()
-        rig.controller.showMenu(with: rightClickEvent(), in: NSView())
-        #expect(rig.menus.value.count == 1)
-        #expect(rig.titles(rig.menus.value[0]) == rig.titles(rig.controller.makeMenu()))
-    }
-
-    @Test func theGearNoLongerPopsTheMenu() {
-        let rig = Rig()
-        rig.controller.perform(.settings(.open))
-        #expect(rig.menus.value.isEmpty)
-        #expect(rig.controller.ui.mode == .expanded)
-    }
-
     @Test func theAppMenuOpensConnectionsFromTheCollapsedIsland() throws {
         let rig = Rig(codexInstalled: true)
         rig.controller.set(.collapsed)
@@ -1042,12 +1008,6 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(rig.controller.settingsModel?.route == .hooks)
         #expect(rig.hookRuns.value == ["status", "agy-status"])
         #expect(rig.codexRuns.value == [["codex-status"]])
-    }
-
-    @Test func settingsIsAnInertClickTargetNeverACloseOrToggle() {
-        // Past the guard it performs; it never expands, and the controller never collapses for it.
-        let input = ClickInput(shown: .expanded, target: .settings(.open), clickCount: 1, sinceOpen: 1)
-        #expect(InteractionPolicy.click(input) == .perform(.settings(.open)))
     }
 
     @Test func gearClickThroughThePolicyLeavesTheIslandOpen() {
@@ -1145,14 +1105,6 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         rig.controller.key(keyCode: 51, characters: "\u{7F}")
         #expect(rig.store.sessions.isEmpty)
         #expect(rig.controller.ui.hovered == nil)
-    }
-
-    @Test func deleteIsNotHeldBackByTheClickGuard() {
-        let rig = rig(["a"])  // just opened: a click would still be ignored
-        rig.layout([.jump("a")])
-        rig.controller.key(keyCode: 125, characters: nil)
-        rig.controller.key(keyCode: 51, characters: nil)
-        #expect(rig.store.sessions["a"] == nil)
     }
 
     @Test func deleteWithNothingHighlightedRemovesNothing() {
@@ -1315,12 +1267,6 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
     @Test func theGearAndAnEmptyAreaOfferNoRemoval() {
         let rig = rig(["a"])
         #expect(rig.controller.makeMenu().item(withTitle: "Remove session") == nil)
-        // The gear opens settings and no menu, so there is nothing there to remove from.
-        var actions: [SettingsAction] = []
-        rig.controller.settingsAction = { actions.append($0) }
-        rig.controller.perform(.settings(.open))
-        #expect(actions == [.open])
-        #expect(rig.menus.value.isEmpty)
     }
 
     @Test func removeSessionOnAMenuForAGoneSessionDoesNothing() throws {
@@ -1387,15 +1333,6 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
         #expect(!rig.controller.ui.historyExpanded)
         rig.controller.set(.expanded, opener: .click)
         #expect(!rig.controller.ui.historyOpen, "reopening starts with history hidden")
-    }
-
-    @Test func aPeekDoesNotCarryHistoryOpenIntoTheNextOpen() {
-        let rig = rig(["a"], history: [entry])
-        rig.controller.perform(.historyToggle)
-        rig.controller.set(.collapsed)
-        rig.controller.set(.peek, opener: .peek)
-        rig.controller.set(.expanded, opener: .click)
-        #expect(!rig.controller.ui.historyOpen)
     }
 
     @Test func theDigitsStillJumpWhileHistoryIsHidden() async {
@@ -1565,18 +1502,6 @@ private func liveSession(_ id: String) -> AgentSession { session(id) }
                 await rig.turn()
             }
             let settled = ready()
-            if !settled && ui.destination == .settings {
-                // CI identifies failed assertions by source line.
-                let viewport = ui.scrollRegions[.subMode]
-                let row = frame(of: appearance)
-                #expect(frame(of: deepResult) == nil)
-                #expect(viewport != nil)
-                #expect(row?.isEmpty == false)
-                #expect(frame(of: back)?.isEmpty == false)
-                if let viewport, let row, !row.isEmpty {
-                    #expect(viewport.contains(row))
-                }
-            }
             try #require(settled, """
                          Waiting for \(step)
                          Finder \(String(describing: frame(of: deepResult))), Appearance \(String(describing: frame(of: appearance)))

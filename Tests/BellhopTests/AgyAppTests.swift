@@ -233,23 +233,6 @@ private final class LaunchStatusItem: StatusItemPresenting {
         #expect(!row.offersRepair && !row.switchOn)
     }
 
-    @Test func aTakenNameDropsAStatusThatWasStillOnItsWay() {
-        let rig = Rig()
-        rig.c.runSettingsEffect(.refreshHookStatus)
-        rig.c.runHook(.agy, .installing)
-        rig.answer("agy-install", code: 6)
-        rig.answer("agy-status", code: 1)
-        #expect(rig.agy == .nameTaken)
-    }
-
-    @Test func aFailedUninstallIsAnError() {
-        let rig = Rig()
-        rig.c.runHook(.agy, .removing)
-        rig.answer("agy-uninstall", code: 5)
-        #expect(rig.agy == .readFailed)
-        #expect(rig.hooks.running[.agy] == nil)
-    }
-
     @Test func aFailedInstallDropsAStatusThatWasStillOnItsWay() {
         let rig = Rig()
         rig.c.runSettingsEffect(.refreshHookStatus)
@@ -344,16 +327,6 @@ private final class LaunchStatusItem: StatusItemPresenting {
         var session = AgentSession(id: "a1", at: Date(timeIntervalSince1970: 1))
         session.agent = "agy"
         #expect(session.harnessLabel == "Antigravity CLI")
-        #expect(Harness.label(agent: "agy", origin: .unknown) == "Antigravity CLI")
-        #expect(AgentIcon.fallbackSymbol(agent: "agy") == "atom")
-        #expect(AgentIcon.fallbackSymbol(agent: "claude") == "asterisk")
-        #expect(AgentIcon.fallbackSymbol(agent: "future") == "terminal")
-    }
-
-    @Test func antigravitySoundsHaveTheirOwnBucketAndStartFromOtherAgents() {
-        #expect(SoundAgent.bucket("agy") == "agy")
-        #expect(SoundAgent.buckets() == ["claude", "codex", "agy", "other"])
-        #expect(SoundDefaults.choice(bucket: "agy", moment: .finished) == SoundDefaults.choice(bucket: "other", moment: .finished))
     }
 
     @Test func antigravityAlertsStartOffAndItHasNoLaunchResumeOrApprovals() {

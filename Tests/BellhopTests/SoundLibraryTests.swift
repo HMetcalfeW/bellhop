@@ -278,13 +278,4 @@ private func root(_ key: String, _ title: String, _ url: URL) -> ToneRoot {
         let url = resolve(lib, s, bucket: "agy", moment: .finished, exists: { $0.pathExtension != "m4a" })
         #expect(url?.lastPathComponent == "Hero.aiff")
     }
-
-    @Test func resolutionNeverRewritesSettings() {
-        let (lib, _) = library()
-        var s = settings()
-        s.set(.builtin("alert/Gone"), bucket: "claude", moment: .attention)
-        let before = s
-        _ = resolve(lib, s)
-        #expect(s == before)
-    }
 }

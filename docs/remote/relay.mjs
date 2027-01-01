@@ -631,6 +631,101 @@ export function showNtfySteps({ server, topics }, $, copy = (value) => navigator
   copyField("topic", topics.alert);
 }
 
+// The gates and replies of one request. Its buttons and status lines are shared with every other
+// request, so whatever runs later asks `current` before it touches them, and a tap is checked
+// against the gates itself: a disabled button is only what the person sees.
+export function showRequestScreen(req, $, { current, send, readAcks, later, sleep, now, frame }) {
+  const block = $("req-show");
+  const approve = $("approve");
+  const deny = $("deny");
+  const status = (value) => {
+    if (current()) $("req-result").textContent = value;
+  };
+  let atEnd = false;
+  let waited = false;
+  let sent = false;
+  // Once seen, expiry holds: the countdown has stopped, and the phone's clock may step back.
+  let expired = false;
+  const secondsLeft = () => {
+    const left = expired ? 0 : Math.max(0, Math.floor(req.exp - now() / 1000));
+    expired = left === 0;
+    return left;
+  };
+  const may = (d, open = current() && !sent && secondsLeft() > 0) => open && (d !== "allow" || (atEnd && waited));
+  const refresh = () => {
+    if (!current()) return;
+    // One look at the clock, so the two buttons cannot disagree about expiry.
+    const open = may("deny");
+    approve.disabled = !may("allow", open);
+    deny.disabled = !open;
+    $("req-hint").hidden = atEnd;
+  };
+  const checkEnd = () => {
+    atEnd = block.scrollTop + block.clientHeight >= block.scrollHeight - 2;
+    refresh();
+  };
+  block.scrollTop = 0;
+  status("");
+  $("req-hint").textContent = "Scroll to the end to read it all.";
+  block.onscroll = checkEnd;
+  refresh();
+  frame(checkEnd);
+  later(() => {
+    waited = true;
+    refresh();
+  }, READ_GATE_MS);
+
+  const tick = () => {
+    if (!current()) return;
+    const left = secondsLeft();
+    $("req-countdown").textContent =
+      left === 0 ? "Expired" : `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left`;
+    refresh();
+    if (left > 0) later(tick, 1000);
+  };
+  tick();
+
+  const decide = async (d) => {
+    // The tap may be what finds the request expired, so the buttons are redrawn.
+    if (!may(d)) return refresh();
+    sent = true;
+    refresh();
+    status("Sending...");
+    try {
+      await send(d);
+    } catch {
+      sent = false;
+      refresh();
+      status("Could not send. Try again.");
+      return;
+    }
+    status("Sent. Waiting for your Mac...");
+    await awaitAck(req.rid, status, { current, sleep, readAcks });
+  };
+  approve.onclick = () => decide("allow");
+  deny.onclick = () => decide("deny");
+}
+
+// Three polls over six seconds.
+async function awaitAck(rid, status, { current, sleep, readAcks }) {
+  const messages = {
+    applied: "Applied on your Mac",
+    late: "Too late: answered or expired",
+    rejected: "Your Mac rejected the reply",
+  };
+  for (let i = 0; i < ACK_POLLS && current(); i++) {
+    await sleep(ACK_INTERVAL_MS);
+    if (!current()) return;
+    try {
+      const acks = await readAcks();
+      if (acks.has(rid)) return status(messages[acks.get(rid)]);
+    } catch {
+      // keep polling
+    }
+  }
+  status("No confirmation from your Mac");
+}
+
 function boot() {
   const $ = (id) => document.getElementById(id);
   const screens = ["unsupported", "bad-link", "unpaired", "pairing", "list", "request"];
@@ -647,6 +742,12 @@ function boot() {
     timers.forEach(clearTimeout);
     timers = [];
   };
+  // Only the screen shown last may touch the page: each call retires the one before it.
+  let screen = 0;
+  const nextScreen = () => {
+    const mine = ++screen;
+    return () => mine === screen;
+  };
 
   // Changes the route without adding history entries or firing hashchange.
   function go(hash) {
@@ -655,6 +756,7 @@ function boot() {
   }
 
   async function start() {
+    const current = nextScreen();
     clearTimers();
     if (!globalThis.crypto?.subtle || !globalThis.indexedDB) return show("unsupported");
 
@@ -667,9 +769,10 @@ function boot() {
     if (route.kind === "pair") return pair(route);
 
     const pairings = await allPairings().catch(() => []);
+    if (!current()) return;
     if (pairings.length === 0) return show("unpaired");
-    if (route.kind === "request") return showRequestById(pairings, route.rid);
-    return showList(pairings);
+    if (route.kind === "request") return showRequestById(pairings, route.rid, current);
+    return showList(pairings, current);
   }
 
   // ----- pairing -----
@@ -777,7 +880,7 @@ function boot() {
 
   // ----- list mode -----
 
-  async function showList(pairings) {
+  async function showList(pairings, current) {
     show("list");
     text("list-status", "Checking...");
     $("pending").replaceChildren();
@@ -801,12 +904,14 @@ function boot() {
         failed += 1;
       }
     }
+    // The person may have opened another screen while the relay was answering.
+    if (!current()) return;
     shown.sort((a, b) => (a.req?.exp ?? Infinity) - (b.req?.exp ?? Infinity));
     renderList(shown, pairings);
     text("list-status", failed ? "Could not reach the relay for some Macs." : "");
     $("list-empty").hidden = shown.length > 0 || failed > 0;
     later(() => {
-      if (!$("list").hidden) showList(pairings);
+      if (!$("list").hidden) showList(pairings, current);
     }, 15000);
   }
 
@@ -856,15 +961,17 @@ function boot() {
     start();
   }
 
-  async function showRequestById(pairings, rid) {
+  async function showRequestById(pairings, rid, current) {
     show("list");
     text("list-status", "Looking for that request...");
     for (const p of pairings) {
       try {
         const { requests, acks, conflicts } = await readData(p);
+        if (!current()) return;
         if (conflicts.has(rid)) {
-          await showList(pairings);
-          return text("list-status", "Conflicting request. Answer it on your Mac.");
+          await showList(pairings, current);
+          if (current()) text("list-status", "Conflicting request. Answer it on your Mac.");
+          return;
         }
         const req = requests.get(rid);
         if (req && !acks.has(rid) && req.exp > Date.now() / 1000) return showRequest(p, req, pairings);
@@ -872,95 +979,34 @@ function boot() {
         // try the next pairing
       }
     }
+    if (!current()) return;
     history.replaceState(null, "", location.pathname + location.search);
-    await showList(pairings);
-    text("list-status", "That request has expired or was already answered.");
+    await showList(pairings, current);
+    if (current()) text("list-status", "That request has expired or was already answered.");
   }
 
   // ----- request view -----
 
   function showRequest(pairing, req, pairings) {
     clearTimers();
+    const current = nextScreen();
     show("request");
     drawRequest(req, $);
-    const block = $("req-show");
-    block.scrollTop = 0;
-    text("req-result", "");
-    text("req-hint", "Scroll to the end to read it all.");
     $("req-back").onclick = () => go("");
-
-    const approve = $("approve");
-    const deny = $("deny");
-    let atEnd = false;
-    let waited = false;
-    let expired = false;
-    let sent = false;
-    const refresh = () => {
-      approve.disabled = !(atEnd && waited) || expired || sent;
-      deny.disabled = expired || sent;
-      $("req-hint").hidden = atEnd;
-    };
-    const checkEnd = () => {
-      atEnd = block.scrollTop + block.clientHeight >= block.scrollHeight - 2;
-      refresh();
-    };
-    block.onscroll = checkEnd;
-    refresh();
-    requestAnimationFrame(checkEnd);
-    later(() => {
-      waited = true;
-      refresh();
-    }, READ_GATE_MS);
-
-    const tick = () => {
-      const left = Math.max(0, Math.floor(req.exp - Date.now() / 1000));
-      expired = left === 0;
-      text("req-countdown", expired ? "Expired" : `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")} left`);
-      refresh();
-      if (!expired) later(tick, 1000);
-    };
-    tick();
-
-    const decide = async (d) => {
-      if (sent) return;
-      sent = true;
-      refresh();
-      text("req-result", "Sending...");
-      try {
+    showRequestScreen(req, $, {
+      current,
+      send: async (d) => {
         const reply = await signReply(pairing.privateKey, {
           pid: pairing.pid, rid: req.rid, d, sid: req.sid, digest: req.digest, exp: req.exp, ct: req.ct,
         });
         await publish(pairing, pairing.topics.reply, reply);
-      } catch {
-        sent = false;
-        refresh();
-        text("req-result", "Could not send. Try again.");
-        return;
-      }
-      text("req-result", "Sent. Waiting for your Mac...");
-      await awaitAck(pairing, req);
-    };
-    approve.onclick = () => decide("allow");
-    deny.onclick = () => decide("deny");
-  }
-
-  // Three polls over six seconds.
-  async function awaitAck(pairing, req) {
-    const messages = {
-      applied: "Applied on your Mac",
-      late: "Too late: answered or expired",
-      rejected: "Your Mac rejected the reply",
-    };
-    for (let i = 0; i < ACK_POLLS; i++) {
-      await sleep(ACK_INTERVAL_MS);
-      try {
-        const { acks } = await readData(pairing);
-        if (acks.has(req.rid)) return text("req-result", messages[acks.get(req.rid)]);
-      } catch {
-        // keep polling
-      }
-    }
-    text("req-result", "No confirmation from your Mac");
+      },
+      readAcks: async () => (await readData(pairing)).acks,
+      later,
+      sleep,
+      now: Date.now,
+      frame: (fn) => requestAnimationFrame(fn),
+    });
   }
 
   // A framing page could click for the user: refuse to run at all.

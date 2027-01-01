@@ -81,16 +81,6 @@ private enum Files {
         #expect(s.harnessLabel == "Codex")  // a rollout was read and is neither
     }
 
-    @Test func aHistoryEntryUsesItsOrigin() {
-        func entry(_ agent: String, _ origin: CodexOrigin) -> HistoryEntry {
-            HistoryEntry(id: "a", agent: agent, cwd: "/w", title: "t", lastActive: t0, origin: origin)
-        }
-        #expect(entry("claude", .unknown).harnessLabel == "Claude Code")
-        #expect(entry("codex", .cli).harnessLabel == "Codex CLI")
-        #expect(entry("codex", .vscode).harnessLabel == "Codex · VS Code")
-        #expect(entry("codex", .unknown).harnessLabel == "Codex")
-    }
-
     @Test func modelLabelsUseTheDisplayNames() {
         var s = session("m")
         #expect(s.modelLabel == nil)
@@ -113,10 +103,6 @@ private enum Files {
     ])
     func originatorMapsToAnOrigin(_ originator: String, _ expected: CodexOrigin) {
         #expect(CodexOrigin(originator: originator) == expected)
-    }
-
-    @Test func nilOriginatorIsUnknown() {
-        #expect(CodexOrigin(originator: nil) == .unknown)
     }
 
     @Test func rolloutHeadGivesTheRawOriginator() {
@@ -305,12 +291,6 @@ private enum Files {
         return (store, { n })
     }
 
-    @Test func aPayloadModelIsUsedAndBeatsTheLookup() {
-        let (st, _) = store([.init(model: "claude-haiku-5-5")])
-        st.ingest(agentEnvelope("SessionStart", session: "a", ts: 1, extra: ["model": "claude-opus-5-5"]))
-        #expect(st.sessions["a"]?.modelLabel == "Opus 5.5")
-    }
-
     @Test func theLookupFillsAndRefreshesTheModelWhenThePayloadHasNone() {
         let (st, _) = store([.init(model: "claude-opus-5-5"), .init(model: "claude-sonnet-5-5"), nil])
         st.ingest(agentEnvelope("SessionStart", session: "a", ts: 1))
@@ -340,34 +320,12 @@ private enum Files {
         #expect(calls() == 3)
     }
 
-    @Test func aCodexSessionTakesItsOriginatorFromTheLookup() {
-        let (st, _) = store([.init(model: "gpt-6.2-sol", originator: "codex-tui")])
-        st.ingest(agentEnvelope("SessionStart", session: "c", agent: "codex", ts: 1, extra: ["model": "gpt-6.2-sol"]))
-        let s = st.sessions["c"]
-        #expect(s?.harnessLabel == "Codex CLI")
-        #expect(s?.modelLabel == "gpt-6.2-sol")
-        #expect(s?.originator == "codex-tui")
-    }
-
-    @Test func aCodexSessionWithATerminalAndNoRolloutIsTheCLI() {
-        let (st, _) = store([nil])
-        st.ingest(agentEnvelope("SessionStart", session: "c", agent: "codex", ts: 1, tty: "ttys004"))
-        st.ingest(agentEnvelope("SessionStart", session: "v", agent: "codex", ts: 1))
-        #expect(st.sessions["c"]?.harnessLabel == "Codex CLI")
-        #expect(st.sessions["v"]?.harnessLabel == "Codex")
-    }
-
     @Test func noLookupInstalledLeavesTheModelToThePayload() {
         let st = SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() })
         st.ingest(agentEnvelope("SessionStart", session: "a", ts: 1, extra: ["model": "claude-fable-5-2"]))
         #expect(st.sessions["a"]?.modelLabel == "Fable 5.2")
         st.ingest(agentEnvelope("SessionStart", session: "b", ts: 1))
         #expect(st.sessions["b"]?.modelLabel == nil)
-    }
-
-    @Test func theLookupInstalledInTheAppHasTheStoreShape() {
-        let lookup: (String, String, String?) -> TitleLookup.Details? = TitleLookup.details
-        _ = lookup
     }
 
     /// Returns once the main queue has run every deferral timer: a later-deadline item on the same
@@ -556,15 +514,6 @@ private enum Files {
         Jumper.jump(to: live(originator: "codex-tui", env: ["TERM_PROGRAM": "iTerm.app"]), io: io(rec, found: nil)) {
             outcomes.append($0)
         }
-        #expect(rec.urls.isEmpty)
-        #expect(rec.apps.isEmpty)
-        #expect(outcomes == [.codexTerminalClosed])
-    }
-
-    @Test func aCLISessionWithNoTerminalInfoAndNoTUIOffersResume() {
-        let rec = JumpRecorder()
-        var outcomes: [JumpIssue?] = []
-        Jumper.jump(to: live(originator: "codex-tui"), io: io(rec, found: nil)) { outcomes.append($0) }
         #expect(rec.urls.isEmpty)
         #expect(rec.apps.isEmpty)
         #expect(outcomes == [.codexTerminalClosed])

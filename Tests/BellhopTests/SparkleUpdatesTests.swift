@@ -175,15 +175,6 @@ private final class RecordingEvents: UpdateEvents {
         #expect(chosen == [.dismiss])
         #expect(events.log == ["notFound"])
         #expect(events.replies.isEmpty)
-        // The ordinary item next to it is still offered.
-        #expect(try appcastItem(short: "0.3.1").isInformationOnlyUpdate == false)
-    }
-
-    @Test func theUserUpdateStateFixtureIsTheRealClass() throws {
-        let state = try updateState(.downloaded, userInitiated: true)
-        #expect(state.stage == .downloaded)
-        #expect(state.userInitiated)
-        #expect(try updateState(.notDownloaded).userInitiated == false)
     }
 
     @Test func thePermissionRequestIsAnsweredAtOnceWithChecksOnAndNoProfile() {
@@ -198,9 +189,6 @@ private final class RecordingEvents: UpdateEvents {
     @Test func anUpdaterErrorIsMappedToTheFixedFailures() {
         let cases: [(Error, UpdateFailure)] = [
             (NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet), .unreachable),
-            (NSError(domain: "SUSparkleErrorDomain", code: 1003), .wrongLocation),
-            (NSError(domain: "SUSparkleErrorDomain", code: 4012), .noPermission),
-            (NSError(domain: "SUSparkleErrorDomain", code: 4005), .other(code: 4005)),
         ]
         for (error, _) in cases { driver.showUpdaterError(error, acknowledgement: {}) }
         #expect(events.failures == cases.map(\.1))

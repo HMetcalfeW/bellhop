@@ -645,7 +645,7 @@ check "checkout still does not persist credentials" grep -qx '          persist-
 # name still reports; they must also run whenever the decision job did not succeed.
 check "the parts job needs the 'changes' job" grep -qx '    needs: changes' <<<"$parts_job"
 check "the gate needs 'changes' and the macOS jobs" grep -qx '    needs: \[changes, parts\]' <<<"$gate_job"
-for verdict in code runner_tests; do
+for verdict in code runner_tests script_tests; do
   check "'changes' hands on its $verdict verdict" grep -qxF "      $verdict: \${{ steps.decide.outputs.$verdict }}" "$MACOS"
 done
 # Evaluates a real `if:` as GitHub does. An unknown name or function fails the check, so a rewrite has to
@@ -863,21 +863,26 @@ make_merge() {
   git -C "$pr" merge -q --no-ff -m merge pr
 }
 base_sha="$(git -C "$pr" rev-parse HEAD)"
-# decided CODE RUNNER_TESTS: the step succeeded and wrote the script's two lines, and nothing else.
-decided() { [ "$decide_rc" = 0 ] && [ "$decide_out" = "code=$1"$'\n'"runner_tests=$2" ]; }
+# decided CODE RUNNER_TESTS SCRIPT_TESTS: the step succeeded and wrote the script's lines, and nothing else.
+decided() { [ "$decide_rc" = 0 ] && [ "$decide_out" = "code=$1"$'\n'"runner_tests=$2"$'\n'"script_tests=$3" ]; }
 make_merge docs/TODO.md
 decide_in "$pr" pull_request
-check "Decide: a docs-only PR merge commit gives code=false and runner_tests=false" decided false false
+check "Decide: a docs-only PR merge commit gives code=false, runner_tests=false and script_tests=false" decided false false false
 make_merge README.md
 decide_in "$pr" pull_request
-check "Decide: a README PR merge commit gives code=true and runner_tests=false" decided true false
-make_merge Sources/a.swift
+check "Decide: a README PR merge commit gives code=true and script_tests=false" decided true false false
+make_merge Sources/Bellhop/a.swift
 decide_in "$pr" pull_request
-check "Decide: a code PR merge commit gives code=true and runner_tests=false" decided true false
+check "Decide: an app PR merge commit gives code=true and script_tests=false" decided true false false
+for hook_file in Sources/a.swift Sources/BellhopHook/a.swift; do
+  make_merge "$hook_file"
+  decide_in "$pr" pull_request
+  check "Decide: a PR that changes $hook_file gives script_tests=true" decided true false true
+done
 for runner_file in scripts/test.sh scripts/hang-guard.sh Tests/BellhopTests/IslandSurfaceTests.swift; do
   make_merge "$runner_file"
   decide_in "$pr" pull_request
-  check "Decide: a PR that changes $runner_file gives runner_tests=true" decided true true
+  check "Decide: a PR that changes $runner_file gives runner_tests=true and script_tests=true" decided true true true
 done
 # The PR's own copy of the script decides, so a PR that rewrites it to print code=false must still run
 # the suite, as must a PR that changes anything under .github/.
@@ -939,8 +944,12 @@ for mac_step in "Start the release build" "Run tests" "Release build has no warn
   check_not "'$mac_step' cannot ignore failures" \
     grep -Eq '^        continue-on-error:|\|\| *true' <<<"$(step_block "$MACOS" "$mac_step")"
 done
-# step_runs EXPR CANCELLED FAILED GROUP CHECKOUT
-step_runs() { gha_if "$1" "$2" "$3" "matrix.group=$4" "steps.checkout.outcome=$5"; }
+# step_runs EXPR CANCELLED FAILED GROUP CHECKOUT [EVENT RESULT SCRIPT_TESTS]: EVENT, and RESULT and SCRIPT_TESTS
+# of 'changes', default to a pull request that needs the script stages.
+step_runs() {
+  gha_if "$1" "$2" "$3" "matrix.group=$4" "steps.checkout.outcome=$5" "github.event_name=${6-pull_request}" \
+    "needs.changes.result=${7-success}" "needs.changes.outputs.script_tests=${8-true}"
+}
 # cancelled|earlier step failed|group|expected|description
 while IFS='|' read -r x f group want desc; do
   got="$(step_runs "$start_if" "$x" "$f" "$group" success 2>&1)" || got="error: $got"
@@ -971,6 +980,52 @@ for group in unit scripts; do
   check "'Run tests' does not run in the $group part without a checkout" test "$(step_runs "$tests_if" 0 1 "$group" skipped)" = 0
 done
 check "'Run tests' still runs when the release build did not start" test "$(step_runs "$tests_if" 0 1 scripts success)" = 1
+# Only the scripts part of a pull request whose 'changes' succeeded and said script_tests=false goes without.
+# group|event|result of 'changes'|script_tests|cancelled|failed|checkout|expected|description
+while IFS='|' read -r g e r v x f co want desc; do
+  got="$(step_runs "$tests_if" "$x" "$f" "$g" "$co" "$e" "$r" "$v" 2>&1)" || got="error: $got"
+  if [ "$got" = "$want" ]; then ok "'Run tests' condition: $desc"; else bad "'Run tests' condition: $desc (wanted $want, got: $got)"; fi
+done <<'TABLE'
+scripts|pull_request|success|false|0|0|success|0|a PR that changes nothing the stages read skips them
+scripts|pull_request|success|true|0|0|success|1|a PR that changes what they read runs them
+scripts|pull_request|success||0|0|success|1|a missing script_tests verdict runs them
+scripts|pull_request|success|no|0|0|success|1|an unexpected verdict runs them
+scripts|pull_request|failure|false|0|1|success|1|a failed 'changes' runs them even with a stale verdict
+scripts|pull_request|failure||0|1|success|1|a failed 'changes' with no verdict runs them
+scripts|pull_request|cancelled|false|0|1|success|1|a cancelled 'changes' runs them
+scripts|pull_request|skipped|false|0|1|success|1|a skipped 'changes' runs them
+scripts|push|success|false|0|0|success|1|a push to main runs them
+scripts|schedule|success|false|0|0|success|1|the nightly run runs them
+scripts|workflow_dispatch|success|false|0|0|success|1|a manual run runs them
+unit|pull_request|success|false|0|0|success|1|the Swift tests run on a PR with script_tests=false
+unit|pull_request|success||0|0|success|1|the Swift tests run with no verdict
+scripts|pull_request|success|false|0|1|success|0|a release build that did not start does not bring skipped stages back
+scripts|pull_request|success|true|0|1|success|1|a release build that did not start does not hide the stages
+scripts|pull_request|success|true|1|0|success|0|a cancelled run does not start them
+scripts|push|success|false|1|0|success|0|a cancelled push run does not start them
+scripts|pull_request|success|true|0|1|failure|0|a failed checkout runs nothing
+scripts|push|success|false|0|1|failure|0|a failed checkout on a push runs nothing
+unit|pull_request|success|false|0|1|skipped|0|the Swift tests need the checkout
+TABLE
+# Over every input, so that no other combination leaves the stages or the Swift tests out.
+tests_wrong=""
+for group in unit scripts; do
+  for e in pull_request push schedule; do
+    for r in success failure cancelled skipped ''; do
+      for v in true false ''; do
+        want=1
+        [ "$group" = scripts ] && [ "$e" = pull_request ] && [ "$r" = success ] && [ "$v" = false ] && want=0
+        got="$(step_runs "$tests_if" 0 0 "$group" success "$e" "$r" "$v" 2>&1)" || got=error
+        [ "$got" = "$want" ] || tests_wrong="$tests_wrong $group/$e/${r:-empty}/${v:-empty}=$got"
+      done
+    done
+  done
+done
+if [ -z "$tests_wrong" ]; then ok "'Run tests' condition: skipped for an unread change in the scripts part and nothing else"; else bad "'Run tests' condition is wrong for:$tests_wrong"; fi
+for mac_step in "Start the release build" "Release build has no warnings"; do
+  check_not "'$mac_step' does not depend on what 'changes' said" \
+    grep -Fq 'needs.changes' <<<"$(step_block "$MACOS" "$mac_step")"
+done
 check "the start step has the id that the release build's verdict reads" \
   grep -qx '        id: release' <<<"$(step_block "$MACOS" "Start the release build")"
 step_line() { grep -nxF "      - name: $1" "$MACOS" | cut -d: -f1; }

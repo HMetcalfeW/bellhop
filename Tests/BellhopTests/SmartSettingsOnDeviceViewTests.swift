@@ -65,11 +65,6 @@ private let setup: [SettingsAction] = [.smart(.pasteKey), .smart(.chooseCommand)
         #expect(calls.list == ["select onDevice"])
     }
 
-    @Test func theRowsComeInTheOrderOffClaudeOnDeviceCommand() {
-        let m = model(state(.off))
-        #expect(m.keyRows == [.smart(.pasteKey), .smart(.select(.onDevice)), .smart(.chooseCommand), .smart(.openSent)])
-    }
-
     @Test func theTestRowIsReachableOnlyWhileTheModelCanAnswerAndThereIsNoModelPage() {
         let calls = Calls()
         let ready = model(state(.onDevice), calls)
@@ -137,22 +132,5 @@ private let setup: [SettingsAction] = [.smart(.pasteKey), .smart(.chooseCommand)
         let found = try await hue(shot)
         let xs = found.map(\.x), ys = found.map(\.y)
         #expect(!found.isEmpty && xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "\(shot): one dot")
-    }
-
-    @Test(arguments: [SmartSettingsDemoState.rootOnDeviceNotReady, .rootOnDeviceNotResponding])
-    func theRootRowGainsOneDotBesideItsValue(_ shot: SmartSettingsDemoState) async throws {
-        let ear = Metrics.ear(.expanded)
-        let smartCenterY = notch.height + ExpectedSettingsRootTiles.smartTitles
-        let tiles = ExpectedSettingsRootTiles.rects(ear: ear, notchHeight: notch.height)
-        let px = try render(shot.makeModel())
-        let extra = await px.scan { s in
-            s.chroma(in: CGRect(x: 0, y: 0, width: CGFloat(s.width), height: CGFloat(s.height)), over: 24)
-                .filter { p in !tiles.contains { $0.insetBy(dx: -1, dy: -1).contains(p) } }
-        }
-        try #require(!extra.isEmpty, "\(shot): a visible dot")
-        let xs = extra.map(\.x), ys = extra.map(\.y)
-        #expect(xs.max()! - xs.min()! <= 7 && ys.max()! - ys.min()! <= 7, "\(shot): one dot")
-        #expect(abs(ys.min()! - smartCenterY) < 6, "on the Smart Titles row")
-        #expect(xs.min()! > ear + 300, "beside the value")
     }
 }

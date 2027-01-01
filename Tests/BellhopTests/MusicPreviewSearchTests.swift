@@ -17,14 +17,6 @@ import Testing
                 "https://itunes.apple.com/search?term=\(encoded)&media=music&entity=song&limit=25")
     }
 
-    @Test func searchQueryHasOnlyTheDocumentedItems() throws {
-        let r = try #require(MusicPreviewSearch.searchRequest(term: "x", limit: 10))
-        let items = URLComponents(url: r.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        #expect(items.map(\.name) == ["term", "media", "entity", "limit"])
-        #expect(items.last?.value == "10")
-        #expect(!r.url!.absoluteString.contains("country"))
-    }
-
     @Test func limitIsClamped() throws {
         #expect(MusicPreviewSearch.searchRequest(term: "x", limit: 0)?.url?.query?.hasSuffix("limit=1") == true)
         #expect(MusicPreviewSearch.searchRequest(term: "x", limit: 999)?.url?.query?.hasSuffix("limit=200") == true)

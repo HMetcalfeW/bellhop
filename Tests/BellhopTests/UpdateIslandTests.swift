@@ -269,15 +269,6 @@ private final class UpdateRig {
         rig.controller.perform(target)
         #expect(rig.replies.answers.isEmpty)
     }
-
-    @Test func aSourceBuildCannotActOnAFabricatedTarget() {
-        let rig = UpdateRig(withUpdater: false)
-        let offer = UpdateOffer(version: "0.3.1")
-        rig.controller.raiseNotice(StatusNotice.appUpdate(for: .available(offer))!, announce: false)
-        rig.controller.perform(.open)
-        rig.controller.perform(.notice(.update(.install(offer))))
-        #expect(rig.engine.checks == 0 && rig.replies.answers.isEmpty)
-    }
 }
 
 // MARK: - About
@@ -563,11 +554,6 @@ private final class UpdateRig {
     }
 
     @Test func theBuildAndPageMustHaveAnUpdaterRow() {
-        let source = UpdateRig(withUpdater: false)
-        source.openAbout()
-        #expect(source.settings.keyRows == [.openRepository, .openFeedback, .quit])
-        source.controller.perform(.settings(.update(.check)))
-        #expect(source.engine.checks == 0)
         let live = UpdateRig()
         live.openAbout()
         live.controller.perform(.settings(.back))

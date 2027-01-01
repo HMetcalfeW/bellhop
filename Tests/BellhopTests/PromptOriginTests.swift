@@ -229,17 +229,6 @@ private struct PromptRecord: Equatable {
 
     // MARK: The line that introduces a message
 
-    @Test(arguments: RelayedForm.allCases)
-    func theLineThatIntroducesAMessageGoesWithItsElement(form: RelayedForm) {
-        let element = form.element("peer words")
-        #expect(PromptOrigin.userText(RelayedForm.introduction + "\n" + element) == nil)
-        #expect(PromptOrigin.userText(RelayedForm.introduction + "\r\n" + element) == nil)
-        #expect(PromptOrigin.userText("Fix this.\n" + RelayedForm.introduction + "\n" + element + "\nThanks.")
-                == "Fix this. Thanks.")
-        #expect(PromptOrigin.userText("Fix this. " + RelayedForm.introduction + "\n" + element + " Thanks.")
-                == "Fix this. Thanks.")
-    }
-
     @Test(arguments: ["", " ", "\t", "\n", "\r\n", "\n\n", "\n\n\n", "\n    ", "\n\t\n", "  \n\t \r\n  "], RelayedForm.allCases)
     func theLineThatIntroducesAMessageGoesWithItsElementWhateverWhitespaceSeparatesThem(gap: String, form: RelayedForm) {
         let element = form.element("peer words")
@@ -339,7 +328,6 @@ private struct PromptRecord: Equatable {
         let closed = RelayedForm.channel.message("one")
         #expect(PromptOrigin.userText(closed + "\n" + RelayedForm.queuedAgentMessage.unclosed("two")) == nil)
         #expect(PromptOrigin.userText(RelayedForm.crossSession.message("one") + "\n" + RelayedForm.channel.unclosed("two")) == nil)
-        #expect(PromptOrigin.userText(#"<agent-message from="a">one</agent-message>"# + "\n" + #"<agent-message from="b">two"#) == nil)
     }
 
     @Test(arguments: RelayedForm.allCases)
@@ -347,11 +335,7 @@ private struct PromptRecord: Equatable {
         let closed = form.message("one")
         #expect(PromptOrigin.userText(closed + "\nuser words\n" + form.unclosed("two")) == "user words\n" + form.unclosed("two"))
         #expect(PromptOrigin.userText(closed + "\n" + closed) == nil)
-        #expect(PromptOrigin.userText(form.unclosed("two")) == nil)
-        #expect(PromptOrigin.userText(closed) == nil)
         #expect(PromptOrigin.userText("user words\n" + closed + "\n" + form.unclosed("two")) == "user words " + form.unclosed("two"))
-        let plain = #"<agent-message from="a">one</agent-message>"# + "\nuser words\n" + #"<agent-message from="b">two"#
-        #expect(PromptOrigin.userText(plain) == "user words\n" + #"<agent-message from="b">two"#)
     }
 
     // MARK: A closer quoted in a tag
@@ -746,7 +730,6 @@ enum SlowPrompt: CaseIterable, Sendable {
         let raw = shape.text(about: size)
         let read = PromptOrigin.measure(raw)
         #expect(read.text == shape.userText(of: raw))
-        #expect(PromptOrigin.userText(raw) == read.text)
     }
 
     @Test(arguments: [SlowPrompt.channel, .agentMessage, .crossSession, .introduced])

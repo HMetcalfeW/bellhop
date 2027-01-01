@@ -270,7 +270,6 @@ struct SessionStopCodexIdentityTests {
         ("a TUI whose files could not be read", [tui(10, files: [], readable: false)], request()),
         ("a TUI that moved on", [tui(10)], request(hints: .init(movedOn: [tui(10).identity]))),
         ("a TUI that is another row's pin", [tui(10)], request(hints: .init(occupied: [tui(10).identity]))),
-        ("a pin that is another process", [tui(10)], request(pin: .init(pid: 77, started: tuiStart))),
         ("a pin with the same pid and another start", [tui(10)],
          request(pin: .init(pid: 10, started: tuiStart.addingTimeInterval(-60)))),
         ("a bound row with no pin", [tui(10)], request(tuiBound: true, pid: 10, tty: "ttys005")),

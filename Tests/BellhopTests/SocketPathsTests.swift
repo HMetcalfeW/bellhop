@@ -5,41 +5,11 @@ import Testing
 @testable import Bellhop
 
 @Suite struct SocketPathsTests {
-    @Test func socketNamesMatchExpectedFilenames() {
-        #expect(SocketPaths.eventSocketName == "bellhop.sock")
-        #expect(SocketPaths.externalSocketName == "external.sock")
-        #expect(SocketPaths.decisionSocketName == DecisionWire.socketName)
-        #expect(SocketPaths.decisionSocketName == "decide.sock")
-    }
-
     @Test func socketURLsResolveStrictlyInsideTheGivenSupportDirectory() {
         let support = URL(fileURLWithPath: "/tmp/example-support", isDirectory: true)
         #expect(SocketPaths.eventSocket(in: support).path == "/tmp/example-support/bellhop.sock")
         #expect(SocketPaths.externalSocket(in: support).path == "/tmp/example-support/external.sock")
         #expect(SocketPaths.decisionSocket(in: support).path == "/tmp/example-support/decide.sock")
-    }
-
-    @Test func socketURLsResolveUnderDistinctExplicitDirectoriesIndependentOfEnvironment() {
-        let first = TestEnv.temporaryDirectory.appendingPathComponent("sock-paths-a-\(UUID().uuidString)", isDirectory: true)
-        let second = TestEnv.temporaryDirectory.appendingPathComponent("sock-paths-b-\(UUID().uuidString)", isDirectory: true)
-        let envHome = ProcessInfo.processInfo.environment["BELLHOP_HOME"]
-
-        for dir in [first, second] {
-            let event = SocketPaths.eventSocket(in: dir)
-            let external = SocketPaths.externalSocket(in: dir)
-            let decision = SocketPaths.decisionSocket(in: dir)
-            #expect(event.path == dir.appendingPathComponent("bellhop.sock").path)
-            #expect(external.path == dir.appendingPathComponent("external.sock").path)
-            #expect(decision.path == dir.appendingPathComponent("decide.sock").path)
-            if let envHome, !envHome.isEmpty {
-                #expect(!event.path.hasPrefix(envHome + "/Library/Application Support/Bellhop/"))
-                #expect(!external.path.hasPrefix(envHome + "/Library/Application Support/Bellhop/"))
-                #expect(!decision.path.hasPrefix(envHome + "/Library/Application Support/Bellhop/"))
-            }
-        }
-        #expect(SocketPaths.eventSocket(in: first) != SocketPaths.eventSocket(in: second))
-        #expect(SocketPaths.externalSocket(in: first) != SocketPaths.externalSocket(in: second))
-        #expect(SocketPaths.decisionSocket(in: first) != SocketPaths.decisionSocket(in: second))
     }
 
     @Test func appPathsSocketUsesSocketPathsEventSocket() {

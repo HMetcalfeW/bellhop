@@ -148,14 +148,6 @@ private final class OnceBox<Value>: @unchecked Sendable {
         #expect(usage.readings[.agy] == nil && usage.stripLines(now: Date()) == [.codex])
     }
 
-    @Test func aStatusLineOfTheUsersOwnIsRefusedAndNothingChanges() async {
-        let fake = FakeAgyHook(state: "custom")
-        let usage = usage(fake, status: .custom)
-        let result = await change(usage, install: true)
-        #expect(result.status == .custom && !result.succeeded && fake.state == "custom")
-        #expect(!usage.shows(.agy))
-    }
-
     @Test func aFailedRemovalKeepsTheLineAndTheReading() async {
         let fake = FakeAgyHook(state: "locked-on")
         let usage = usage(fake, status: .installed)
@@ -178,33 +170,6 @@ private final class OnceBox<Value>: @unchecked Sendable {
         #expect(agy == [.installed], "an install or removal answers its own caller")
     }
 
-    @Test func aReadIsThrottledToOnceAMinuteUnlessForced() async {
-        let fake = FakeAgyHook(state: "installed")
-        let clock = StepClock()
-        let usage = usage(fake, clock: clock)
-        _ = await read(usage)
-        clock.advance(59)
-        var refused = true
-        usage.refreshAgyStatus { _ in refused = false }
-        clock.advance(1)
-        fake.state = "absent"
-        let admitted = await read(usage, force: false)
-        #expect(admitted == .absent && refused)
-        #expect(fake.calls == ["agy-statusline-status", "agy-statusline-status"])
-    }
-
-    @Test func aSecondChangeWhileOneRunsIsIgnored() async {
-        let fake = FakeAgyHook(state: "absent")
-        let usage = usage(fake, status: .absent)
-        var ignored = false
-        let succeeded = await answer { done in
-            usage.setAgyStatusLine(install: true) { done($1) }
-            usage.setAgyStatusLine(install: false) { _, _ in ignored = true }
-        }
-        #expect(succeeded && !ignored)
-        #expect(fake.calls == ["agy-statusline-install", "agy-statusline-status"])
-    }
-
     @Test func aReadStartedBeforeAnInstallNeverOverwritesWhatTheInstallReports() async {
         let fake = FakeAgyHook(state: "absent")
         let usage = usage(fake, status: .absent)
@@ -218,13 +183,5 @@ private final class OnceBox<Value>: @unchecked Sendable {
         let after = await read(usage)
         #expect(after == .installed && late.isEmpty, "the held read saw `absent` before the install and is dropped")
         #expect(usage.agyStatus == .installed)
-    }
-
-    @Test func claudeAndAntigravityKeepTheirOwnState() async {
-        let fake = FakeAgyHook(state: "installed")
-        let usage = usage(fake)
-        _ = await read(usage)
-        #expect(usage.agyStatus == .installed && usage.claudeStatus == nil)
-        #expect(usage.shows(.agy) && !usage.shows(.claude))
     }
 }

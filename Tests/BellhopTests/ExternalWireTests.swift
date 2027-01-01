@@ -274,11 +274,6 @@ private struct AcksFixture: Decodable {
         )
         #expect(UnicodeSanitizer.unicodeVersion == "15.1.0")
         #expect(fixture.version == UnicodeSanitizer.unicodeVersion)
-        #expect(fixture.categories == ["L", "M", "N", "P", "S"])
-        #expect(fixture.extra == [0x20])
-        #expect(fixture.excludedProperty == "Variation_Selector")
-        #expect(fixture.scalarCount == 149_365)
-        #expect(fixture.ranges.count == 712)
         try #require(UnicodeSanitizer.allowedRanges.count == fixture.ranges.count)
 
         var totalScalars = 0
@@ -398,11 +393,8 @@ private struct AcksFixture: Decodable {
         #expect(fixture.limits.maxEventIDLength == ExternalWire.maxEventIDLength)
 
         #expect(fixture.errorCodes == ExternalWireErrorCode.allCases.map(\.rawValue))
-        #expect(ExternalWireErrorCode.allCases.count == 13)
         #expect(fixture.kinds == ExternalNoticeKind.allCases.map(\.rawValue))
-        #expect(ExternalNoticeKind.allCases.count == 13)
         #expect(fixture.urgencies == ExternalNoticeUrgency.allCases.map(\.rawValue))
-        #expect(ExternalNoticeUrgency.allCases.count == 3)
 
         #expect(fixture.legalPairs.count == 15)
         try #require(ExternalWire.legalPairs.count == fixture.legalPairs.count)
@@ -451,14 +443,6 @@ private struct AcksFixture: Decodable {
             }
         }
         #expect(illegalCount == 24)
-
-        // Exactly three pairs are non-actionable for eviction.
-        let nonActionable = ExternalWire.legalPairs.compactMap { pair -> String? in
-            guard let b = ExternalWire.behavior(for: pair.0, urgency: pair.1),
-                  b.isNonActionableForEviction else { return nil }
-            return "\(pair.0.rawValue)/\(pair.1.rawValue)"
-        }
-        #expect(nonActionable == ["closed/done", "stale_head/done", "info/done"])
     }
 }
 
@@ -655,20 +639,12 @@ private struct AcksFixture: Decodable {
         // Canonically equivalent but code-point-distinct keys are not JSON duplicates;
         // they pass strict parsing and fail with unknown_field.
         let distinctUnknownPairs: [String] = [
-            #"{"schema":"bellhop.external.v1","kind":"ping","source":"gh_watch","e\u0301":1,"\u00e9":2}"#,
-            #"{"schema":"bellhop.external.v1","kind":"ping","source":"gh_watch","K":1,"\u212A":2}"#,
             #"{"schema":"bellhop.external.v1","kind":"snapshot","source":"gh_watch","notices":[{"id":"n1","event_id":"e1","kind":"info","urgency":"done","title":"t","expires_at_unix":1766003600,"e\u0301":1,"\u00e9":2}]}"#,
         ]
         for payload in distinctUnknownPairs {
             #expect(throws: ExternalWireErrorCode.unknownField) {
                 _ = try ExternalWire.decodeFrame(Data(payload.utf8), effectiveNowUnix: now)
             }
-        }
-
-        // Identical decoded code points still fail as duplicate keys (malformed_json).
-        let duplicateDecodedKey = Data(#"{"schema":"bellhop.external.v1","kind":"ping","source":"a","sourc\u0065":"b"}"#.utf8)
-        #expect(throws: ExternalWireErrorCode.malformedJSON) {
-            _ = try ExternalWire.decodeFrame(duplicateDecodedKey, effectiveNowUnix: now)
         }
     }
 

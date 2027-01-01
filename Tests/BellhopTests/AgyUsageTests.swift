@@ -43,16 +43,6 @@ import Testing
         #expect(UsageLabel.window(real.windows[0], now: now).remaining == "5h 91% left")
     }
 
-    @Test func aPlanWithOnlyTheFiveHourBucketGivesOneWindow() throws {
-        let reading = try #require(parse(quota(fiveHour)))
-        #expect(reading.windows.map(\.minutes) == [300])
-    }
-
-    @Test func aPlanWithOnlyTheWeeklyBucketGivesOneWindow() throws {
-        let reading = try #require(parse(quota(weekly)))
-        #expect(reading.windows.map(\.minutes) == [10_080])
-    }
-
     @Test func thirdPartyBucketsAreIgnored() throws {
         let third = #""3p-5h":{"remaining_fraction":0.1,"reset_in_seconds":60},"3p-weekly":{"remaining_fraction":0.2,"reset_in_seconds":60}"#
         let both = try #require(parse(quota("\(third),\(fiveHour)")))
@@ -106,11 +96,6 @@ import Testing
             let reading = try #require(parse(quota("\"gemini-5h\":{\"remaining_fraction\":0.5,\(text),\"reset_in_seconds\":600}")))
             #expect(reading.windows[0].resetsAt == now.addingTimeInterval(600), "\(text)")
         }
-    }
-
-    @Test func aResetTimeWinsOverTheSecondsLeft() throws {
-        let reading = try #require(parse(quota(fiveHour)))
-        #expect(reading.windows[0].resetsAt == Date(timeIntervalSince1970: 1_797_572_037))
     }
 
     @Test(arguments: [

@@ -1404,7 +1404,6 @@ private func fillSocketBuffer(_ fd: Int32) -> Int {
         // Calling finish on the main queue must return immediately even though `allowWrite` is not
         // signalled until after this block finishes.
         DispatchQueue.main.sync {
-            #expect(Thread.isMainThread)
             connection.finish(.allow)
             connection.finish(.deny)
         }

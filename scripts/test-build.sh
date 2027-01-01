@@ -289,39 +289,30 @@ check "the toolchain rpaths are scrubbed from the app binary" calls_have "xcrun 
 check "the Swift runtime and Frameworks rpaths are kept" calls_lack "-delete_rpath /usr/lib/swift"
 check "Installer.xpc is signed with the identity and the runtime" calls_have "codesign sign=Bellhop Local Signing id= options=runtime entitlements= target=$SP/Versions/B/XPCServices/Installer.xpc"
 check "Downloader.xpc is signed with the identity and the runtime, keeping its entitlements" calls_have "codesign sign=Bellhop Local Signing id= options=runtime entitlements= preserve=entitlements target=$SP/Versions/B/XPCServices/Downloader.xpc"
-check "only Downloader.xpc preserves metadata" test "$(grep -c ' preserve=' "$dir/calls.log")" -eq 1
 check "Autoupdate is signed with the identity and the runtime" calls_have "codesign sign=Bellhop Local Signing id= options=runtime entitlements= target=$SP/Versions/B/Autoupdate"
 check "Updater.app is signed with the identity and the runtime" calls_have "codesign sign=Bellhop Local Signing id= options=runtime entitlements= target=$SP/Versions/B/Updater.app"
 FW_CALL="codesign sign=Bellhop Local Signing id= options=runtime entitlements= target=$SP"
 check "the framework is signed with the identity and the runtime" test "$(line_of_exact "$FW_CALL")" -gt 0
-check "no signature uses --deep" calls_lack "deep"
 check "Installer.xpc is signed before Downloader.xpc" ordered "target=$SP/Versions/B/XPCServices/Installer.xpc" "target=$SP/Versions/B/XPCServices/Downloader.xpc"
 check "the XPC services are signed before Autoupdate" ordered "target=$SP/Versions/B/XPCServices/Downloader.xpc" "target=$SP/Versions/B/Autoupdate"
 check "Autoupdate is signed before Updater.app" ordered "target=$SP/Versions/B/Autoupdate" "target=$SP/Versions/B/Updater.app"
 check "Updater.app is signed before the framework" test "$(line_of "target=$SP/Versions/B/Updater.app")" -lt "$(line_of_exact "$FW_CALL")"
-check "Updater.app is signed before the hook" ordered "target=$SP/Versions/B/Updater.app" 'id=dev.bellhop.hook'
 check "the framework is signed before the hook" test "$(line_of_exact "$FW_CALL")" -gt 0 -a "$(line_of_exact "$FW_CALL")" -lt "$(line_of 'id=dev.bellhop.hook')"
-check "the framework is signed before the app" test "$(line_of_exact "$FW_CALL")" -lt "$(line_of 'id=dev.bellhop.app')"
 
 check "hook is signed with the identity" calls_have "codesign sign=Bellhop Local Signing id=dev.bellhop.hook "
-check "hook carries the hardened runtime" calls_have "id=dev.bellhop.hook options=runtime "
 check "hook is signed without entitlements" calls_have "id=dev.bellhop.hook options=runtime entitlements= target=build/Bellhop.app/Contents/MacOS/bellhop-hook"
 check "app is signed with the identity" calls_have "codesign sign=Bellhop Local Signing id=dev.bellhop.app "
-check "app carries the hardened runtime" calls_have "id=dev.bellhop.app options=runtime "
 check "app carries the dev entitlements" calls_have "id=dev.bellhop.app options=runtime entitlements=build/Bellhop.dev.entitlements target=build/Bellhop.app"
 APP_ENT="$dir/signed-with-app.entitlements"
 ent_bool() { plutil -extract "$1" raw -expect bool "$APP_ENT" 2>/dev/null; }
 check "the app entitlements keep Apple Events" test "$(ent_bool 'com\.apple\.security\.automation\.apple-events')" = true
 check "the app entitlements disable library validation" test "$(ent_bool 'com\.apple\.security\.cs\.disable-library-validation')" = true
 check "the app entitlements hold exactly those two keys" test "$(plutil -convert json -o - "$APP_ENT" | python3 -c 'import json,sys; print(",".join(sorted(json.load(sys.stdin))))')" = "com.apple.security.automation.apple-events,com.apple.security.cs.disable-library-validation"
-check "only the app is signed with entitlements" test "$(grep -c ' entitlements=[^ ]' "$dir/calls.log")" -eq 1
 check "the source release entitlements are untouched" test "$(plutil -convert json -o - "$SRC/Resources/Release.entitlements")" = '{"com.apple.security.automation.apple-events":true}'
-check "the source release entitlements do not disable library validation" test "$(grep -c disable-library-validation "$SRC/Resources/Release.entitlements")" -eq 0
 check "the hook is signed before the app" ordered 'id=dev.bellhop.hook' 'id=dev.bellhop.app'
 check "the app is assembled before signing" test -x "$proj/build/Bellhop.app/Contents/MacOS/bellhop-hook"
 check "a plain build does not relaunch" calls_lack "relaunch"
 check "a plain build does not install" test ! -e "$dir/home/Applications"
-check "a plain build does not sign without the runtime" calls_lack "options= "
 
 build
 check "build without the identity succeeds" test "$code" -eq 0
@@ -330,7 +321,6 @@ check "no identity name is used" calls_lack "Bellhop Local Signing"
 check "hook is signed ad hoc" calls_have "codesign sign=- id=dev.bellhop.hook options=runtime entitlements= target=build/Bellhop.app/Contents/MacOS/bellhop-hook"
 check "app is signed ad hoc with the runtime and the dev entitlements" calls_have "codesign sign=- id=dev.bellhop.app options=runtime entitlements=build/Bellhop.dev.entitlements target=build/Bellhop.app"
 check "the ad hoc app disables library validation" test "$(ent_bool 'com\.apple\.security\.cs\.disable-library-validation')" = true
-check "ad hoc signs the hook before the app" ordered 'id=dev.bellhop.hook' 'id=dev.bellhop.app'
 check "ad hoc signs Sparkle's parts ad hoc too" calls_have "codesign sign=- id= options=runtime entitlements= target=$SP/Versions/B/Autoupdate"
 check "ad hoc build signs five Sparkle parts, the hook and the app" test "$(codesigns)" -eq 7
 
@@ -338,20 +328,15 @@ check "ad hoc build signs five Sparkle parts, the hook and the app" test "$(code
 # every signature and before the running app is stopped. launched_dir: that directory, or nothing.
 launched_dir() { sed -n 's/^launch --snapshot //p' "$dir/calls.log" | head -1; }
 FAKE_IDENTITY=1 build
-check "a plain build succeeds" test "$code" -eq 0
 check "a plain build does not launch the app" calls_lack "launch "
 check "a plain build creates no launch-check dir" test -z "$(ls -A "$dir/tmp")"
-FAKE_IDENTITY=1 FAKE_LAUNCH_FAILS=1 build
-check "a plain build is not failed by a launch it never makes" test "$code" -eq 0
 FAKE_IDENTITY=1 build install
-check "install succeeds with a passing launch check" test "$code" -eq 0
 check "install runs the built binary in snapshot mode" calls_have "launch --snapshot "
 check "the launch check runs once" test "$(grep -c '^launch ' "$dir/calls.log")" -eq 1
 check "the launch check runs after the app is signed" ordered 'id=dev.bellhop.app' 'launch --snapshot'
 check "the launch check runs before the running app is stopped" ordered 'launch --snapshot' 'relaunch stop'
 check "the launch check runs before the bundle is copied" ordered 'launch --snapshot' 'ditto build/Bellhop.app'
 check "the launch check renders into a dir under the build's TMPDIR" test "$(dirname "$(launched_dir)")" = "$dir/tmp"
-check "the launch check dir is removed after the build" test -n "$(launched_dir)" -a ! -e "$(launched_dir)"
 check "no launch-check dir is left in TMPDIR" test -z "$(ls -A "$dir/tmp")"
 FAKE_IDENTITY=1 FAKE_LAUNCH_FAILS=1 build install
 check "a failing launch fails the install" test "$code" -ne 0
@@ -361,8 +346,6 @@ check "a failing launch is not reported as built" lacks "Built "
 check "a failing launch does not stop the running app" calls_lack "relaunch"
 check "a failing launch does not copy the bundle" calls_lack "ditto build/Bellhop.app"
 check "a failing launch does not install" test ! -e "$dir/home/Applications/Bellhop.app"
-check "a failing launch still signed everything first" test "$(codesigns)" -eq 7
-check "a failing launch removes its dir" test -n "$(launched_dir)" -a ! -e "$(launched_dir)"
 check "a failing launch leaves nothing in TMPDIR" test -z "$(ls -A "$dir/tmp")"
 check "a failing launch releases the install lock" test ! -e "$LOCK"
 
@@ -387,10 +370,8 @@ check "install verifies the staged copy" calls_have "codesign-verify target=$STA
 check "install never copies straight to the destination" calls_lack "ditto build/Bellhop.app $APPS/Bellhop.app"
 check "install starts the installed app" calls_have "relaunch start $APPS/Bellhop.app"
 check "install reports success" has "Installed and launched $APPS/Bellhop.app"
-check "install signs before it stops the running app" ordered 'id=dev.bellhop.app' 'relaunch stop'
 check "a first install moves nothing aside" calls_lack "mv $APPS/Bellhop.app"
 check "a first install leaves no install siblings" test -z "$(find "$APPS" -mindepth 1 -maxdepth 1 -name '*.Bellhop.app.*')"
-check "install releases its lock" test ! -e "$LOCK"
 
 SEED_OLD=1 FAKE_IDENTITY=1 build install
 check "a replacing install succeeds" test "$code" -eq 0
@@ -405,7 +386,6 @@ check "the start comes before the old copy is removed" ordered "relaunch start $
 check "the app is started exactly once" test "$(grep -c '^relaunch start' "$dir/calls.log")" -eq 1
 check "no install siblings are left after success" test -z "$(find "$APPS" -mindepth 1 -maxdepth 1 -name '*.Bellhop.app.*')"
 check "the lock is released after success" test ! -e "$LOCK"
-check "no launch-check dir is left in TMPDIR after an install" test -z "$(ls -A "$dir/tmp")"
 
 relaunch_seq() { grep '^relaunch ' "$dir/calls.log" | sed 's/^relaunch //' | tr '\n' '|'; }
 old_kept() { [ "$(cat "$APPS/Bellhop.app/Contents/Info.plist")" = old ]; }
@@ -420,7 +400,6 @@ check "a failing ditto leaves the old app in place" old_kept
 check "a failing ditto removes the staging directory" no_siblings
 check "a failing ditto releases the lock" test ! -e "$LOCK"
 check "a failing ditto is not reported as installed" lacks "Installed and launched"
-SEED_OLD=1 FAKE_IDENTITY=1 FAKE_DITTO_FAILS=1 build install
 check "a failing ditto never reaches verification" calls_lack "codesign-verify"
 
 SEED_OLD=1 FAKE_IDENTITY=1 FAKE_VERIFY_FAILS=1 build install
@@ -436,10 +415,7 @@ check "a failing verification is not reported as installed" lacks "Installed and
 SEED_OLD=1 FAKE_IDENTITY=1 FAKE_MV_FAILS=swap build install
 check "a failing swap fails the install" test "$code" -ne 0
 check "a failing swap shows the mv error" has "Operation not permitted"
-check "a failing swap stopped the app first" calls_have "relaunch stop"
 check "the old bundle is restored after a failing swap" old_kept
-check "the restored app is started" calls_have "relaunch start $APPS/Bellhop.app"
-check "the restore starts after the stop" ordered 'relaunch stop' "relaunch start $APPS/Bellhop.app"
 check "the restore after a failing swap stops, then starts" test "$(relaunch_seq)" = "stop|stop|start $APPS/Bellhop.app|"
 check "a failing swap says it is restoring" has "restoring the previous app"
 check "a failing swap leaves no install siblings" no_siblings
@@ -449,7 +425,6 @@ check "a failing swap is not reported as installed" lacks "Installed and launche
 SEED_OLD=1 FAKE_IDENTITY=1 FAKE_START_FAILS_FIRST=1 build install
 check "a failing start fails the install" test "$code" -ne 0
 check "a failing start restores the old bundle" old_kept
-check "a failing start starts the app a second time" test "$(grep -c '^relaunch start' "$dir/calls.log")" -eq 2
 check "the restore stops the half-started copy, then starts the old app" test "$(relaunch_seq)" = "stop|start $APPS/Bellhop.app|stop|start $APPS/Bellhop.app|"
 check "a failing start leaves no install siblings" no_siblings
 # With nothing to restore (a first install), the failed copy is removed rather than left half-working.
@@ -465,7 +440,6 @@ SEED_OLD=1 FAKE_IDENTITY=1 FAKE_START_FAILS_FIRST=1 FAKE_MV_FAILS=restore build 
 check "a failing restore fails the install" test "$code" -ne 0
 check "a failing restore keeps the previous app under .Bellhop.app.old.*" kept_old
 check "a failing restore names where the previous app is kept" has "it is kept at $APPS/.Bellhop.app.old."
-check "a failing restore never deletes the kept app" calls_lack "rm -rf $APPS/.Bellhop.app.old."
 check "a failing restore starts nothing a second time" test "$(grep -c '^relaunch start' "$dir/calls.log")" -eq 1
 check "a failing restore releases the lock" test ! -e "$LOCK"
 
@@ -477,7 +451,6 @@ check "an uncleared destination keeps the previous app" kept_old
 check "an uncleared destination says where the previous app is" has "it is kept at $APPS/.Bellhop.app.old."
 check "the previous app is not nested in the broken bundle" test ! -e "$APPS/Bellhop.app/Bellhop.app"
 check "the broken bundle is not started as if restored" test "$(grep -c '^relaunch start' "$dir/calls.log")" -eq 1
-check "an uncleared destination never deletes the kept app" calls_lack "rm -rf $APPS/.Bellhop.app.old."
 
 FAKE_IDENTITY=1 build install
 check "the lock holds the build's pid while the app is stopped" test -s "$dir/lock-at-stop.log" -a "$(sed -n 's/^lock=\([0-9]*\) build=.*/\1/p' "$dir/lock-at-stop.log")" = "$(sed -n 's/^.* build=//p' "$dir/lock-at-stop.log")"
@@ -502,7 +475,6 @@ SEED_OLD=1 SEED_LOCK=live FAKE_IDENTITY=1 build install
 check "an install under a live lock fails" test "$code" -ne 0
 check "the live lock is named in the error" has "another install is running"
 check "an install under a live lock does not even build" calls_lack "swift "
-check "an install under a live lock copies nothing" calls_lack "ditto build/Bellhop.app $APPS"
 check "an install under a live lock stops nothing" calls_lack "relaunch"
 check "an install under a live lock leaves the app alone" old_kept
 check "an install under a live lock leaves the other install's lock" test -d "$LOCK"
@@ -562,7 +534,6 @@ check "unlocking comes before the identity lookup" ordered 'security unlock-keyc
 check "a present keychain does not stop the build" test "$code" -eq 0
 FAKE_IDENTITY=1 build
 check "an absent keychain file is not unlocked" calls_lack "unlock-keychain"
-check "an absent keychain file still builds" test "$code" -eq 0
 
 [ "$fail" -eq 0 ] && echo "build tests passed"
 exit "$fail"

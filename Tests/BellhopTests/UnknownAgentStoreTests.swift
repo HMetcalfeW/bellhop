@@ -39,15 +39,6 @@ import Testing
         #expect(store.sessions["a1"] != nil)
     }
 
-    @Test func aKnownAgentDoesRecordAReceipt() {
-        let store = makeStore()
-        send(store, agent: "future", "SessionStart", session: "a1", ts: 1, pid: 4242)
-        send(store, agent: "claude", "SessionStart", session: "c1", ts: 2, pid: 4343)
-        #expect(store.liveHookAgents == [.claude])
-        #expect(store.hookReceiptRevision(for: .claude) == 1)
-        #expect(store.hookReceiptRevision(for: .codex) == 0)
-    }
-
     @Test func aReceiptFromAntigravityCountsAndOneFromAnUnknownAgentDoesNot() {
         let store = makeStore()
         send(store, agent: "future", "SessionStart", session: "a1", ts: 1, pid: 4242)

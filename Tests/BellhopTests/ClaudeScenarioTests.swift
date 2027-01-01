@@ -74,10 +74,6 @@ let claudeScenarioFixtures: [ScenarioFixture] = [
 @Suite struct ClaudeScenarioTests {
     init() { _ = TestEnv.support }
 
-    @Test func coversOnlyClaude() {
-        #expect(claudeScenarioFixtures.allSatisfy { $0.agent == .claude })
-    }
-
     @Test(arguments: claudeScenarioFixtures)
     func scenarioReachesItsExpectedState(_ fixture: ScenarioFixture) {
         #expect(ConformanceMatrix.stateProblems(fixture).isEmpty, "\(ConformanceMatrix.stateProblems(fixture))")

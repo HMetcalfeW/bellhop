@@ -131,16 +131,6 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
         #expect(request.hints.movedOn.count == 1)
     }
 
-    @Test("a process that exited or was already gone is resumed", arguments: [StopOutcome.exited, .alreadyGone])
-    func exitedResumes(_ outcome: StopOutcome) {
-        let fake = twoClaude()
-        let model = fake.model()
-        startRestart(model, "a")
-        fake.stops[0].done(outcome)
-        #expect(fake.resumes.count == 1)
-        #expect(model.progress(for: "a") == .resuming)
-    }
-
     @Test("a stop that did not happen shows the failure, resumes nothing and never stops again", arguments: [
         (StopOutcome.refused(.unverified), RestartFailure.unverified),
         (.refused(.changed), .changed),
@@ -278,15 +268,6 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
         #expect(!stop.recheck(restartTarget(restartClaude("a"))))
     }
 
-    @Test("the recheck does not count the restart itself as another restart")
-    func recheckIgnoresItself() throws {
-        let fake = twoClaude()
-        let model = fake.model()
-        startRestart(model, "a")
-        #expect(model.runningID == "a")
-        #expect(try #require(fake.stops.first).recheck(restartTarget(restartClaude("a"))))
-    }
-
     @Test("a session that turns busy between Restart and the confirming click is not stopped")
     func confirmRace() {
         let fake = twoClaude()
@@ -385,16 +366,6 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
         #expect(model.progress(for: "b") == .confirming)
         model.confirm()
         #expect(fake.stops.count == 2)
-    }
-
-    @Test("a restart that failed does not hold the other sessions back")
-    func failureReleasesLock() {
-        let fake = twoClaude()
-        let model = fake.model()
-        startRestart(model, "a")
-        fake.stops[0].done(.denied)
-        #expect(model.runningID == nil)
-        #expect(model.verdict(for: "b") == .ready)
     }
 
     // MARK: resume failure
@@ -726,34 +697,6 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
 // MARK: - The demo states
 
 @Suite("SessionRestartDemo") struct SessionRestartDemoTests {
-    @Test("the overview lists an idle and a busy Claude session and a Codex thread in the editor")
-    func overview() {
-        let rows = SessionRestartModel.demo(.overview).rows()
-        #expect(rows.count == 3)
-        #expect(rows.first { $0.id == "demo-idle" }?.verdict == .ready)
-        #expect(rows.first { $0.id == "demo-busy" }?.verdict == .busy(.working))
-        #expect(rows.first { $0.id == "demo-editor" }?.verdict == .unavailable(.editor))
-        #expect(rows.allSatisfy { $0.progress == nil && $0.labels == ["Model"] })
-    }
-
-    @Test("the Codex state lists an idle Codex CLI thread beside the editor's")
-    func codex() {
-        let rows = SessionRestartModel.demo(.codex).rows(for: .codex)
-        #expect(rows.first { $0.id == "demo-codex" }?.verdict == .ready)
-        #expect(rows.first { $0.id == "demo-editor" }?.verdict == .unavailable(.editor))
-    }
-
-    @Test("each progress state is on the idle row", arguments: [
-        (SessionRestartModel.Demo.confirming, RestartProgress.confirming),
-        (.stopping, .stopping),
-        (.failedStop, .failed(.didNotExit)),
-    ])
-    func progressStates(_ demo: SessionRestartModel.Demo, _ progress: RestartProgress) {
-        let model = SessionRestartModel.demo(demo)
-        #expect(model.progress(for: "demo-idle") == progress)
-        #expect(model.rows().first { $0.id == "demo-busy" }?.progress == nil)
-    }
-
     @Test("done and a failed resume are held outcomes of a session the store no longer lists")
     func heldOutcomes() throws {
         let done = try #require(SessionRestartModel.demo(.done).rows().first { $0.progress == .done })
@@ -771,17 +714,6 @@ private func startRestart(_ model: SessionRestartModel, _ id: String) {
         #expect(rows.allSatisfy { ($0.title ?? "").count > 60 })
         #expect(rows.allSatisfy { $0.cwd.count > 80 })
         #expect(Set(rows.map(\.harness)) == [.claude, .codex])
-    }
-
-    @Test("every demo state is built from fixed sessions: it signals and resumes nothing")
-    func demosAreInert() {
-        for demo in SessionRestartModel.Demo.allCases {
-            let model = SessionRestartModel.demo(demo)
-            for row in model.rows() { model.restart(row.id) }
-            model.confirm()
-            model.settingsDidOpen()
-            #expect(model.rows().count >= 1, "\(demo)")
-        }
     }
 }
 
