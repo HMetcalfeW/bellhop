@@ -35,6 +35,8 @@
 #
 # Test seams (scripts/test-gate.sh only): BELLHOP_GATE_SWIFT, BELLHOP_GATE_TEST and BELLHOP_GATE_GH.
 set -euo pipefail
+# With stderr closed, a file opened later would become it, and it could not be copied for a step.
+[ -e /dev/fd/2 ] || exec 2>/dev/null
 
 slot_command="scripts/gate.sh${*:+ $*}"
 usage() { echo "Usage: scripts/gate.sh [--out NEW_DIR] [--runs N] [--post-status]   (NEW_DIR must not exist yet, or be empty)" >&2; exit 2; }
@@ -171,8 +173,6 @@ take_slot() {
 # leaves SIGINT in the step as the gate got it, where a plain background job would ignore it, and gives the step
 # a process group of its own, which no Ctrl-C reaches: the gate passes every signal on as TERM.
 step_pid="" step_group="" step_signal=0 listed=""
-# The gate's own stderr: while a step runs, fd 2 is the step's log.
-exec 3>&2
 # Sets `listed`, a "PID START" line for each process to stop: the step's group, the children of ROOT, those
 # listed before that still have the same start time (a pid can be reused), and every child of any of these.
 # Never pid 0 or 1 or one in the gate's group. Fails, leaving `listed` as it was, when ps gives nothing.
@@ -199,14 +199,20 @@ list_step() { # [ROOT]
 }
 # One line, after about a second of tries, so that a stop that has to wait does not look dead.
 note_wait() { # PID... (none: only the step's group is left)
-  local names what="process group $step_group"
+  local pid alive="" names what="process group $step_group"
   tries=$((tries + 1))
-  [ "$tries" -eq 10 ] || return 0
-  if [ $# -gt 0 ]; then
-    names="$(ps -o pid=,ucomm= -p "$(IFS=,; echo "$*")" 2>/dev/null \
+  [ "$tries" -ge 10 ] && [ "$noted" -eq 0 ] || return 0
+  if [ $# -eq 0 ]; then
+    kill -0 -- "-$step_group" 2>/dev/null || return 0
+  else
+    # What has just ended is not waited for.
+    for pid in "$@"; do ! kill -0 "$pid" 2>/dev/null || alive="$alive${alive:+,}$pid"; done
+    [ -n "$alive" ] || return 0
+    names="$(ps -o pid=,ucomm= -p "$alive" 2>/dev/null \
       | awk '{ pid = $1; sub(/^ *[0-9]+ +/, ""); sub(/ +$/, ""); printf "%s%s (%s)", sep, pid, $0; sep = ", " }')" || names=""
-    what="${names:-$*}"
+    what="${names:-$alive}"
   fi
+  noted=1
   # In a subshell: Ctrl-C can end the reader of stderr first, and the SIGPIPE must not end the gate, nor a
   # failed write leave anything buffered in this shell.
   (echo "gate.sh: still waiting for $what to end; any build slot stays held until then" >&3) 2>/dev/null || true
@@ -215,7 +221,7 @@ note_wait() { # PID... (none: only the step's group is left)
 # listed while their parents live, and signalled only once the step has ended: a step that cleans up on TERM
 # needs its children until then.
 stop_step() { # STATUS
-  local pid pids more unread=0 tries=0
+  local pid pids more unread=0 tries=0 noted=0
   trap '' HUP INT TERM
   listed=""
   list_step "$step_pid" || true
@@ -251,6 +257,8 @@ stop_step() { # STATUS
   done
   exit "$1"
 }
+# Called with fd 3 as the gate's own stderr, for note_wait, because fd 2 is the step's log. Nothing that outlives
+# the step may have it: a daemon that git starts, say, would keep the caller's stderr open.
 run_step() { # COMMAND...: returns the command's exit status
   local self job status=0
   step_signal=0
@@ -319,7 +327,7 @@ fail_gate() { # STEP [STATUS]
 
 echo "== release build (fresh build path)"
 rc=0
-run_step "$swift_cmd" build -c release --build-path "$out/release-build" ${swiftpm[@]+"${swiftpm[@]}"} >"$out/release.log" 2>&1 || rc=$?
+run_step "$swift_cmd" build -c release --build-path "$out/release-build" ${swiftpm[@]+"${swiftpm[@]}"} 3>&2 >"$out/release.log" 2>&1 || rc=$?
 if [ "$rc" -ne 0 ]; then
   tail -n 30 "$out/release.log"; echo "FAIL release build"; fail_gate "release build failed" "$rc"
 fi
@@ -341,7 +349,7 @@ for ((run = 1; run <= runs; run++)); do
       -u BELLHOP_TEST_MOUNT -u BELLHOP_TEST_DETACH -u BELLHOP_TEST_RM -u BELLHOP_TEST_BLOCKING_LIST \
       -u BELLHOP_BUILD_SLOTS_DIR -u BELLHOP_BUILD_SLOTS_REPORT_SECONDS -u BELLHOP_BUILD_SLOTS_NO_KQUEUE \
       BELLHOP_TEST_HOMES_PROVIDED=1 HOME="$home" CFFIXED_USER_HOME="$home" BELLHOP_HOME="$home/bellhop" CODEX_HOME="$home/codex" \
-      "$test_cmd" >"$out/test-$run.log" 2>&1 || rc=$?
+      "$test_cmd" 3>&2 >"$out/test-$run.log" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
     tail -n 40 "$out/test-$run.log"; echo "FAIL $test_cmd run $run (log: $out/test-$run.log)"; fail_gate "tests failed (run $run of $runs)" "$rc"
   fi
@@ -373,7 +381,7 @@ fi
 shots="$out/snapshots"
 # Only ever `--snapshot DIR`: any other launch starts a second live island.
 rc=0
-run_step "$bin/Bellhop" --snapshot "$shots" >"$out/snapshots.log" 2>&1 || rc=$?
+run_step "$bin/Bellhop" --snapshot "$shots" 3>&2 >"$out/snapshots.log" 2>&1 || rc=$?
 if [ "$rc" -ne 0 ]; then
   tail -n 20 "$out/snapshots.log"; echo "FAIL snapshot render (log: $out/snapshots.log)"; fail_gate "snapshot render failed" "$rc"
 fi

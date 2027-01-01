@@ -164,6 +164,7 @@ STUB
 # the bystander in the first listing as a child of the step: with its real start time (same, then-fails,
 # then-empty, where later listings fail or print nothing), or with another one (reused), as if the pid had
 # passed to a new process since. regrouped: the listings after the first show the bystander in the step's group.
+# ghost: the first twelve listings have a child of the step that has already ended: no process can have its pid.
 cat > "$fakes/listing/ps" <<'STUB'
 #!/bin/bash
 case "$*" in *lstart=*) ;; *) exec /bin/ps "$@" ;; esac
@@ -180,6 +181,9 @@ case "$FAKE_PS" in
                $1 == other { $3 = step }
                { print }'
              exit 0 ;;
+  ghost) /bin/ps "$@"
+         [ "$n" -gt 12 ] || echo "99999 $(cat "$FAKE_DIR/step.pid") 99999 Thu Jan  1 00:00:00 2026"
+         exit 0 ;;
 esac
 if [ "$n" -gt 1 ]; then
   case "$FAKE_PS" in then-fails) exit 1 ;; then-empty) exit 0 ;; *) exec /bin/ps "$@" ;; esac
@@ -247,6 +251,7 @@ STUB
 # working directory. The FAKE_GH_*_FAILS variables make it fail.
 cat > "$fakes/gh" <<'STUB'
 #!/bin/bash
+if { true >&3; } 2>/dev/null; then : > "$FAKE_DIR/fd3-gh"; fi
 echo "[HOME=$HOME GH_TOKEN=${GH_TOKEN:+set}] $*" >> "$FAKE_DIR/gh.log"
 [ "$PWD" -ef "$FAKE_GH_CWD" ] || { echo "fake gh: called from $PWD, not from the checkout under test" >&2; exit 96; }
 if [ "$*" = "repo view --json nameWithOwner --jq .nameWithOwner" ]; then
@@ -308,6 +313,7 @@ done
 # Calls are logged in git-status.log and git-rev-parse.log.
 cat > "$fakes/gitshim/git" <<'STUB'
 #!/bin/bash
+if { true >&3; } 2>/dev/null; then : > "$FAKE_DIR/fd3-git"; fi
 case "${1:-}" in
   status) kind=status; from="${FAKE_GIT_STATUS_FAILS_FROM:-1}" ;;
   rev-parse) kind=rev-parse; from="${FAKE_GIT_REVPARSE_FAILS_FROM:-99999}" ;;
@@ -1008,6 +1014,15 @@ wait_checks() {
   check "$what exits 143" test "$code" -eq 143
   check "$what says nothing about waiting" test "$(said_lines)" -eq 0
 
+  what="$t a stop where the last process listed has just ended"
+  FAKE_PS=ghost FAKE_PATH_PREFIX="$fakes/listing" FAKE_HANG_TREE=ends start_step build
+  kill -TERM "$gate_pid"
+  until_true gone "$gate_pid" || true
+  finish_step
+  check "$what exits 143" test "$code" -eq 143
+  check "$what had time for the line" test "$(lines_in listings.log)" -gt 12
+  check "$what does not name it" test "$(said_lines)" -eq 0
+
   what="$t a step's group that has emptied"
   FAKE_PS=regrouped BASH_ENV="$fakes/reused-group" FAKE_PATH_PREFIX="$fakes/listing" FAKE_HANG_TREE=own start_step build
   start_bystander bystander
@@ -1041,6 +1056,19 @@ wait_checks() {
   check "$what is named by its number" grep -q "still waiting for process group $(cat "$dir/step.pid") to end;" "$dir/bg.log"
   finish_step
   check "$what: the gate exits 143" test "$code" -eq 143
+}
+# The copy of stderr that a step's stop writes to must reach nothing else, and need no open stderr.
+stderr_checks() {
+  local t="[$interp]"
+  rm -f "$dir"/fd3-*
+  FAKE_PATH_PREFIX="$fakes/gitshim" FAKE_GIT_STATUS_FAILS_FROM=99 run --post-status
+  check "$t a run through the fake git and gh passes" test "$code" -eq 0 -a -s "$dir/gh.log" -a -s "$dir/git-status.log"
+  check "$t git gets no copy of the gate's stderr" test ! -e "$dir/fd3-git"
+  check "$t gh gets no copy of the gate's stderr" test ! -e "$dir/fd3-gh"
+  fresh
+  code=0
+  out="$(gate --post-status 2>&-)" || code=$?
+  check "$t the gate passes with its stderr closed" test "$code" -eq 0
 }
 # A caller may start the gate with SIGINT ignored, as a shell does for a background job.
 ignored_int_checks() {
@@ -1309,6 +1337,7 @@ regression_checks() {
   signal_checks
   tree_checks
   wait_checks
+  stderr_checks
   ignored_int_checks
 }
 interps=(bash)
