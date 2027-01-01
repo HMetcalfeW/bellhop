@@ -425,6 +425,9 @@ done
 break_git "$dir/proj" merge-tree
 check "a failing git merge-tree fails the list" test "$code" -ne 0
 check "a failing git merge-tree marks no row landed" lacks " landed"
+break_git "$dir/proj" 'rev-parse --verify --quiet origin/main^{tree}'
+check "an unreadable origin/main tree fails the list" test "$code" -ne 0
+check "an unreadable origin/main tree marks no row landed" lacks " landed"
 
 # BASH_ENV puts a pwd in the script's shell that fails, or says nothing, inside the target.
 printf 'pwd() { case "$PWD" in "%s") return "$PWD_STATUS" ;; esac; builtin pwd "$@"; }\n' "$target" >"$dir/pwd-env.sh"
@@ -432,6 +435,8 @@ for status in 1 0; do
   PWD_STATUS="$status" BASH_ENV="$dir/pwd-env.sh" wt_lsof list
   check "a pwd that returns $status with no path fails the list" test "$code" -ne 0
   check "a pwd that returns $status names the worktree" has "Could not resolve path: $target"
+  check "a pwd that returns $status still gives the worktree a row" \
+    grep -qxF "$(printf '%-60s %s %-32s%s' "$target" "" "(detached)" " lsof-err")" <<<"$out"
   check "a pwd that returns $status shows no other checkout's data" target_row_lacks "$main_sha" " main " dirty
   check "a pwd that returns $status still lists the other rows" other_rows_listed
 done
@@ -446,6 +451,13 @@ check "a broken worktree gets a bare row" \
   grep -qxF "$(printf '%-60s %s %-32s%s' "$wts/act-three" "" "(detached)" "")" <<<"$out"
 check "a broken worktree inside a checkout does not show that checkout's data" \
   grep -qxF "$(printf '%-60s %s %-32s%s' "$dir/proj/nested" "" "(detached)" "")" <<<"$out"
+mkdir "$dir/proj/nested/.git"
+git init -q "$wts/act-three"
+wt_lsof list
+check "an empty .git folder does not show the outer checkout's data" \
+  grep -qxF "$(printf '%-60s %s %-32s%s' "$dir/proj/nested" "" "(detached)" "")" <<<"$out"
+check "a clone in a worktree's place is not shown as that worktree" \
+  grep -qxF "$(printf '%-60s %s %-32s%s' "$wts/act-three" "" "(detached)" "")" <<<"$out"
 rm -rf "$dir/proj/nested" "$wts/act-three"
 git -C "$dir/proj" worktree prune
 
@@ -481,32 +493,37 @@ done
 
 # bash 3.2 keeps here-strings in files, in a system folder whatever TMPDIR says. The sandbox refuses those files.
 no_heredocs='(version 1)(allow default)(deny file-write* (regex #"/sh-thd-[0-9]+$"))'
-no_tmp() { # ARGS...: worktree.sh under /bin/bash with no temporary files to be had.
-  code=0
-  out="$(cd "$dir/proj" && TMPDIR="$dir/ro-tmp" sandbox-exec -p "$no_heredocs" /bin/bash "$SCRIPT" "$@" 2>&1)" ||
-    code=$?
-}
-mkdir "$dir/ro-tmp"
-chmod 555 "$dir/ro-tmp"
-out="$(sandbox-exec -p "$no_heredocs" /bin/bash -c 'cat <<<x' 2>&1)" || true
-check "the sandbox breaks a bash 3.2 here-string" has "cannot create temp file"
-(cd "$wts/mute" && exec sleep 120) &
-mute_pid=$!
-bg_pids+=("$mute_pid")
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-  grep -qx "n$wts/mute" <<<"$(lsof -nP -d cwd -Fn 2>/dev/null)" && break
-  sleep 0.2
-done
-no_tmp clean mute --apply
-check "with no temporary files, a live process makes clean refuse" has "A process is running in $wts/mute"
-check "with no temporary files, the busy tree is kept" exists "$wts/mute"
-no_tmp list
-check "with no temporary files, list marks the busy tree ACTIVE" \
-  bash -c 'grep -E "/mute .*ACTIVE" <<<"$1" >/dev/null' _ "$out"
-kill "$mute_pid" 2>/dev/null || true
-wait "$mute_pid" 2>/dev/null || true
-no_tmp clean mute --apply
-check "with no temporary files, an idle worktree is still removed" test "$code" -eq 0 -a ! -e "$wts/mute"
+# A sandbox cannot start another one, so these cases are skipped inside one, but never on the hosted runner.
+if [ "${GITHUB_ACTIONS:-}" != true ] && ! sandbox-exec -p "$no_heredocs" /usr/bin/true 2>/dev/null; then
+  echo "SKIP the cases with no temporary files: sandbox-exec is refused here"
+else
+  no_tmp() { # ARGS...: worktree.sh under /bin/bash with no temporary files to be had.
+    code=0
+    out="$(cd "$dir/proj" && TMPDIR="$dir/ro-tmp" sandbox-exec -p "$no_heredocs" /bin/bash "$SCRIPT" "$@" 2>&1)" ||
+      code=$?
+  }
+  mkdir "$dir/ro-tmp"
+  chmod 555 "$dir/ro-tmp"
+  out="$(sandbox-exec -p "$no_heredocs" /bin/bash -c 'cat <<<x' 2>&1)" || true
+  check "the sandbox breaks a bash 3.2 here-string" has "cannot create temp file"
+  (cd "$wts/mute" && exec sleep 120) &
+  mute_pid=$!
+  bg_pids+=("$mute_pid")
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    grep -qx "n$wts/mute" <<<"$(lsof -nP -d cwd -Fn 2>/dev/null)" && break
+    sleep 0.2
+  done
+  no_tmp clean mute --apply
+  check "with no temporary files, a live process makes clean refuse" has "A process is running in $wts/mute"
+  check "with no temporary files, the busy tree is kept" exists "$wts/mute"
+  no_tmp list
+  check "with no temporary files, list marks the busy tree ACTIVE" \
+    bash -c 'grep -E "/mute .*ACTIVE" <<<"$1" >/dev/null' _ "$out"
+  kill "$mute_pid" 2>/dev/null || true
+  wait "$mute_pid" 2>/dev/null || true
+  no_tmp clean mute --apply
+  check "with no temporary files, an idle worktree is still removed" test "$code" -eq 0 -a ! -e "$wts/mute"
+fi
 
 wt bogus
 check "an unknown subcommand is a usage error" test "$code" -eq 2

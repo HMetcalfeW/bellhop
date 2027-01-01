@@ -130,7 +130,12 @@ cmd_list() {
     while IFS= read -r path; do
       phys="$(canonical_path "$path")" || phys=""
       # git -C "" would read the current directory.
-      if [ -z "$phys" ]; then echo "Could not resolve path: $path" >&2; failed=1; continue; fi
+      if [ -z "$phys" ]; then
+        printf '%-60s %s %-32s%s\n' "$path" "" "(detached)" " lsof-err"
+        echo "Could not resolve path: $path" >&2
+        failed=1
+        continue
+      fi
       [ "$phys" = "$main" ] && continue
       if [ ! -d "$path" ]; then printf '%-60s prunable\n' "$path"; continue; fi
       flags="" sha="" branch="(detached)" ok=1
@@ -141,8 +146,9 @@ cmd_list() {
         1) ;;
         *) flags=" lsof-err" ;;
       esac
-      # Without its .git a worktree gets a bare row: git would answer for any checkout that holds the folder.
-      if [ -e "$phys/.git" ]; then
+      # Without its .git file a worktree gets a bare row: git would answer for a clone put there, or for any
+      # checkout that holds the folder.
+      if [ -f "$phys/.git" ]; then
         changes="$(git -C "$phys" status --porcelain)" || ok=0
         [ -z "$changes" ] || flags=" dirty$flags"
         landed_rc=0
