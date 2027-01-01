@@ -6,6 +6,10 @@
 #
 #   scripts/gate.sh [--out NEW_DIR] [--runs N] [--post-status]     N is 1 to 999, default 1
 #
+# It first queues for one of two build slots shared by every session on the machine (scripts/build-slot.py),
+# and holds it until it exits; the test runs do not queue again. BELLHOP_BUILD_SLOTS=off skips the queue, as
+# does GITHUB_ACTIONS=true.
+#
 # NEW_DIR (default a new temp dir) keeps the logs, renders and build. It must be new or empty: SwiftPM warns
 # only when it compiles a file, so a cached build would hide warnings. In a sandbox, set
 # BELLHOP_SWIFTPM_FLAGS=--disable-sandbox.
@@ -24,6 +28,7 @@
 # Test seams (scripts/test-gate.sh only): BELLHOP_GATE_SWIFT, BELLHOP_GATE_TEST and BELLHOP_GATE_GH.
 set -euo pipefail
 
+slot_command="scripts/gate.sh${*:+ $*}"
 usage() { echo "Usage: scripts/gate.sh [--out NEW_DIR] [--runs N] [--post-status]   (NEW_DIR must not exist yet, or be empty)" >&2; exit 2; }
 abs() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 out="" runs=1 post_status=0
@@ -157,6 +162,27 @@ fail_gate() { # STEP [STATUS]
   exit 1
 }
 
+# The wait is in the background because bash holds a trap back while a foreground command runs. It is ended
+# with TERM, since a background job of a script ignores SIGINT.
+slot_take="" slot_signal=0
+stop_slot_wait() { # STATUS
+  kill -TERM "$slot_take" 2>/dev/null || true
+  wait "$slot_take" 2>/dev/null || true
+  exit "$1"
+}
+trap 'slot_signal=129' HUP
+trap 'slot_signal=130' INT
+trap 'slot_signal=143' TERM
+python3 -I scripts/build-slot.py take --for $$ --command "$slot_command" >"$out/build-slot.pid" &
+slot_take=$!
+trap 'stop_slot_wait 129' HUP
+trap 'stop_slot_wait 130' INT
+trap 'stop_slot_wait 143' TERM
+[ "$slot_signal" -eq 0 ] || stop_slot_wait "$slot_signal"
+wait "$slot_take" || echo "build slots: not queueing, scripts/build-slot.py failed" >&2
+trap - HUP INT TERM
+export BELLHOP_BUILD_SLOT_HELD=1
+
 echo "== release build (fresh build path)"
 rc=0
 "$swift_cmd" build -c release --build-path "$out/release-build" ${swiftpm[@]+"${swiftpm[@]}"} >"$out/release.log" 2>&1 || rc=$?
@@ -178,7 +204,9 @@ for ((run = 1; run <= runs; run++)); do
   # -u: a floor or seam inherited from the caller must not weaken the gate's test run.
   rc=0
   env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_SWIFT -u BELLHOP_TEST_STAGE_DIR \
-      -u BELLHOP_TEST_MOUNT -u BELLHOP_TEST_DETACH -u BELLHOP_TEST_RM -u BELLHOP_TEST_BLOCKING_LIST BELLHOP_TEST_HOMES_PROVIDED=1 HOME="$home" CFFIXED_USER_HOME="$home" BELLHOP_HOME="$home/bellhop" CODEX_HOME="$home/codex" \
+      -u BELLHOP_TEST_MOUNT -u BELLHOP_TEST_DETACH -u BELLHOP_TEST_RM -u BELLHOP_TEST_BLOCKING_LIST \
+      -u BELLHOP_BUILD_SLOTS_DIR -u BELLHOP_BUILD_SLOTS_REPORT_SECONDS -u BELLHOP_BUILD_SLOTS_NO_KQUEUE \
+      BELLHOP_TEST_HOMES_PROVIDED=1 HOME="$home" CFFIXED_USER_HOME="$home" BELLHOP_HOME="$home/bellhop" CODEX_HOME="$home/codex" \
       "$test_cmd" >"$out/test-$run.log" 2>&1 || rc=$?
   if [ "$rc" -ne 0 ]; then
     tail -n 40 "$out/test-$run.log"; echo "FAIL $test_cmd run $run (log: $out/test-$run.log)"; fail_gate "tests failed (run $run of $runs)" "$rc"

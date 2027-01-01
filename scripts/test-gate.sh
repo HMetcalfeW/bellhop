@@ -7,7 +7,9 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 # Runs nested inside test.sh and gate.sh, which export these; gate.sh reads some of them.
 unset BELLHOP_TEST_REAL_HOME BELLHOP_TEST_HOMES_PROVIDED BELLHOP_TEST_MIN_TESTS BELLHOP_TEST_SWIFT \
       BELLHOP_TEST_STAGE_DIR BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM BELLHOP_TEST_BLOCKING_LIST \
-      BELLHOP_SWIFTPM_FLAGS BELLHOP_GATE_SWIFT BELLHOP_GATE_TEST BELLHOP_GATE_GH
+      BELLHOP_SWIFTPM_FLAGS BELLHOP_GATE_SWIFT BELLHOP_GATE_TEST BELLHOP_GATE_GH \
+      BELLHOP_BUILD_SLOT_HELD BELLHOP_BUILD_SLOTS BELLHOP_BUILD_SLOTS_REPORT_SECONDS BELLHOP_BUILD_SLOTS_NO_KQUEUE \
+      GITHUB_ACTIONS
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/gate.sh"
 real_git="$(command -v git)"
@@ -18,6 +20,24 @@ trap 'rm -rf "$dir"' EXIT
 dir="$(cd "$dir" && pwd)"  # same spelling as gate.sh prints (TMPDIR may end in a slash)
 fakes="$dir/fakes"
 mkdir -p "$fakes/bin" "$fakes/shim" "$fakes/gitshim"
+# Every gate.sh run here queues in this directory, never for the slots real runs share.
+export BELLHOP_BUILD_SLOTS_DIR="$dir/slots"
+# Prints how many slots are held.
+cat > "$fakes/held.py" <<'STUB'
+import fcntl, os, sys
+held = 0
+for name in ("slot-1", "slot-2"):
+    try:
+        fd = os.open(os.path.join(sys.argv[1], name), os.O_RDWR)
+    except OSError:
+        continue
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        held += 1
+    os.close(fd)
+print(held)
+STUB
 
 # Fake Bellhop: renders FAKE_SHOTS (space separated names) into the --snapshot dir, or fails. It exits
 # FAKE_RENDER_EXIT when that is set, and exits 0 without making the directory when FAKE_RENDER_NO_DIR is.
@@ -36,6 +56,7 @@ STUB
 cat > "$fakes/swift" <<'STUB'
 #!/bin/bash
 echo "$*" >> "$FAKE_DIR/swift.log"
+[ -z "${FAKE_SLOT_PROBE:-}" ] || echo "build $(python3 -I "$FAKE_DIR/fakes/held.py" "$FAKE_DIR/slots")" >> "$FAKE_DIR/slot.log"
 case " $* " in
   *" --show-bin-path "*) [ -z "${FAKE_BINPATH_EXIT:-}" ] || exit "$FAKE_BINPATH_EXIT"
                          [ -z "${FAKE_BINPATH_FAILS:-}" ] || { echo "error: no manifest" >&2; exit 1; }
@@ -55,6 +76,8 @@ STUB
 cat > "$fakes/test.sh" <<'STUB'
 #!/bin/bash
 echo "HOME=$HOME BELLHOP_HOME=$BELLHOP_HOME CODEX_HOME=$CODEX_HOME CFFIXED_USER_HOME=$CFFIXED_USER_HOME PROVIDED=${BELLHOP_TEST_HOMES_PROVIDED:-} MIN=${BELLHOP_TEST_MIN_TESTS:-} SEAMS=${BELLHOP_TEST_SWIFT:-}${BELLHOP_TEST_STAGE_DIR:-}${BELLHOP_TEST_BLOCKING_LIST:-}" >> "$FAKE_DIR/test.log"
+echo "marker=${BELLHOP_BUILD_SLOT_HELD:-} slotseams=${BELLHOP_BUILD_SLOTS_DIR:-}${BELLHOP_BUILD_SLOTS_REPORT_SECONDS:-}${BELLHOP_BUILD_SLOTS_NO_KQUEUE:-}" >> "$FAKE_DIR/marker.log"
+[ -z "${FAKE_SLOT_PROBE:-}" ] || echo "test $(python3 -I "$FAKE_DIR/fakes/held.py" "$FAKE_DIR/slots")" >> "$FAKE_DIR/slot.log"
 [ -z "${FAKE_TEST_COMMIT_IN:-}" ] || git -C "$FAKE_TEST_COMMIT_IN" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m moved
 if [ -n "${FAKE_TEST_LEAVE_FILE_IN:-}" ]; then
   i=1; while [ "$i" -le "${FAKE_TEST_LEAVE_COUNT:-1}" ]; do : > "$FAKE_TEST_LEAVE_FILE_IN/leftover-$i.txt"; i=$((i + 1)); done
@@ -146,7 +169,7 @@ code=0
 # run ARGS...: fresh state, runs gate.sh under $interp with the fakes and --out $dir/out (FAKE_NO_OUT leaves
 # --out off). SEAM_SWIFT, SEAM_TEST and SEAM_GH replace a seam, and empty means unset.
 run() {
-  rm -rf "$dir/out" "$dir"/{swift.log,test.log,bellhop.log,gh.log,gh-posts.log,git-status.log,git-rev-parse.log,leak-run.log}
+  rm -rf "$dir/out" "$dir"/{swift.log,test.log,bellhop.log,gh.log,gh-posts.log,git-status.log,git-rev-parse.log,leak-run.log,marker.log,slot.log}
   code=0
   local outarg
   outarg=(--out "$dir/out")
@@ -205,7 +228,7 @@ bash_version() { "$1" -c 'echo "$BASH_VERSION"'; }
 # real checkout is never touched.
 repo="$dir/repo"
 mkdir -p "$repo/scripts" "$repo/docs/screens"
-cp "$SCRIPT" "$repo/scripts/gate.sh"
+cp "$SCRIPT" scripts/build-slot.py "$repo/scripts/"
 git -C "$repo" init -q -b main
 git -C "$repo" add -A
 git -C "$repo" -c user.name=t -c user.email=t@example.com commit -q -m init
@@ -282,6 +305,28 @@ check "a render with no images says so" has "produced no PNGs"
 BELLHOP_SWIFTPM_FLAGS=--disable-sandbox run
 check "BELLHOP_SWIFTPM_FLAGS reaches the release build" grep -q -- 'build -c release .*--disable-sandbox' "$dir/swift.log"
 check "BELLHOP_SWIFTPM_FLAGS reaches the bin path lookup" grep -q -- '--disable-sandbox --show-bin-path' "$dir/swift.log"
+
+# The gate holds one build slot from before its release build, and the test run is told so.
+# The holder goes just after gate.sh does, so wait for it. The cap only bounds a broken run.
+# shellcheck disable=SC2329
+slot_released() {
+  local end=$((SECONDS + 120))
+  until [ "$(python3 -I "$fakes/held.py" "$dir/slots")" = 0 ]; do
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 0.05
+  done
+}
+BELLHOP_BUILD_SLOTS_REPORT_SECONDS=9 BELLHOP_BUILD_SLOTS_NO_KQUEUE=1 FAKE_SLOT_PROBE=1 run --runs 2
+check "a gate with the queue on exits 0" test "$code" -eq 0
+check "one slot is held at the release build and at each test run" \
+  test "$(sed -n '1p;/^test /p' "$dir/slot.log" | tr '\n' ',')" = "build 1,test 1,test 1,"
+check "the test run is told a slot is held and gets no queue seam" \
+  test "$(sort -u "$dir/marker.log")" = "marker=1 slotseams="
+check "the gate releases its slot" slot_released
+FAKE_TEST_FAILS=1 FAKE_SLOT_PROBE=1 run
+check "a failing gate releases its slot" slot_released
+BELLHOP_BUILD_SLOTS=off FAKE_SLOT_PROBE=1 run
+check "BELLHOP_BUILD_SLOTS=off takes no slot" test "$(sed -n 1p "$dir/slot.log")" = "build 0"
 
 run
 check "a plain run never calls gh" test ! -e "$dir/gh.log"
