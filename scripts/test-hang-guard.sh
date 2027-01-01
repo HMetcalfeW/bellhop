@@ -1125,20 +1125,26 @@ check "without the guard the process outlives its parent" alive plain
 forget guarded plain
 
 # The same guard with a stand-in for getppid(), which shows its exit status: launchd reaps a real orphan. The
-# parent is launchd after ORPHANED_AFTER calls; 0 is a parent that was gone before the guard loaded.
+# parent is launchd after ORPHANED_AFTER calls, and the stand-in then says so on stdout; 0 is a parent that was
+# gone before the guard loaded. Before that the parent changes once, as it does when a debugger attaches. The
+# exit handler never returns, like one that needs a lock a stuck test holds.
 cat >"$dir/status.c" <<'EOF'
 #include "TestOrphanGuard.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+static int calls;
 pid_t stand_in_getppid(void) {
-    static int calls;
-    return calls++ < atoi(getenv("ORPHANED_AFTER")) ? 2 : 1;
+    int call = calls++, orphaned_after = atoi(getenv("ORPHANED_AFTER"));
+    if (call == orphaned_after && write(STDOUT_FILENO, "orphaned\n", 9) != 9) abort();
+    return call >= orphaned_after ? 1 : call < 2 ? 2 : 3;
 }
+static void never_returns(void) { for (;;) pause(); }
 int main(int argc, char **argv) {
     (void)argv;
     if (argc > 1) return printf("watching=%d\n", testOrphanGuardIsWatching()) < 0;
     alarm(60);  // a guard that never fires must fail a check, not hang the suite
+    atexit(never_returns);
     for (;;) pause();
 }
 EOF
@@ -1156,15 +1162,15 @@ guard_run() {
   out="$(cat "$dir/out")"
   err="$(cat "$dir/err")"
 }
-stopped_by_guard() { [ "$code" -eq 1 ] && [ "$err" = "test process stopped: the process that started it has ended" ]; }
-guard_run 3 swiftpm-testing-helper
-check "a test process that loses its parent fails and says why" stopped_by_guard
+stopped_by_guard() { [ "$code" -eq 1 ] && [ "$out" = orphaned ] && [ "$err" = "test process stopped: the process that started it has ended" ]; }
+guard_run 5 swiftpm-testing-helper
+check "a test process that loses its parent, but not one that changes it, fails and says why" stopped_by_guard
 guard_run 0 swiftpm-testing-helper
 check "a test process whose parent ended before the guard loaded fails and says why" stopped_by_guard
-guard_run 3 other-program
+guard_run 5 other-program
 check "a program that is not SwiftPM's helper is guarded too" stopped_by_guard
 guard_run 0 other-program report
-check "a program that launchd started is not guarded" test "$code $out" = "0 watching=0"
+check "a program that launchd started is not guarded" test "$code $out" = "0 orphaned"$'\n'"watching=0"
 mkfifo "$dir/full"
 exec 7<>"$dir/full"  # a reader that never reads
 python3 -I - "$dir/full" <<'EOF'
@@ -1182,7 +1188,7 @@ code=0
 # wait there for ever.
 # shellcheck disable=SC2016  # perl's variables
 ORPHANED_AFTER=3 perl -e 'alarm 60; open(STDERR, ">", shift) or exit 9; { exec @ARGV } exit 9' \
-  "$dir/full" "$dir/swiftpm-testing-helper" || code=$?
+  "$dir/full" "$dir/swiftpm-testing-helper" >/dev/null || code=$?
 check "a full stderr pipe does not keep an orphan alive" code_is 1
 exec 7>&-
 

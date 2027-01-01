@@ -30,11 +30,13 @@ static void *watchParent(void *unused) {
     _exit(1);
 }
 
+bool testOrphanGuardIsInSwiftPMHelper(void) { return strcmp(getprogname(), "swiftpm-testing-helper") == 0; }
+
 // A thread of its own, so tests that fill Swift's thread pool cannot hold it up.
 __attribute__((constructor)) static void startWatching(void) {
     // The parent is launchd. For SwiftPM's helper that means `swift test` ended before this bundle had loaded,
     // and the thread ends the process at once. Any other program was started by launchd and has no parent to lose.
-    if (getppid() == 1 && strcmp(getprogname(), "swiftpm-testing-helper") != 0) return;
+    if (getppid() == 1 && !testOrphanGuardIsInSwiftPMHelper()) return;
     pthread_t thread;
     if (pthread_create(&thread, NULL, watchParent, NULL) != 0) return;
     pthread_detach(thread);

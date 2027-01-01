@@ -6,4 +6,9 @@ import Testing
     @Test func theTestProcessWatchesForTheEndOfItsParent() {
         #expect(testOrphanGuardIsWatching())
     }
+
+    /// Under another name, tests whose parent ended before the bundle loaded would run on for good.
+    @Test func theTestProcessHasTheNameTheGuardExpects() {
+        #expect(testOrphanGuardIsInSwiftPMHelper())
+    }
 }
