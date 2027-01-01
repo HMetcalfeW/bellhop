@@ -37,15 +37,23 @@ active_cwds() {
   cwds="$(lsof -nP -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')" && [ -n "$cwds" ] || { cwds=""; return 1; }
 }
 
-# cwd_match PATH CWDS: 0 if a line of CWDS is at or under PATH (resolved physically), 1 if none is, 2 if CWDS
-# is empty (no usable snapshot), awk failed or PATH could not be resolved.
+# cwd_match PATH CWDS: 0 if a line of CWDS is at or under PATH (resolved physically), 1 if none is, 2 if that
+# could not be settled.
 cwd_match() {
-  local target rc=0
+  local target said
   [ -n "$2" ] || return 2
-  target="$(canonical_path "$1")" || return 2
-  TARGET_PATH="$target" awk 'BEGIN { p = ENVIRON["TARGET_PATH"] } $0 == p || index($0, p "/") == 1 { f = 1 } END { exit !f }' <<<"$2" || rc=$?
-  case "$rc" in
-    0|1) return "$rc" ;;
+  target="$(canonical_path "$1")" && [ -n "$target" ] || return 2
+  # Idle is a word awk says, never an exit status: a command that fails before awk runs has one too. CWDS goes
+  # in the environment, which cannot arrive cut short and needs no temporary file.
+  said="$(CWDS="$2" TARGET_PATH="$target" awk 'BEGIN {
+    p = ENVIRON["TARGET_PATH"]
+    n = split(ENVIRON["CWDS"], cwd, "\n")
+    for (i = 1; i <= n; i++) if (cwd[i] == p || index(cwd[i], p "/") == 1) { print "busy"; exit }
+    print "idle"
+  }')" || return 2
+  case "$said" in
+    busy) return 0 ;;
+    idle) return 1 ;;
     *) return 2 ;;
   esac
 }
@@ -57,18 +65,28 @@ is_active() {
   cwd_match "$1" "$cwds"
 }
 
-# landed_commit COMMIT: true when merging COMMIT into origin/main would change nothing
-# (its content is on main, including through a squash merge).
+# landed_commit COMMIT: 0 when merging COMMIT into origin/main would change nothing (its content is on main,
+# including through a squash merge), 1 when it would not, 2 when git gave no answer.
 landed_commit() {
-  local tree main_tree
-  tree="$(git -C "$main" merge-tree --write-tree origin/main "$1" 2>/dev/null | head -n 1)" || return 1
-  main_tree="$(git -C "$main" rev-parse --verify --quiet 'origin/main^{tree}')" || return 1
-  [ -n "$tree" ] && [ "$tree" = "$main_tree" ]
+  local tree main_tree rc=0 base_rc=0
+  tree="$(git -C "$main" merge-tree --write-tree origin/main "$1" 2>/dev/null)" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    # merge-tree refuses unrelated histories, which is an answer.
+    git -C "$main" merge-base origin/main "$1" >/dev/null 2>&1 || base_rc=$?
+    [ "$base_rc" = 1 ] && return 1
+    return 2
+  fi
+  main_tree="$(git -C "$main" rev-parse --verify --quiet 'origin/main^{tree}')" || return 2
+  [ "$rc" = 0 ] && [ "$tree" = "$main_tree" ]
 }
 landed() {
-  local head
-  head="$(git -C "$1" rev-parse --verify --quiet HEAD)" || return 1
-  landed_commit "$head"
+  local head rc=0
+  head="$(git -C "$1" rev-parse --verify --quiet HEAD)" || rc=$?
+  case "$rc" in
+    0) landed_commit "$head" ;;
+    1) return 1 ;;
+    *) return 2 ;;
+  esac
 }
 # HEAD survives removal if a local branch or remote-tracking ref holds it, or its content is on origin/main.
 # The worktree's own branch does not count: its unpushed commits are the work.
@@ -101,60 +119,48 @@ cmd_role() {
   echo "Created $dst (detached). Remove it when the $2 role is done: scripts/worktree.sh clean $1-$2 --apply"
 }
 
-# list_row PATH CWDS: the `list` line for one worktree; nothing for the main checkout.
-list_row() {
-  local path="$1" phys flags="" active_rc=0
-  phys="$(canonical_path "$path" || printf '%s\n' "$path")"
-  [ "$phys" != "$main" ] || return 0
-  if [ ! -d "$path" ]; then printf '%-60s prunable\n' "$path"; return 0; fi
-  [ -n "$(git -C "$phys" status --porcelain)" ] && flags+=" dirty"
-  cwd_match "$phys" "$2" || active_rc=$?
-  case "$active_rc" in
-    0) flags+=" ACTIVE" ;;
-    1) ;;
-    *) flags+=" lsof-err" ;;
-  esac
-  landed "$phys" && flags+=" landed"
-  printf '%-60s %s %-32s%s\n' "$path" "$(git -C "$phys" rev-parse --short HEAD)" \
-    "$(git -C "$phys" symbolic-ref --short -q HEAD || echo '(detached)')" "$flags"
-}
-
-# Rows `list` builds at once. Small, because sessions share one per-user process limit.
-list_jobs=4
-list_tmp=""
-
-# list_job DIR NUMBER PATH: one of the jobs xargs runs. Builds a row into DIR/NUMBER, moved there only when
-# whole. Status 255 makes xargs start no more once `list` has removed DIR.
-list_job() {
-  local dir="$1" n="$2"
-  [ -d "$dir" ] || exit 255
-  list_row "$3" "$(<"$dir/cwds")" >"$dir/$n.part" && mv "$dir/$n.part" "$dir/$n" 2>/dev/null
-}
-
 cmd_list() {
   git -C "$main" fetch --quiet origin main || echo "(fetch failed; 'landed' uses the last fetched origin/main)" >&2
-  local paths path cwds line n=0
-  paths="$(git -C "$main" worktree list --porcelain | sed -n 's/^worktree //p')"
-  # Taken before any row starts: the git commands of a row run inside the worktree and would count as activity.
+  local path phys flags active_rc landed_rc cwds changes sha branch ok failed
+  # One snapshot, taken before any row: the git commands of a row run inside the worktree and would count.
   active_cwds || true
-  if list_tmp="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-worktree-list.XXXXXXXX" 2>/dev/null)"; then
-    # Renamed first, so a row still running cannot add a file while rm empties the folder. No signal traps:
-    # bash would hold one until xargs returned, but on an untrapped signal it runs this one at once.
-    trap 'mv "$list_tmp" "$list_tmp.gone" && rm -rf "$list_tmp.gone"' EXIT
-    printf '%s\n' "$cwds" >"$list_tmp/cwds"
-    while IFS= read -r path; do n=$((n + 1)); printf '%s\0%s\0' "$n" "$path"; done <<<"$paths" >"$list_tmp/jobs"
-    # The status does not matter: a row that is missing is built below.
-    xargs -0 -n 2 -P "$list_jobs" "$BASH" "$0" _row "$list_tmp" <"$list_tmp/jobs" || true
-  fi
-  n=0
-  while IFS= read -r path; do
-    n=$((n + 1))
-    if [ -n "$list_tmp" ] && [ -f "$list_tmp/$n" ]; then
-      while IFS= read -r line; do printf '%s\n' "$line"; done <"$list_tmp/$n"
-    else
-      ( list_row "$path" "$cwds" ) || die "Could not list $path"
-    fi
-  done <<<"$paths"
+  # The loop relies on set -e, which bash turns off under `||`, `&&`, `if` or `!`: never put it under one.
+  git -C "$main" worktree list --porcelain | sed -n 's/^worktree //p' | {
+    failed=0
+    while IFS= read -r path; do
+      phys="$(canonical_path "$path")" || phys=""
+      # git -C "" would read the current directory.
+      if [ -z "$phys" ]; then echo "Could not resolve path: $path" >&2; failed=1; continue; fi
+      [ "$phys" = "$main" ] && continue
+      if [ ! -d "$path" ]; then printf '%-60s prunable\n' "$path"; continue; fi
+      flags="" sha="" branch="(detached)" ok=1
+      active_rc=0
+      cwd_match "$phys" "$cwds" || active_rc=$?
+      case "$active_rc" in
+        0) flags=" ACTIVE" ;;
+        1) ;;
+        *) flags=" lsof-err" ;;
+      esac
+      # Without its .git a worktree gets a bare row: git would answer for any checkout that holds the folder.
+      if [ -e "$phys/.git" ]; then
+        changes="$(git -C "$phys" status --porcelain)" || ok=0
+        [ -z "$changes" ] || flags=" dirty$flags"
+        landed_rc=0
+        landed "$phys" || landed_rc=$?
+        case "$landed_rc" in
+          0) flags+=" landed" ;;
+          1) ;;
+          *) ok=0 ;;
+        esac
+        # Status 1 is an answer from both: no commit yet, and a detached HEAD.
+        sha="$(git -C "$phys" rev-parse --short --verify --quiet HEAD)" || [ $? = 1 ] || ok=0
+        branch="$(git -C "$phys" symbolic-ref --short -q HEAD)" || { [ $? = 1 ] || ok=0; branch="(detached)"; }
+      fi
+      printf '%-60s %s %-32s%s\n' "$path" "$sha" "$branch" "$flags"
+      [ "$ok" = 1 ] || { echo "Could not read all of $path; its row is incomplete." >&2; failed=1; }
+    done
+    [ "$failed" = 0 ]
+  }
 }
 
 # clean_one PATH SAVE APPLY DRY_CWDS: refuses the main checkout, install-main, an unregistered or locked worktree, one
@@ -238,6 +244,5 @@ cmd_clean() {
 
 case "${1:-}" in
   new|role|list|clean) c="$1"; shift; "cmd_$c" "$@" ;;
-  _row) shift; list_job "$@" ;;
   *) sed -n '2,12p' "$0" >&2; exit 2 ;;
 esac

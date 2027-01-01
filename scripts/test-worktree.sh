@@ -349,18 +349,18 @@ chmod +x "$dir/fake-lsof-partial/lsof"
 PATH="$dir/fake-lsof-partial:$PATH" wt list
 check "a failing lsof that printed cwds still marks every row lsof-err" every_row_has " lsof-err"
 
-# Rows keep git's order when an earlier one is the slowest, and no temp files are left behind.
 listed="$(git -C "$dir/proj" worktree list --porcelain | sed -n 's/^worktree //p' | grep -vxF "$dir/proj")"
-mkdir -p "$dir/fake-git-slow" "$dir/list-tmp"
-cat > "$dir/fake-git-slow/git" <<STUB
-#!/bin/bash
-[ "\${2:-} \${3:-}" != "$(head -n 1 <<<"$listed") status" ] || sleep 1
-exec "$real_git" "\$@"
-STUB
-chmod +x "$dir/fake-git-slow/git"
-TMPDIR="$dir/list-tmp" PATH="$dir/fake-git-slow:$PATH" wt list
+wt_lsof list
 check "list keeps git's worktree order" test "$(awk '{print $1}' <<<"$out")" = "$listed"
-check "list leaves no temp files" test -z "$(ls -A "$dir/list-tmp")"
+
+# The git commands of a row run inside its worktree, so the snapshot comes before all of them.
+mkdir -p "$dir/fake-order"
+printf '#!/bin/bash\necho lsof >>"$ORDER_LOG"\nprintf "p1\\nfcwd\\nn/\\n"\n' >"$dir/fake-order/lsof"
+printf '#!/bin/bash\n[ "${1:-}" != -C ] || [ "$2" = "%s" ] || echo row >>"$ORDER_LOG"\nexec "%s" "$@"\n' "$dir/proj" "$real_git" >"$dir/fake-order/git"
+chmod +x "$dir/fake-order/lsof" "$dir/fake-order/git"
+ORDER_LOG="$dir/order.log" PATH="$dir/fake-order:$PATH" wt list
+check "list takes its snapshot before any row" test "$(head -n 1 "$dir/order.log")" = lsof
+check "the rows' git commands were logged" grep -qx row "$dir/order.log"
 
 wt_lsof clean act act-two act-three
 check "a multi-name dry run succeeds" test "$code" -eq 0
@@ -389,97 +389,124 @@ check "a worktree whose directory is gone is listed as prunable" \
 check "no other row is listed as prunable" count_is " prunable" 1
 git -C "$dir/proj" worktree prune
 
-# A row whose job dies is built again. The rows are compared with an ordinary list, as out also holds what
-# xargs says about a dead job.
-wt_lsof list
-plain="$out"
-target="$(sed -n 2p <<<"$(git -C "$dir/proj" worktree list --porcelain | sed -n 's/^worktree //p' | grep -vxF "$dir/proj")")"
+# A row that cannot be read fails the list, and never borrows another checkout's data. The main checkout, where
+# wt runs, is on main and dirty: what `git -C ""` would report.
+target="$wts/act"
+echo x >"$dir/proj/stray.txt"
+# target_row_lacks TEXT...: no line of target's row holds any TEXT.
 # shellcheck disable=SC2329  # invoked through check
-same_rows() { [ "$(grep "^$dir/" <<<"$out")" = "$plain" ]; }
+target_row_lacks() {
+  local row text
+  row="$(grep "^$target " <<<"$out" || true)"
+  for text in "$@"; do case "$row" in *"$text"*) return 1 ;; esac; done
+}
+# shellcheck disable=SC2329
+other_rows_listed() { grep -q "^$wts/stays .*feat/stays" <<<"$out"; }
+main_sha="$(git -C "$dir/proj" rev-parse --short HEAD)"
 
-# Kills the shell building KILL_ROW's row, the first time only unless KILL_ALWAYS is set.
-mkdir -p "$dir/fake-git-kill"
-cat > "$dir/fake-git-kill/git" <<STUB
+# Fails BROKEN_SUB, with BROKEN_STATUS, when run in BROKEN_DIR.
+mkdir -p "$dir/fake-git-broken"
+cat >"$dir/fake-git-broken/git" <<STUB
 #!/bin/bash
-if [ "\${2:-} \${3:-}" = "\${KILL_ROW:-} status" ]; then
-  echo run >>"\$KILL_LOG"
-  if [ -n "\${KILL_ALWAYS:-}" ] || [ "\$(grep -c run "\$KILL_LOG")" -eq 1 ]; then kill -KILL "\$PPID"; exit 1; fi
+if [ "\${2:-}" = "\$BROKEN_DIR" ]; then
+  case " \$* " in *" \$BROKEN_SUB "*) exit "\${BROKEN_STATUS:-128}" ;; esac
 fi
 exec "$real_git" "\$@"
 STUB
-chmod +x "$dir/fake-git-kill/git"
-KILL_ROW="$target" KILL_LOG="$dir/kill-once.log" PATH="$dir/fake-git-kill:$PATH" wt_lsof list
-check "a row whose job is killed is built again, in its place" same_rows
-check "a list with a rebuilt row succeeds" test "$code" -eq 0
-check "a killed row is built exactly once more" test "$(grep -c run "$dir/kill-once.log")" -eq 2
-KILL_ALWAYS=1 KILL_ROW="$target" KILL_LOG="$dir/kill-always.log" PATH="$dir/fake-git-kill:$PATH" wt_lsof list
-check "a row that dies twice fails the list" test "$code" -ne 0
-check "a row that dies twice is named" has "Could not list $target"
+chmod +x "$dir/fake-git-broken/git"
+# break_git DIR SUB: list with that git command failing there.
+break_git() { BROKEN_DIR="$1" BROKEN_SUB="$2" PATH="$dir/fake-git-broken:$PATH" wt_lsof list; }
+for sub in status "rev-parse --short" symbolic-ref "rev-parse --verify --quiet HEAD"; do
+  break_git "$target" "$sub"
+  check "a failing git $sub fails the list" test "$code" -ne 0
+  check "a failing git $sub names the worktree" has "Could not read all of $target"
+  check "a failing git $sub still lists the other rows" other_rows_listed
+done
+break_git "$dir/proj" merge-tree
+check "a failing git merge-tree fails the list" test "$code" -ne 0
+check "a failing git merge-tree marks no row landed" lacks " landed"
 
-# With no usable TMPDIR the rows are built one at a time.
-TMPDIR="$dir/no-such-tmp" wt_lsof list
-check "an unusable TMPDIR gives the same output" test "$out" = "$plain"
-check "an unusable TMPDIR still succeeds" test "$code" -eq 0
+# BASH_ENV puts a pwd in the script's shell that fails, or says nothing, inside the target.
+printf 'pwd() { case "$PWD" in "%s") return "$PWD_STATUS" ;; esac; builtin pwd "$@"; }\n' "$target" >"$dir/pwd-env.sh"
+for status in 1 0; do
+  PWD_STATUS="$status" BASH_ENV="$dir/pwd-env.sh" wt_lsof list
+  check "a pwd that returns $status with no path fails the list" test "$code" -ne 0
+  check "a pwd that returns $status names the worktree" has "Could not resolve path: $target"
+  check "a pwd that returns $status shows no other checkout's data" target_row_lacks "$main_sha" " main " dirty
+  check "a pwd that returns $status still lists the other rows" other_rows_listed
+done
+rm "$dir/proj/stray.txt"
 
-# A signal stops list. The fake git logs each row it starts and blocks in `status` until released, which
-# happens only once list has exited. perl, so that it has no child and dies of the signal itself.
-mkdir -p "$dir/fake-git-hang"
-cat > "$dir/fake-git-hang/git" <<'STUB'
-#!/usr/bin/perl
-sub note { open(my $log, ">>", $ENV{HANG_LOG}) or die; print $log "$_[0]\n" }
-if (($ARGV[2] // "") eq "status") {
-  note("started");
-  select(undef, undef, undef, 0.1) while !-e $ENV{HANG_RELEASE} && -e $ENV{HANG_LOG};
-  note("ran on");
-}
-exec $ENV{REAL_GIT}, @ARGV;
-STUB
-chmod +x "$dir/fake-git-hang/git"
-hang_log="$dir/hang.log"
-# shellcheck disable=SC2329  # invoked through check
-logged() { [ "$(grep -c "$1" "$hang_log")" -eq "$2" ]; }
-# shellcheck disable=SC2329
-no_temp() { [ -z "$(ls -A "$dir/sig-tmp")" ]; }
-# signal_list SIG TARGET: runs list in its own process group, as a terminal does, and once four rows are
-# blocked sends SIG to TARGET (the "group" or the "script"). Returns when the whole group is gone. perl
-# restores signals a caller may have left ignored, which bash cannot trap.
-signal_list() {
-  local pid
-  rm -rf "$dir/sig-tmp" "$dir/release"
-  mkdir "$dir/sig-tmp"
-  : >"$hang_log"
-  set -m
-  (cd "$dir/proj" && HANG_LOG="$hang_log" HANG_RELEASE="$dir/release" REAL_GIT="$real_git" TMPDIR="$dir/sig-tmp" \
-    PATH="$dir/fake-git-hang:$dir/fake-lsof-script:$PATH" \
-    exec perl -e '$SIG{$_} = "DEFAULT" for qw(INT TERM); exec @ARGV or die' "$SCRIPT" list) \
-    >"$dir/sig.out" 2>&1 </dev/null &
-  pid=$!
-  set +m
-  bg_pids+=("$pid")
-  until [ "$(grep -c started "$hang_log")" -ge 4 ] || ! kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
-  if [ "$2" = group ]; then kill -"$1" -- "-$pid"; else kill -"$1" "$pid"; fi
-  # The bound only turns a list that waits for its rows into a failure instead of a hang.
-  for _ in {1..600}; do
-    kill -0 "$pid" 2>/dev/null || break
-    sleep 0.1
-  done
-  : >"$dir/release"
+# A worktree that lost its .git is listed bare and the list goes on, even inside another checkout.
+git -C "$dir/proj" worktree add -q -b feat/nested "$dir/proj/nested" origin/main
+rm "$dir/proj/nested/.git" "$wts/act-three/.git"
+wt_lsof list
+check "a broken worktree does not fail the list" test "$code" -eq 0
+check "a broken worktree gets a bare row" \
+  grep -qxF "$(printf '%-60s %s %-32s%s' "$wts/act-three" "" "(detached)" "")" <<<"$out"
+check "a broken worktree inside a checkout does not show that checkout's data" \
+  grep -qxF "$(printf '%-60s %s %-32s%s' "$dir/proj/nested" "" "(detached)" "")" <<<"$out"
+rm -rf "$dir/proj/nested" "$wts/act-three"
+git -C "$dir/proj" worktree prune
+
+# A conflict, no common history and no commit yet are answers, not failures.
+git -C "$wts/act" checkout -q --orphan feat/unborn
+wt_lsof list
+check "a worktree with no commit yet does not fail the list" test "$code" -eq 0
+check "a worktree with no commit yet is not landed" target_row_lacks landed
+git -C "$wts/act" commit -q -m unrelated
+echo theirs >"$wts/act-two/clash.txt"
+git -C "$wts/act-two" add clash.txt
+git -C "$wts/act-two" commit -q -m theirs
+push_main clash.txt ours
+wt_lsof list
+check "unrelated and conflicting histories do not fail the list" test "$code" -eq 0
+check "an unrelated history is not landed" target_row_lacks landed
+check "a conflicting history is not landed" \
+  bash -c '! grep -E "/act-two .*landed" <<<"$1" >/dev/null' _ "$out"
+
+# Idle is only what awk says. A silent awk, whatever its status, is not idle.
+wt new mute feat/mute
+for status in 0 1; do
+  mkdir -p "$dir/fake-awk-mute-$status"
+  printf '#!/bin/bash\n[ -z "${TARGET_PATH:-}" ] || exit %s\nexec /usr/bin/awk "$@"\n' "$status" >"$dir/fake-awk-mute-$status/awk"
+  chmod +x "$dir/fake-awk-mute-$status/awk"
+  PATH="$dir/fake-awk-mute-$status:$PATH" wt clean mute --apply
+  check "clean refuses when awk says nothing and exits $status" has "Could not check active processes"
+  check "the worktree is kept when awk says nothing and exits $status" exists "$wts/mute"
+  PATH="$dir/fake-awk-mute-$status:$PATH" wt list
+  check "list does not call it idle when awk exits $status" \
+    bash -c 'grep -E "/mute .*lsof-err" <<<"$1" >/dev/null' _ "$out"
+done
+
+# bash 3.2 keeps here-strings in files, in a system folder whatever TMPDIR says. The sandbox refuses those files.
+no_heredocs='(version 1)(allow default)(deny file-write* (regex #"/sh-thd-[0-9]+$"))'
+no_tmp() { # ARGS...: worktree.sh under /bin/bash with no temporary files to be had.
   code=0
-  wait "$pid" || code=$?
-  while kill -0 -- "-$pid" 2>/dev/null; do sleep 0.1; done
-  out="$(cat "$dir/sig.out")"
+  out="$(cd "$dir/proj" && TMPDIR="$dir/ro-tmp" sandbox-exec -p "$no_heredocs" /bin/bash "$SCRIPT" "$@" 2>&1)" ||
+    code=$?
 }
-signal_list INT group
-check "Ctrl-C exits 130" test "$code" -eq 130
-check "Ctrl-C leaves no row running" logged "ran on" 0
-check "Ctrl-C starts no further row" logged started 4
-check "Ctrl-C removes the temp folder" no_temp
-signal_list TERM script
-check "SIGTERM exits 143" test "$code" -eq 143
-check "SIGTERM lets only the started rows finish" logged "ran on" 4
-check "SIGTERM starts no further row" logged started 4
-check "SIGTERM stops xargs" has "exited with status 255"
-check "SIGTERM removes the temp folder" no_temp
+mkdir "$dir/ro-tmp"
+chmod 555 "$dir/ro-tmp"
+out="$(sandbox-exec -p "$no_heredocs" /bin/bash -c 'cat <<<x' 2>&1)" || true
+check "the sandbox breaks a bash 3.2 here-string" has "cannot create temp file"
+(cd "$wts/mute" && exec sleep 120) &
+mute_pid=$!
+bg_pids+=("$mute_pid")
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  grep -qx "n$wts/mute" <<<"$(lsof -nP -d cwd -Fn 2>/dev/null)" && break
+  sleep 0.2
+done
+no_tmp clean mute --apply
+check "with no temporary files, a live process makes clean refuse" has "A process is running in $wts/mute"
+check "with no temporary files, the busy tree is kept" exists "$wts/mute"
+no_tmp list
+check "with no temporary files, list marks the busy tree ACTIVE" \
+  bash -c 'grep -E "/mute .*ACTIVE" <<<"$1" >/dev/null' _ "$out"
+kill "$mute_pid" 2>/dev/null || true
+wait "$mute_pid" 2>/dev/null || true
+no_tmp clean mute --apply
+check "with no temporary files, an idle worktree is still removed" test "$code" -eq 0 -a ! -e "$wts/mute"
 
 wt bogus
 check "an unknown subcommand is a usage error" test "$code" -eq 2
