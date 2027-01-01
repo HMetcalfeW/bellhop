@@ -17,9 +17,12 @@
 #
 # Exit status: 0 when every step passed, 1 when a step failed, 2 for a usage error or a refused run.
 #
-# SIGHUP, SIGINT or SIGTERM during the release build, a test run or the render stops that step, waits for it and
-# exits 129, 130 or 143. A step that ignores TERM runs to its end first, with the slot still held. SIGKILL of the
-# gate cannot be covered: the step goes on without a slot.
+# SIGHUP, SIGINT or SIGTERM during the release build, a test run or the render sends that step TERM, waits for it,
+# sends TERM to what it started and left behind, in any process group, and exits 129, 130 or 143 once that has
+# gone. The slot is held until then, so what ignores TERM runs to its end first. A SIGINT that was ignored when
+# the gate started stays ignored. Not covered: SIGKILL of the gate, which leaves the step running without a slot;
+# a process outside the step's group whose parent ends before the gate has listed it; and, while ps fails, any
+# process outside the step's group.
 #
 # --post-status sets `local-gate` on HEAD (success, or failure naming the step), for while live protection
 # requires it. Run it in a clean checkout of the exact commit to merge, with gh logged in.
@@ -130,6 +133,15 @@ preflight() {
   fi
 }
 
+# bash cannot trap a signal that was ignored when it started, but 5.3 lets `trap - INT` give it the default
+# action, so INT is then never reset. 3.2 lists no ignored signal, hence a trap that is set and looked for.
+trap ':' INT
+case "$(trap -p INT)" in *"':'"*) int_ignored=0; trap - INT ;; *) int_ignored=1 ;; esac
+reset_traps() {
+  trap - HUP TERM
+  [ "$int_ignored" -eq 1 ] || trap - INT
+}
+
 # The wait is in the background because bash holds a trap back while a foreground command runs. It is ended
 # with TERM, since a background job of a script ignores SIGINT. A TERM that comes before the job has become
 # the new program is lost, so it is sent until the job is gone.
@@ -150,20 +162,66 @@ take_slot() {
   trap 'stop_slot_wait 143' TERM
   [ "$slot_signal" -eq 0 ] || stop_slot_wait "$slot_signal"
   wait "$slot_take" || echo "build slots: not queueing, scripts/build-slot.py failed" >&2
-  trap - HUP INT TERM
+  reset_traps
   export BELLHOP_BUILD_SLOT_HELD=1
 }
 
 # A long step is a background job, because bash holds a trap back while a foreground command runs. `set -m`
-# leaves SIGINT at its default in the step, where a plain background job would ignore it, and gives the step a
-# process group of its own, which no Ctrl-C reaches: the gate passes every signal on as TERM.
-step_pid="" step_signal=0
+# leaves SIGINT in the step as the gate got it, where a plain background job would ignore it, and gives the step
+# a process group of its own, which no Ctrl-C reaches: the gate passes every signal on as TERM.
+step_pid="" step_signal=0 listed=""
+# Sets `listed`, a "PID START" line for each process to stop: the step's group, the children of ROOT, those
+# listed before that still have the same start time (a pid can be reused), and every child of any of these.
+# Never pid 0 or 1 or one in the gate's group. Fails, leaving `listed` as it was, when ps gives nothing.
+list_step() { # [ROOT]
+  local table found
+  table="$(LC_ALL=C ps -axo pid=,ppid=,pgid=,lstart= 2>/dev/null)" && [ -n "$table" ] || return 1
+  found="$(awk -v root="${1:-}" -v group="$step_pid" -v gate="$$" '
+    $1 == "-" { rows = 1; next }
+    !rows { if (NF) was[$1] = $2 " " $3 " " $4 " " $5 " " $6; next }
+    { pid[++n] = $1; parent[$1] = $2; pgrp[$1] = $3; start[$1] = $4 " " $5 " " $6 " " $7 " " $8 }
+    END {
+      do {
+        more = 0
+        for (i = 1; i <= n; i++) {
+          p = pid[i]
+          if (p in mark || p + 0 <= 1 || pgrp[p] == pgrp[gate]) continue
+          if (pgrp[p] == group || parent[p] == root || parent[p] in mark || (p in was && was[p] == start[p])) {
+            mark[p] = 1; more = 1; print p, start[p]
+          }
+        }
+      } while (more)
+    }' <<<"$listed"$'\n-\n'"$table")" || return 1
+  listed="$found"
+}
+# SwiftPM starts compilers in process groups of their own, so the step's group is not all of it. They are
+# listed while their parents live, and signalled only once the step has ended: a step that cleans up on TERM
+# needs its children until then.
 stop_step() { # STATUS
+  local pid pids more unread=0
   trap '' HUP INT TERM
+  listed=""
+  list_step "$step_pid" || true
   kill -TERM "$step_pid" 2>/dev/null || true
   wait "$step_pid" 2>/dev/null || true
-  # What the step leaves in its group, such as compilers, would go on without a slot.
-  while kill -TERM -- "-$step_pid" 2>/dev/null; do sleep 0.1 || true; done
+  while :; do
+    more=0
+    if list_step; then
+      unread=0
+      pids=""
+      while read -r pid _; do [ -z "$pid" ] || pids="$pids $pid"; done <<<"$listed"
+      # shellcheck disable=SC2086  # a list of pids
+      [ -z "$pids" ] || { more=1; kill -TERM $pids 2>/dev/null || true; }
+    elif [ "$unread" -lt 50 ]; then
+      # Without start times a listed pid cannot be told from a reused one, so none is signalled. The tries are
+      # counted so that a ps that keeps failing cannot hold the gate.
+      while read -r pid _; do [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || more=1; done <<<"$listed"
+      [ "$more" -eq 0 ] || unread=$((unread + 1))
+    fi
+    ! kill -TERM -- "-$step_pid" 2>/dev/null || more=1
+    [ "$more" -eq 1 ] || break
+    sleep 0.1 || true
+  done
   exit "$1"
 }
 run_step() { # COMMAND...: returns the command's exit status
@@ -184,7 +242,7 @@ run_step() { # COMMAND...: returns the command's exit status
   trap 'stop_step 143' TERM
   [ "$step_signal" -eq 0 ] || stop_step "$step_signal"
   wait "$step_pid" || status=$?
-  trap - HUP INT TERM
+  reset_traps
   return "$status"
 }
 

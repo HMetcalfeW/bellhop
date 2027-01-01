@@ -19,7 +19,7 @@ dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-gate-tests.XXXXXXXX")"
 trap 'rm -rf "$dir"' EXIT
 dir="$(cd "$dir" && pwd)"  # same spelling as gate.sh prints (TMPDIR may end in a slash)
 fakes="$dir/fakes"
-mkdir -p "$fakes/bin" "$fakes/shim" "$fakes/gitshim" "$fakes/ps"
+mkdir -p "$fakes/bin" "$fakes/shim" "$fakes/gitshim" "$fakes/ps" "$fakes/listing"
 # Every gate.sh run here queues in this directory, never for the slots real runs share.
 export BELLHOP_BUILD_SLOTS_DIR="$dir/slots"
 # Prints how many slots are held.
@@ -53,11 +53,37 @@ STUB
 
 # Sourced by the step that FAKE_HANG names. It notes a TERM in told and stays until let-go exists, as a step
 # does while it stops or when it ignores TERM. With FAKE_HANG_LEAVES it ends on TERM at once and leaves a
-# child in its group that stays instead.
+# child in its group that stays instead. FAKE_HANG_TREE=ends ends on TERM at once. =own does so too, and has
+# a driver and under it a compiler, each in a process group of its own, as SwiftPM does. =ordered has a child
+# in its group and one outside, and on TERM waits for clean before it stops them itself, writing ordered if
+# neither had a TERM by then. With FAKE_HANG_GOES_ON the fake goes on with its work once let go.
 cat > "$fakes/hang" <<'STUB'
 hang_on() { while [ ! -e "$FAKE_DIR/let-go" ] && [ -d "$FAKE_DIR" ]; do sleep 0.05; done; }
 python3 -I -c 'import signal; print(signal.getsignal(signal.SIGINT) == signal.SIG_IGN)' > "$FAKE_DIR/int-ignored"
-if [ -n "${FAKE_HANG_LEAVES:-}" ]; then
+up() { while [ ! -e "$FAKE_DIR/$1.up" ]; do sleep 0.05; done; }
+own() { python3 -I "$FAKE_DIR/fakes/grouped.py" "$FAKE_DIR/fakes/member" "$@" & }
+if [ "${FAKE_HANG_TREE:-}" = ends ]; then
+  trap 'echo TERM >> "$FAKE_DIR/told"; exit 143' TERM
+elif [ "${FAKE_HANG_TREE:-}" = own ]; then
+  own driver compiler
+  up driver
+  trap 'echo TERM >> "$FAKE_DIR/told"; exit 143' TERM
+elif [ "${FAKE_HANG_TREE:-}" = ordered ]; then
+  own apart
+  "$FAKE_DIR/fakes/member" beside &
+  up apart
+  up beside
+  clean_up() {
+    echo TERM >> "$FAKE_DIR/told"
+    while [ ! -e "$FAKE_DIR/clean" ] && [ -d "$FAKE_DIR" ]; do sleep 0.05; done
+    : > "$FAKE_DIR/apart-stop"
+    : > "$FAKE_DIR/beside-stop"
+    wait
+    [ -s "$FAKE_DIR/apart-told" ] || [ -s "$FAKE_DIR/beside-told" ] || : > "$FAKE_DIR/ordered"
+    exit 143
+  }
+  trap clean_up TERM
+elif [ -n "${FAKE_HANG_LEAVES:-}" ]; then
   ( trap 'echo TERM >> "$FAKE_DIR/child-told"' TERM; : > "$FAKE_DIR/child-up"; hang_on ) &
   echo $! > "$FAKE_DIR/child.pid"
   while [ ! -e "$FAKE_DIR/child-up" ]; do sleep 0.05; done
@@ -68,7 +94,71 @@ fi
 echo "$PPID" > "$FAKE_DIR/gate.pid"
 echo $$ > "$FAKE_DIR/step.pid"
 hang_on
+[ -z "${FAKE_HANG_GOES_ON:-}" ] || return 0
 exit 0
+STUB
+
+# member NAME [BELOW]: a process that a step starts, or a bystander. It notes each TERM in NAME-told and stays
+# until let-go or NAME-stop exists. BELOW is a member it starts in a group of its own. The driver, told to stop,
+# starts one more process, late, as a compiler driver may while it winds down.
+cat > "$fakes/member" <<'STUB'
+#!/bin/bash
+name="$1" late=""
+stay() { while [ ! -e "$FAKE_DIR/let-go" ] && [ ! -e "$FAKE_DIR/$name-stop" ] && [ -d "$FAKE_DIR" ]; do sleep 0.05; done; }
+on_term() {
+  echo TERM >> "$FAKE_DIR/$name-told"
+  [ "$name" = driver ] && [ -z "$late" ] || return 0
+  # Ignored across the fork, so that a TERM before late has its own trap cannot end it unnoted.
+  trap '' TERM
+  ( trap 'echo TERM >> "$FAKE_DIR/late-told"' TERM; stay ) &
+  late=$!
+  echo "$late" > "$FAKE_DIR/late.pid"
+  trap on_term TERM
+}
+trap on_term TERM
+echo $$ > "$FAKE_DIR/$name.pid"
+if [ -n "${2:-}" ]; then
+  python3 -I "$FAKE_DIR/fakes/grouped.py" "$0" "$2" &
+  while [ ! -e "$FAKE_DIR/$2.up" ]; do sleep 0.05; done
+fi
+: > "$FAKE_DIR/$name.up"
+stay
+STUB
+# Runs a command in a process group of its own, or in the group JOIN_GROUP names.
+cat > "$fakes/grouped.py" <<'STUB'
+import os, sys
+os.setpgid(0, int(os.environ.pop("JOIN_GROUP", "0")))
+os.execv(sys.argv[1], sys.argv[1:])
+STUB
+# Starts a command with SIGINT ignored.
+cat > "$fakes/noint" <<'STUB'
+#!/usr/bin/env perl
+$SIG{INT} = "IGNORE";
+exec @ARGV or die "exec: $!";
+STUB
+# Fake ps, used only under FAKE_PATH_PREFIX, for the listing with start times; every other call is the real ps.
+# FAKE_PS=fails or empty: every listing does that. flaky or flaky-empty: the second to fourth do. The rest show
+# the bystander in the first listing as a child of the step: with its real start time (same, then-fails,
+# then-empty, where later listings fail or print nothing), or with another one (reused), as if the pid had
+# passed to a new process since.
+cat > "$fakes/listing/ps" <<'STUB'
+#!/bin/bash
+case "$*" in *lstart=*) ;; *) exec /bin/ps "$@" ;; esac
+echo listing >> "$FAKE_DIR/listings.log"
+n="$(wc -l < "$FAKE_DIR/listings.log" | tr -d ' ')"
+case "$FAKE_PS" in
+  fails) exit 1 ;;
+  empty) exit 0 ;;
+  flaky*) if [ "$n" -lt 2 ] || [ "$n" -gt 4 ]; then exec /bin/ps "$@"; fi
+          [ "$FAKE_PS" = flaky-empty ] || exit 1
+          exit 0 ;;
+esac
+if [ "$n" -gt 1 ]; then
+  case "$FAKE_PS" in then-fails) exit 1 ;; then-empty) exit 0 ;; *) exec /bin/ps "$@" ;; esac
+fi
+/bin/ps "$@" | awk -v other="$(cat "$FAKE_DIR/bystander.pid")" -v step="$(cat "$FAKE_DIR/step.pid")" -v how="$FAKE_PS" '
+  $1 == other { $2 = step; if (how == "reused") { $4 = "Mon"; $5 = "Jan"; $6 = 1; $7 = "00:00:00"; $8 = 2001 } }
+  { print }'
 STUB
 
 # Fake Bellhop: renders FAKE_SHOTS (space separated names) into the --snapshot dir, or fails. It exits
@@ -203,7 +293,8 @@ if [ -n "$kind" ]; then
 fi
 exec "$FAKE_REAL_GIT" "$@"
 STUB
-chmod +x "$fakes"/swift "$fakes"/test.sh "$fakes"/gh "$fakes"/bin/Bellhop "$fakes"/shim/* "$fakes"/gitshim/git "$fakes"/ps/ps
+chmod +x "$fakes"/swift "$fakes"/test.sh "$fakes"/gh "$fakes"/bin/Bellhop "$fakes"/shim/* "$fakes"/gitshim/git "$fakes"/ps/ps \
+  "$fakes"/member "$fakes"/noint "$fakes"/listing/ps
 
 fail=0
 out=""
@@ -660,9 +751,10 @@ int_ignored="$(python3 -I -c 'import signal; print(signal.getsignal(signal.SIGIN
 # start_step STEP: the gate in a process group of its own, up to where its STEP is running.
 start_step() {
   rm -f "$dir"/{told,child-told,child-up,child.pid,gate.pid,step.pid,let-go,int-ignored,bg.log,ps.log,execd}
+  rm -f "$dir"/{driver,compiler,late,apart,beside,bystander}{.pid,.up,-told,-stop} "$dir"/{clean,ordered,listings.log}
   fresh
   set -m
-  FAKE_HANG="$1" GATE_EXEC=exec gate --post-status >"$dir/bg.log" 2>&1 &
+  FAKE_HANG="$1" GATE_EXEC="${GATE_EXEC:-exec}" gate --post-status >"$dir/bg.log" 2>&1 &
   gate_pid=$!
   set +m
   until_true step_or_gone || true
@@ -728,6 +820,142 @@ signal_checks() {
   FAKE_PATH_PREFIX="$fakes/ps" run
   check "$t a gate whose ps fails goes on" test "$code" -eq 0
   rm -f "$dir/execd"
+}
+# Are all of these members gone? One that never started is; the checks of what each was told cover that.
+# shellcheck disable=SC2329
+members_gone() {
+  local m
+  for m in "$@"; do [ ! -s "$dir/$m.pid" ] || gone "$(cat "$dir/$m.pid")" || return 1; done
+}
+member_alive() { [ -s "$dir/$1.pid" ] && alive "$(cat "$dir/$1.pid")"; }
+lines_in() { if [ -f "$dir/$1" ]; then wc -l < "$dir/$1" | tr -d ' '; else echo 0; fi; }
+# The gate sends the driver a TERM on each pass, so twenty of them mean that late has had its chance.
+# shellcheck disable=SC2329
+late_told_or_passed() { told_or_gone late-told || [ "$(lines_in driver-told)" -ge 20 ]; }
+# A gate that has listed this often is not going to give up.
+# shellcheck disable=SC2329
+bystander_told_or_gate_settled() { told_or_gone bystander-told || [ "$(lines_in listings.log)" -ge 100 ]; }
+# start_bystander NAME [GROUP]: a member that no step started.
+start_bystander() {
+  FAKE_DIR="$dir" JOIN_GROUP="${2:-0}" python3 -I "$fakes/grouped.py" "$fakes/member" "$1" >/dev/null 2>&1 &
+  until_true test -e "$dir/$1.up"
+}
+# What a step starts outside its process group ends with the gate too.
+tree_checks() {
+  local t="[$interp]" spec sig want what m mode
+  local specs="TERM:143 HUP:129"
+  [ "$int_ignored" = True ] || specs="INT:130 $specs"
+  for spec in $specs; do
+    sig="${spec%%:*}" want="${spec#*:}" what="$t SIG$sig during a build with compilers in their own groups"
+    FAKE_HANG_TREE=own start_step build
+    start_bystander bystander
+    if [ "$sig" = INT ]; then kill -INT -- "-$gate_pid"; else kill "-$sig" "$gate_pid"; fi
+    for m in driver compiler; do
+      until_true told_or_gone "$m-told" || true
+      check "$what: the $m is told to stop" test -s "$dir/$m-told"
+    done
+    until_true late_told_or_passed || true
+    check "$what: what the driver starts once told is told too" test -s "$dir/late-told"
+    check "$what: the gate waits for them" alive "$gate_pid"
+    check "$what: with the slot held" slot_is_held
+    finish_step
+    check "$what exits $want" test "$code" -eq "$want"
+    check "$what: they have gone" until_true members_gone driver compiler late
+    check "$what: an unrelated process is not told" test ! -e "$dir/bystander-told"
+    until_true members_gone bystander || true
+  done
+
+  what="$t a step that cleans up in order on TERM"
+  FAKE_HANG_TREE=ordered start_step build
+  kill -TERM "$gate_pid"
+  until_true told_or_gone told || true
+  check "$what: the gate waits while it does" alive "$gate_pid"
+  : > "$dir/clean"
+  until_true gone "$gate_pid" || true
+  check "$what: nothing it started is signalled before it has ended" test -e "$dir/ordered"
+  finish_step
+  check "$what: the gate exits 143" test "$code" -eq 143
+  until_true members_gone apart beside || true
+
+  # The bystander stands for a process that has a pid the gate listed.
+  what="$t a listed pid with the same start time"
+  FAKE_PS=same FAKE_PATH_PREFIX="$fakes/listing" FAKE_HANG_TREE=ends start_step build
+  start_bystander bystander
+  kill -TERM "$gate_pid"
+  until_true told_or_gone bystander-told || true
+  check "$what is told to stop" test -s "$dir/bystander-told"
+  finish_step
+  until_true members_gone bystander || true
+
+  for mode in reused then-fails then-empty; do
+    case "$mode" in
+      reused) what="$t a listed pid that now has another start time" ;;
+      then-fails) what="$t a listed pid when ps then fails" ;;
+      then-empty) what="$t a listed pid when ps then prints nothing" ;;
+    esac
+    FAKE_PS="$mode" FAKE_PATH_PREFIX="$fakes/listing" FAKE_HANG_TREE=ends start_step build
+    start_bystander bystander
+    kill -TERM "$gate_pid"
+    until_true bystander_told_or_gate_settled || true
+    check "$what is not signalled" test ! -e "$dir/bystander-told"
+    check "$what does not hold the gate" gone "$gate_pid"
+    check "$what is left running" member_alive bystander
+    finish_step
+    check "$what: the gate exits 143" test "$code" -eq 143
+    until_true members_gone bystander || true
+  done
+
+  # The gate leads its process group here, so the bystander can join it.
+  what="$t a listed process in the gate's own group"
+  FAKE_PS=same FAKE_PATH_PREFIX="$fakes/listing" FAKE_HANG_TREE=ends start_step build
+  start_bystander bystander "$gate_pid"
+  kill -TERM "$gate_pid"
+  until_true told_or_gone bystander-told || true
+  check "$what is not signalled" test ! -e "$dir/bystander-told"
+  finish_step
+  check "$what: the gate exits 143" test "$code" -eq 143
+  until_true members_gone bystander || true
+
+  for mode in flaky flaky-empty; do
+    what="$t a ps that fails a few times"
+    [ "$mode" = flaky ] || what="$t a ps that prints nothing a few times"
+    FAKE_PS="$mode" FAKE_PATH_PREFIX="$fakes/listing" FAKE_HANG_TREE=own start_step build
+    kill -TERM "$gate_pid"
+    until_true told_or_gone compiler-told || true
+    check "$what: what was listed is still told to stop" test -s "$dir/compiler-told"
+    check "$what: and the gate waits for it" alive "$gate_pid"
+    finish_step
+    check "$what: the gate exits 143" test "$code" -eq 143
+    check "$what: it has gone" until_true members_gone driver compiler
+  done
+
+  for mode in fails empty; do
+    what="$t a ps that $mode every time"
+    [ "$mode" = fails ] || what="$t a ps that prints nothing every time"
+    FAKE_PS="$mode" FAKE_PATH_PREFIX="$fakes/listing" FAKE_HANG_LEAVES=1 start_step build
+    kill -TERM "$gate_pid"
+    until_true told_or_gone child-told || true
+    check "$what: the step's group is still told to stop" test -s "$dir/child-told"
+    check "$what: and the gate still waits for it" alive "$gate_pid"
+    check "$what: with the slot held" slot_is_held
+    finish_step
+    check "$what: the gate exits 143" test "$code" -eq 143
+    check "$what: the group has gone" until_true gone "$(cat "$dir/child.pid")"
+  done
+}
+# A caller may start the gate with SIGINT ignored, as a shell does for a background job.
+ignored_int_checks() {
+  local step what
+  for step in build test render; do
+    what="[$interp] started with SIGINT ignored, a Ctrl-C during the $step"
+    GATE_EXEC="exec $fakes/noint" FAKE_HANG_GOES_ON=1 start_step "$step"
+    kill -INT -- "-$gate_pid"
+    finish_step
+    check "$what does not end the gate, which finishes" test "$code" -eq 0
+    check "$what: it posts success" posted_as success "$passed"
+    check "$what: the step is not told to stop" test ! -e "$dir/told"
+    check "$what: the step ignores SIGINT too" test "$(cat "$dir/int-ignored")" = True
+  done
 }
 # The gate handles a signal between two of its calls to ps, so three more calls mean that it has this one.
 # shellcheck disable=SC2329
@@ -980,6 +1208,8 @@ regression_checks() {
   rm -rf "$dir/full" "$dir/fulllink"
 
   signal_checks
+  tree_checks
+  ignored_int_checks
 }
 interps=(bash)
 if [ -x /bin/bash ]; then interps+=(/bin/bash); fi
