@@ -105,8 +105,9 @@ cp scripts/test-linked-fakes.bash scripts/test-fake-runner "$copy/"
 chmod 755 "$copy/test-fake-runner"
 # shellcheck disable=SC2016  # the text is for the fake to expand
 printf '%s\n' '#!/bin/bash' 'printf "<%s>" "$0" "$@"; IFS= read -r line; echo " stdin=$line"; exit 7' > "$own/echoes"
+# It ends by itself if it cannot write its file, so the wait for that file ends too, and after about five minutes.
 # shellcheck disable=SC2016
-printf '%s\n' '#!/bin/bash' ': > "$1"; while :; do /bin/sleep 0.1; done' > "$own/waits"
+printf '%s\n' '#!/bin/bash' ': > "$1" || exit; for ((i = 0; i < 3000; i++)); do /bin/sleep 0.1; done' > "$own/waits"
 printf '%s\n' '#!/bin/sh' 'echo from-sh' > "$own/sh-fake"
 printf '%s\n' '#!/bin/bash -e' 'false; echo unreachable' > "$own/options-fake"
 # shellcheck source=/dev/null
