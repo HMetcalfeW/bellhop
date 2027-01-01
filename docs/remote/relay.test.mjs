@@ -1127,7 +1127,7 @@ let boots = 0;
 
 // Stand-ins for the browser, so `boot` runs as the page runs it. The test can hold relay and store
 // reads, and `idle` returns once the page has nothing left to do but wait for the test.
-async function standInPage(t, { hash = "", hold = false } = {}) {
+async function standInPage(t, { hash = "", hold = false, second = false } = {}) {
   let busy = 0;
   for (const name of ["decrypt", "digest", "sign", "verify"]) {
     const real = globalThis.crypto.subtle[name].bind(globalThis.crypto.subtle);
@@ -1139,9 +1139,14 @@ async function standInPage(t, { hash = "", hold = false } = {}) {
   const keys = await generateSigningKey();
   const pairing = { ...dataPairing(), server: "https://relay.example", topics: derived.topics, privateKey: keys.privateKey };
   const exp = Math.floor(Date.now() / 1000) + 600;
-  const seal = (rid, show = "swift build") => sealBox(derived.kEnc, PID, "req", JSON.stringify(sampleRequest({ rid, title: rid, show, exp })));
+  const seal = (rid, show = "swift build", to = pairing) => sealBox(to.kEnc, to.pid, "req", JSON.stringify(sampleRequest({ rid, title: rid, show, exp })));
   // "C" arrives with two different texts, so it is a conflict and has no row.
   const topic = await Promise.all([seal("A"), seal("B"), seal("C", "one"), seal("C", "two")]);
+  // A second Mac shares no pid, topic or key with the first, so neither can stand in for the other.
+  const other = second
+    ? { ...(await deriveAll(S.map((b) => b + 32))), ...(await generateSigningKey()), server: pairing.server }
+    : null;
+  const otherTopic = other ? [await seal("E", "swift test", other)] : [];
 
   const elements = new Map();
   const element = () => ({
@@ -1165,6 +1170,8 @@ async function standInPage(t, { hash = "", hold = false } = {}) {
     keys,
     pairing,
     topic,
+    other,
+    otherTopic,
     holdRelay: hold,
     holdStore: false,
     reads: [],
@@ -1179,7 +1186,8 @@ async function standInPage(t, { hash = "", hold = false } = {}) {
       listeners.hashchange();
       await page.idle();
     },
-    // The list's rows are its requests, in order: A, B, then the note for the conflict.
+    // The list's rows are its requests, in order: A, B, the second Mac's E if paired, then the note for
+    // the conflict.
     async open(n) {
       $("pending").children[n].children[0].onclick();
       await page.idle();
@@ -1207,7 +1215,7 @@ async function standInPage(t, { hash = "", hold = false } = {}) {
               const done = () => tx.oncomplete();
               if (page.holdStore) page.stores.push(done);
               else queueMicrotask(done);
-              return { result: [pairing] };
+              return { result: other ? [pairing, other] : [pairing] };
             },
           }),
         };
@@ -1222,11 +1230,12 @@ async function standInPage(t, { hash = "", hold = false } = {}) {
     fetch: (url, init) => {
       if (init.method !== "GET") {
         const reply = pending();
-        page.posts.push({ body: JSON.parse(init.body), ...reply });
+        page.posts.push({ url, body: JSON.parse(init.body), ...reply });
         return reply.promise;
       }
       const read = pending();
-      const lines = () => topic.map((message) => JSON.stringify({ event: "message", message })).join("\n");
+      const cached = other && url.includes(other.topics.data) ? otherTopic : topic;
+      const lines = () => cached.map((message) => JSON.stringify({ event: "message", message })).join("\n");
       read.answer = () => read.resolve({ ok: true, text: async () => lines() });
       page.reads.push(read);
       if (!page.holdRelay) read.answer();
@@ -1409,4 +1418,33 @@ test("page: two overlapping list loads leave one refresh timer", async (t) => {
     assert.equal(page.reads.length, reads);
     await page.answer(page.reads.at(-1));
   }
+});
+
+// The timer of the load that Refresh replaces would empty the list and then give up on filling it.
+test("page: Refresh cancels the replaced load's timer", async (t) => {
+  const page = await standInPage(t);
+  await page.tick(14000);
+  page.$("list-refresh").onclick();
+  await page.idle();
+  await page.tick(1000);
+  assert.equal(page.$("pending").children.length, 3);
+  assert.equal(page.$("list-status").textContent, "");
+});
+
+// A Mac accepts only a reply on its own topic, signed with the key it paired.
+test("page: a second Mac's request is answered as that Mac, from its row or its link", async (t) => {
+  const page = await standInPage(t, { second: true });
+  const { $, other } = page;
+  const e = (await sortData(other, page.otherTopic)).requests.get("E");
+  const signed = { pid: other.pid, rid: "E", d: "deny", sid: e.sid, digest: e.digest, exp: e.exp, ct: e.ct };
+  for (const [how, open] of [["row", () => page.open(2)], ["link", () => page.goTo("#r=E")]]) {
+    await open();
+    assert.deepEqual(page.request(), [false, "E", true, false], how);
+    $("deny").onclick();
+    await page.idle();
+    const { url, body } = page.posts.at(-1);
+    assert.equal(url, `${other.server}/${other.topics.reply}`, how);
+    assert.equal(await verifyReply(other.publicKey, signed, body.sig), true, how);
+  }
+  assert.equal(page.posts.length, 2);
 });
