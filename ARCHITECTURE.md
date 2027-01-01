@@ -288,8 +288,10 @@ Usage is in [CONTRIBUTING.md](CONTRIBUTING.md).
 - `scripts/release.sh`: builds the universal app, signs, notarizes, staples and zips it. Owner only.
 - `.github/workflows/release.yml`: on a `vX.Y.Z` tag, checks that the tag is on `main` and the
   version and build exceed the latest release, then waits for protected environment approval.
-  It runs `scripts/release.sh`, signs and publishes the update assets together, and checks the
-  stable appcast URL before updating the Homebrew tap. See [CONTRIBUTING.md](CONTRIBUTING.md#releasing-maintainers).
+  It runs `scripts/release.sh` and signs the update assets. The pinned
+  `actions/create-github-app-token` action must then mint an installation token with Contents
+  write access to `HMetcalfeW/homebrew-bellhop` before publication. Only the cask update step
+  gets that token, after verification of the published appcast. See [CONTRIBUTING.md](CONTRIBUTING.md#releasing-maintainers).
 - `scripts/worktree.sh`: creates, lists and cleans one git worktree per work item.
 
 ## 6. Dependency policy
