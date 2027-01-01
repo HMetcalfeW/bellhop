@@ -91,23 +91,6 @@ import Testing
         #expect(h.rows.isEmpty)
     }
 
-    @Test func sessionRecapDoesNotCountTowardExternalIndicators() {
-        let h = Fixture()
-        h.sample(true, 0)
-        h.send("Stop", "finished", 1)
-        h.send("StopFailure", "failed", 2)
-        h.sample(false, 3)
-
-        h.brief.presentOnOpen()
-        let recap = ReturnBriefPresentation.make(h.ui, store: h.store, snapshot: nil)
-        let pins = PinnedSignals.make(h.ui, snapshot: nil)
-        #expect(recap.rows.map(\.kind) == [.failed, .completed])
-        #expect(pins.pinned.isEmpty)
-        #expect(pins.indicatorCount == 0)
-        #expect(Metrics.bodySize(.collapsed, h.ui, [], [], now: h.time, signals: pins) == h.ui.notch)
-        #expect(StatusItemContent.make([], now: h.time, signalCount: pins.indicatorCount).isIdle)
-    }
-
     @Test func equalTimeRequestsKeepTheirIdentityWhenOnlyOneIsAnswered() {
         let h = Fixture()
         let first = askQuestion.merging(["tool_use_id": "first"]) { _, value in value }

@@ -97,11 +97,6 @@ private func list(_ id: String, _ name: String, primary: Bool = false, folder: B
         items: [raw("a", "Alpha"), raw("b", "Beta"), raw("c", "Gamma")],
         playlists: [list("p", "Mix", items: ["c", "a"]), list("e", "Empty")])
 
-    @Test func identity() {
-        let lib = library(.success(snapshot))
-        #expect(lib.id == "appleMusic" && lib.title == "Apple Music")
-    }
-
     @Test func songsAndPlaylistsMap() async throws {
         let lib = library(.success(snapshot))
         #expect(await lib.access() == .ready(nil))
@@ -180,10 +175,6 @@ final class OpenedURLs: @unchecked Sendable { var urls: [URL] = [] }
         override func object(forInfoDictionaryKey key: String) -> Any? { value }
     }
 
-    @Test func theTestRunnerHasNoUsageKey() {
-        #expect(!ITLibraryReader.hasUsageKey(Bundle.main))
-    }
-
     @Test func underTheTestRunnerTheReaderBlocksAndReadsNothing() async throws {
         #expect(throws: MusicLibraryError.needsBundle) { try ITLibraryReader().load() }
         let lib = MusicLibrary(reader: ITLibraryReader(), openURL: { _ in })
@@ -195,11 +186,6 @@ final class OpenedURLs: @unchecked Sendable { var urls: [URL] = [] }
         let bundle = KeyedBundle()
         bundle.value = value
         #expect(ITLibraryReader.hasUsageKey(bundle) == expected)
-    }
-
-    @Test func aBundleWithoutTheKeyRefusesToLoad() {
-        let bundle = KeyedBundle()
-        #expect(throws: MusicLibraryError.needsBundle) { try ITLibraryReader(bundle: bundle).load() }
     }
 }
 

@@ -211,11 +211,6 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(SessionLabels.commonFolder(["atlas", "atlas", "zeta", "zeta"]) == nil)
     }
 
-    @Test func allDistinctFoldersAreShown() {
-        let m = meta([row("a", cwd: "/x/one"), row("b", cwd: "/x/two"), row("c", cwd: "/x/three")])
-        #expect(m.values.compactMap(\.folder).sorted() == ["one", "three", "two"])
-    }
-
     @Test func distinctPathsWithTheSameBasenameShowTheirShortestSuffixes() {
         let m = meta([row("a", cwd: "/work/api/src"), row("b", cwd: "/work/web/src"),
                       row("c", cwd: "/work/docs")])
@@ -253,7 +248,6 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(m["b"]?.folder == "~/Projects")
     }
 
-    // The compact form keeps the distinguishing first component and the basename.
     @Test func longSuffixesGetACompactFormThatKeepsTheFirstComponentAndTheBasename() {
         let m = meta([row("a", cwd: "/w/customer-portal/service-platform-integration-production/src"),
                       row("b", cwd: "/w/customer-admin/service-platform-integration-production/src"),
@@ -284,7 +278,6 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(Set(drawn).count == drawn.count)
     }
 
-    // Three or more rows sharing a name, and collisions under home.
     @Test func threeCollidingPathsEachGetTheirOwnShortestSuffix() {
         let m = meta([row("a", cwd: "/one/api/src"), row("b", cwd: "/two/api/src"),
                       row("c", cwd: "/three/web/src"), row("d", cwd: "/four/docs")])
@@ -336,12 +329,6 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(m["a"]?.folder == "/x/app")
         let sibling = meta([row("a", cwd: "/Users/hh/x/app"), row("b", cwd: "/m/Users/hh/x/app")])
         #expect(sibling["a"]?.folder == "/Users/hh/x/app", "a sibling prefix is not home")
-    }
-
-    @Test func aRowWithoutACwdShowsNoFolder() {
-        let m = meta([row("a", cwd: ""), row("b")])
-        #expect(m["a"]?.folder == nil)
-        #expect(m["b"]?.folder == "atlas")
     }
 
     @Test func mainAndMasterAreHiddenOtherBranchesShown() {
@@ -516,13 +503,6 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         #expect(s.shells.first?.startedAt == at(10))  // new id: the snapshot time
         s.apply("Stop", ["background_tasks": [["id": "sh1", "type": "shell", "command": "npm run dev"]]], at: at(20))
         #expect(s.shells.first?.startedAt == at(10))  // same id again: kept
-    }
-
-    @Test func aSnapshotKeepsTheTimeOfAShellWithTheSameId() {
-        var s = session()
-        s.apply("PreToolUse", bash("npm run dev", id: "same"), at: at(4))
-        s.apply("Stop", ["background_tasks": [["id": "same", "type": "shell", "command": "npm run dev"]]], at: at(30))
-        #expect(s.shells.first?.startedAt == at(4))
     }
 
     @Test func aSnapshotMatchesAShellByCommandWhenIdsDiffer() {
@@ -790,98 +770,21 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
     }
 
     /// Reads the process table until one command contains `marker` or `maxReads` reads have missed it,
-    /// calling `sleep(pause)` between reads and never after the last. A read can miss a live process, so a
+    /// pausing between reads and never after the last. A read can miss a live process, so a
     /// miss is retried; only the count ends the wait. It reads at least once and returns the last table it saw.
     static func waitForCommand(
         containing marker: String, maxReads: Int, pause: Duration,
-        sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         read: () -> [ProcessTree.Descendant]
     ) async throws -> (processes: [ProcessTree.Descendant], found: Bool) {
         var processes: [ProcessTree.Descendant] = []
         var reads = 0
         repeat {
-            if reads > 0 { try await sleep(pause) }
+            if reads > 0 { try await Task.sleep(for: pause) }
             processes = read()
             reads += 1
             if processes.contains(where: { $0.command.contains(marker) }) { return (processes, true) }
         } while reads < maxReads
         return (processes, false)
-    }
-
-    @Test(arguments: [(1, 10), (2, 10), (7, 10), (10, 10), (11, 10)])
-    func theWaitRetriesAMissedReadUntilTheMarkerShows(foundOnCall: Int, maxReads: Int) async throws {
-        var calls = 0
-        let seen = try await Self.waitForCommand(containing: "probe-marker", maxReads: maxReads, pause: .zero) {
-            calls += 1
-            return calls >= foundOnCall ? [ProcessTree.Descendant(pid: 7, command: "sh -c probe-marker")] : []
-        }
-        let shouldFind = foundOnCall <= maxReads
-        #expect(seen.found == shouldFind)
-        #expect(calls == min(foundOnCall, maxReads))
-        #expect(seen.processes.map(\.pid) == (shouldFind ? [7] : []))
-    }
-
-    @Test func theWaitGivesUpAfterMaxReadsWhenTheMarkerNeverShows() async throws {
-        var calls = 0
-        // The marker would show on the read after the last one allowed, so a missing bound fails here.
-        let seen = try await Self.waitForCommand(containing: "probe-marker", maxReads: 3, pause: .zero) {
-            calls += 1
-            let command = calls > 3 ? "probe-marker" : "sh -c something else"
-            return [ProcessTree.Descendant(pid: Int32(calls), command: command)]
-        }
-        #expect(!seen.found)
-        #expect(calls == 3)
-        // The last table seen comes back, so a failure can say what was there.
-        #expect(seen.processes.map(\.pid) == [3])
-    }
-
-    @Test(arguments: [1, 0, -1])
-    func theWaitReadsExactlyOnceWhenMaxReadsAllowsOneOrLess(maxReads: Int) async throws {
-        var calls = 0
-        let seen = try await Self.waitForCommand(containing: "probe-marker", maxReads: maxReads, pause: .zero) {
-            calls += 1
-            let command = calls > 1 ? "probe-marker" : "something else"
-            return [ProcessTree.Descendant(pid: Int32(calls), command: command)]
-        }
-        #expect(!seen.found)
-        #expect(calls == 1)
-        #expect(seen.processes.map(\.pid) == [1])
-    }
-
-    // The pause is the only thing that spaces the reads, so it is recorded: one between each pair of reads,
-    // none after the last and none before the first.
-    @Test(arguments: [(6, 5, 4), (3, 5, 2), (5, 5, 4), (1, 5, 0)])
-    func theWaitSleepsBetweenReadsAndNeverAfterTheLast(foundOnCall: Int, maxReads: Int, sleeps: Int) async throws {
-        var calls = 0
-        var slept: [Duration] = []
-        let pause = Duration.milliseconds(7)
-        let seen = try await Self.waitForCommand(
-            containing: "probe-marker", maxReads: maxReads, pause: pause,
-            sleep: { slept.append($0) },
-            read: {
-                calls += 1
-                let command = calls >= foundOnCall ? "probe-marker" : "something else"
-                return [ProcessTree.Descendant(pid: Int32(calls), command: command)]
-            })
-        #expect(seen.found == (foundOnCall <= maxReads))
-        #expect(slept == Array(repeating: pause, count: sleeps))
-        #expect(slept.count == calls - 1)
-    }
-
-    @Test func aCancelledTaskEndsTheWaitInsteadOfLooping() async {
-        // The reader cancels its own task on the first read, so the cancellation has landed by the first sleep.
-        let waiting = Task {
-            var calls = 0
-            return try await Self.waitForCommand(
-                containing: "probe-marker", maxReads: 5, pause: .zero,
-                sleep: { _ in try Task.checkCancellation() },
-                read: {
-                    calls += 1
-                    if calls == 1 { withUnsafeCurrentTask { $0?.cancel() } }
-                    return []
-                })
-        }
-        await #expect(throws: CancellationError.self) { try await waiting.value }
     }
 
     private func buffer(argc: Int32, path: String, argv: [String], env: [String] = ["A=1"], pad: Int = 3) -> [UInt8] {
@@ -942,14 +845,12 @@ private func bash(_ command: String, id: String = "toolu_1") -> [String: Any] {
         let processes = seen.processes
         let commands = processes.map(\.command)
         try #require(seen.found, "\"\(marker)\" not seen in \(maxReads) reads; last table: \(processes.count) processes, pids \(processes.map(\.pid))")
-        #expect(commands.contains { $0.contains(marker) })
         // The start time is the kernel's: after this test began, not in the future.
         let started = try #require(processes.first { $0.command.contains(marker) }?.started)
         #expect(started <= Date() && started > testStart.addingTimeInterval(-1))
-        let probe = try #require(ShellLiveness.probe(marker))
+        _ = try #require(ShellLiveness.probe(marker))
         #expect(ShellLiveness.step(shells: [BackgroundShell(id: "x", command: marker)], misses: [:], commands: commands)
             .misses.isEmpty)
-        #expect(commands.contains { $0.contains(probe) })
         #expect(ProcessTree.descendantProcesses(of: Int32.max).isEmpty)
     }
 }

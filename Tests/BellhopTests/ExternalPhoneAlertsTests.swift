@@ -575,7 +575,7 @@ private final class ExternalPhoneRig {
         #expect(rig.transport.attempts.count == 5)
     }
 
-    enum ChangeBeforePhoneDelivery: CaseIterable { case none, dismiss, replace }
+    enum ChangeBeforePhoneDelivery: CaseIterable { case none, dismiss, replace, expire, shutdown }
 
     @MainActor
     @Test(arguments: ChangeBeforePhoneDelivery.allCases)
@@ -619,44 +619,13 @@ private final class ExternalPhoneRig {
             let replacement = try rig.makeNotice(id: notice.id, eventID: "replacement", worktree: "", reconcile: true)
             #expect(store.applySnapshot(source: "doorman", notices: [replacement], generation: rig.generation)
                     == .snapshotOK(accepted: 1))
+        case .expire:
+            rig.storeNowUnix = notice.expiresAtUnix
+        case .shutdown:
+            store.deactivate()
         }
         if change != .none {
             await #expect(throws: PhoneNotifications.Failure.cancelled) { try await delivery.value.get() }
-            #expect(rig.transport.attempts.isEmpty)
-        }
-    }
-
-    @MainActor
-    @Test func queuedDeliveryRechecksTheSignalBeforeStartingTransport() async throws {
-        enum Change: CaseIterable { case dismiss, replace, expire, shutdown }
-        for change in Change.allCases {
-            let rig = try ExternalPhoneRig()
-            let store = rig.externalStore
-            store.onAlert = nil
-            let notice = try rig.makeNotice(worktree: "")
-            #expect(store.applySnapshot(source: "doorman", notices: [notice], generation: rig.generation)
-                    == .snapshotOK(accepted: 1))
-            let current = store.activeSnapshot()
-            let order = try #require(current.notices.first?.receivedOrder)
-            let behavior = try #require(notice.behavior)
-            let event = ExternalAlertEvent(source: "doorman", notice: notice, behavior: behavior, generation: current.generation)
-            let queued = try #require(rig.service.externalAlert(event) {
-                let latest = store.activeSnapshot()
-                return latest.generation == current.generation && latest.notices.contains { $0.receivedOrder == order }
-            })
-            switch change {
-            case .dismiss:
-                #expect(store.dismiss(source: "doorman", id: notice.id, receivedOrder: order))
-            case .replace:
-                let replacement = try rig.makeNotice(eventID: "replacement", worktree: "", reconcile: true)
-                #expect(store.applySnapshot(source: "doorman", notices: [replacement], generation: rig.generation)
-                        == .snapshotOK(accepted: 1))
-            case .expire:
-                rig.storeNowUnix = notice.expiresAtUnix
-            case .shutdown:
-                store.deactivate()
-            }
-            await #expect(throws: PhoneNotifications.Failure.cancelled) { try await queued.value.get() }
             #expect(rig.transport.attempts.isEmpty)
         }
     }

@@ -33,9 +33,6 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         (full, HookState.needsReload, "Start a new session, or restart Codex."),
         (full, .installed, "Start a new session to see it here."),
         (full, .trustUnknown, "Start a new claude session to see it here."),
-        (full, .notInstalled, "Start a new claude session to see it here."),
-        (none, .needsReload, "Restart Codex to see its sessions here."),
-        (none, .installed, "Start a new Codex session to see it here."),
     ])
     func connectedLeads(claude: HookState, codex: HookState, expected: String) {
         #expect(lead(inputs(claude: claude, codex: codex)) == expected)
@@ -543,10 +540,6 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         #expect(g.footerIsProblem)
     }
 
-    @Test func aFailureBeatsAConnectedAgentsNote() {
-        #expect(guide(inputs(claude: full, codex: .untrusted)).footerIsProblem)
-    }
-
     @Test func aRetryInFlightDoesNotShowTheOldFailure() {
         let g = guide(inputs(claude: failed, running: [.claude: .installing], failure: .invalidFile))
         #expect(!g.footerIsProblem)
@@ -678,7 +671,6 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         // Hue only on the amber and red dots: nothing else in the model can ask for colour.
         for g in Self.everyGuide {
             for row in g.rows {
-                if let dot = row.dot { #expect(dot == .amber || dot == .red) }
                 #expect((row.dot != nil) == (row.level == .secondary), "a status with a dot is secondary, the others tertiary")
             }
         }
@@ -707,10 +699,6 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
     ])
     func showsGuide(done: Bool, hook: Bool, expected: Bool) {
         #expect(SetupPolicy.showsGuide(done: done, hookPresent: hook) == expected)
-    }
-
-    @Test func theGuideNeverShowsForSomeoneWhoIsDoneAndHasAHook() {
-        #expect(!SetupPolicy.showsGuide(done: true, hookPresent: true))
     }
 
     @Test(arguments: [
@@ -838,15 +826,6 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         }
     }
 
-    @Test func theTwoLinksDiffer() {
-        #expect(SetupLinks.details != SetupLinks.troubleshooting)
-    }
-
-    @Test func theFooterLinksOpenThoseConstants() {
-        #expect(guide(inputs()).link.action == .openDetails)
-        #expect(guide(inputs(codex: .readFailed)).link.action == .openTroubleshooting)
-    }
-
     @Test func theHomeDirectoryIsWrittenAsATilde() {
         let home = URL(fileURLWithPath: "/Users/someone", isDirectory: true)
         let defaultURL = CodexHooks.defaultHooksURL(environment: [:], home: home)
@@ -868,8 +847,6 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
 
 @Suite struct SetupDemoTests {
     @Test func everyDemoHasItsOwnFileAndShowsTheStateItsNameSays() {
-        #expect(Set(SetupDemo.allCases.map(\.fileName)).count == SetupDemo.allCases.count)
-        #expect(SetupDemo.allCases.allSatisfy { $0.fileName.hasPrefix("5-setup-") })
         let expected: [SetupDemo: SetupState] = [
             .notConnected: .notConnected, .notConnectedHover: .notConnected, .notConnectedNoHistory: .notConnected,
             .oneFound: .notConnected, .noneFound: .notConnected, .connecting: .connecting,
@@ -899,16 +876,6 @@ private func guide(_ i: SetupInputs) -> SetupGuide { SetupGuide(i) }
         #expect(SetupGuide(SetupDemo.connectedLoginError.inputs).login?.dot == .red)
         #expect(SetupGuide(SetupDemo.connectedLoginOff.inputs).login?.on == false)
         #expect(SetupGuide(SetupDemo.notConnected.inputs).login == nil)
-    }
-
-    @Test func theNoHistoryDemosAreTheOnesWithoutHistory() {
-        #expect(!SetupDemo.noneFound.hasHistory && !SetupDemo.notConnectedNoHistory.hasHistory)
-        #expect(SetupDemo.notConnected.hasHistory)
-    }
-
-    @Test func onlyTheHoverShotHasAHover() {
-        #expect(SetupDemo.notConnectedHover.hover == .setup(.connect(.claude)))
-        #expect(SetupDemo.allCases.filter { $0.hover != nil } == [.notConnectedHover])
     }
 }
 

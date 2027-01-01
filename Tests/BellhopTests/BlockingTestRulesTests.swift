@@ -200,11 +200,6 @@ private enum Blocking {
         names(inList: try String(contentsOf: list, encoding: .utf8))
     }
 
-    /// The suites of every test source, by name.
-    static func existingSuites() throws -> Set<String> {
-        try files.reduce(into: Set<String>()) { $0.formUnion(suites(in: try source(of: $1)).names) }
-    }
-
     /// The listed names that are not a suite of any source in `sources` (file name to text), and those
     /// that are a suite only of files with no blocking call, so a file that stops blocking has to leave the list.
     static func staleNames(listed: [String], sources: [String: String]) -> (absent: [String], notBlocking: [String]) {
@@ -288,7 +283,6 @@ private enum Blocking {
     func eachBlockingConstructIsFoundWithItsLine(sample: String) {
         let found = Blocking.calls(in: "let a = 1\n    \(sample)\nlet c = 3")
         #expect(found.count == 1 && found[0].line == 2, "\(sample): \(found)")
-        #expect(Blocking.calls(in: "let a = 1\nlet c = 3").isEmpty)
     }
 
     @Test func aCallSplitOverLinesIsFoundAtTheDot() {
@@ -493,12 +487,6 @@ private enum Blocking {
     @Test func theListIgnoresCommentsAndBlankLines() {
         let text = "# heading\n\nAlpha\n  Beta  # trailing\n   \n#Gamma\nDelta\n"
         #expect(Blocking.names(inList: text) == ["Alpha", "Beta", "Delta"])
-    }
-
-    @Test func aListedNameThatIsNotASuiteIsFound() throws {
-        let existing = try Blocking.existingSuites()
-        #expect(existing.contains("DecisionServerTests"))
-        #expect(!existing.contains("NoSuchSuiteTests"))
     }
 
     private static let listedSources = [

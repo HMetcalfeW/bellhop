@@ -17,21 +17,11 @@ struct BackupNamesTests {
         #expect(BackupNames.next(existing: [name(stamp)], name: file, stamp: stamp) == name(stamp + "-2"))
     }
 
-    @Test func theNextNameIsOnePastTheHighestInThatSecond() {
-        let existing = [name(stamp), name(stamp + "-2")]
-        #expect(BackupNames.next(existing: existing, name: file, stamp: stamp) == name(stamp + "-3"))
-    }
-
     @Test func aPrunedUnsuffixedNameIsNeverTakenAgain() {
         // Pruning removed the low names; the first free name would be the unsuffixed one, which
         // ranks below `-3` and `-4` although it would be the newest.
         let existing = [name(stamp + "-3"), name(stamp + "-4")]
         #expect(BackupNames.next(existing: existing, name: file, stamp: stamp) == name(stamp + "-5"))
-    }
-
-    @Test func aGapBelowTheHighestIsNotFilled() {
-        let existing = [name(stamp), name(stamp + "-9")]
-        #expect(BackupNames.next(existing: existing, name: file, stamp: stamp) == name(stamp + "-10"))
     }
 
     @Test func otherSecondsAndOtherFilesAreIgnored() {

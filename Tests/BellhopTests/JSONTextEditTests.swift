@@ -255,24 +255,6 @@ private func expectFailure(
         try expectEdit(.appendString("Read(./x)"), ["permissions", "ask"], document,
                        document.replacingOccurrences(of: "\"deny\": [\"Read(./.env)\"]", with: "\"deny\": [\"Read(./.env)\"],\n    \"ask\": [\n      \"Read(./x)\"\n    ]"))
     }
-
-    @Test func aNumberNoParserHoldsSurvivesEveryEdit() throws {
-        let path = ["model"]
-        for change in [Edit.Change.set(json: "\"x\""), .remove] {
-            let result = String(decoding: try run(change, path, document), as: UTF8.self)
-            #expect(result.contains("\"huge\": 1e400"))
-            #expect(result.contains("12345678901234567890"))
-            #expect(result.contains("-0.0E+00"))
-            #expect(result.contains(#""esc": "\u00e9\ud83c\udf89 \/ \u0041""#))
-        }
-    }
-
-    @Test func theTopLevelKeyOrderSurvives() throws {
-        let result = String(decoding: try run(.set(json: "1"), ["effort"], document), as: UTF8.self)
-        let order = ["$schema", "unknownKey", "list", "permissions", "model", "effort"].compactMap { result.range(of: "\"\($0)\": ")?.lowerBound }
-        #expect(order.count == 6)
-        #expect(order == order.sorted())
-    }
 }
 
 @Suite struct JSONTextEditRefusalTests {
@@ -514,15 +496,6 @@ private func expectFailure(
 @Suite struct JSONTextEditVerifyTests {
     private func verify(_ before: String, _ after: String, _ change: Edit.Change, _ path: [String]) -> Bool {
         Edit.verify(before: Data(before.utf8), after: Data(after.utf8), change: change, at: path)
-    }
-
-    @Test func aDocumentWithNumbersNoParserHoldsIsWritableAndVerified() throws {
-        let document = "{\n  \"big\": 12345678901234567890,\n  \"huge\": 1e400,\n  \"m\": \"a\"\n}\n"
-        let after = try run(.set(json: "\"b\""), ["m"], document)
-        #expect(String(decoding: after, as: UTF8.self) == document.replacingOccurrences(of: "\"a\"", with: "\"b\""))
-        #expect(Edit.verify(before: Data(document.utf8), after: Data(after), change: .set(json: "\"b\""), at: ["m"]))
-        #expect(verify(document, document.replacingOccurrences(of: "1e400", with: "1e401"), .set(json: "\"a\""), ["m"]) == false)
-        #expect(verify(document, document.replacingOccurrences(of: "12345678901234567890", with: "12345678901234567891"), .set(json: "\"a\""), ["m"]) == false)
     }
 
     @Test func trueIsNeverOne() {

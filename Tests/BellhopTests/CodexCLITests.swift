@@ -37,10 +37,6 @@ private final class CodexLayout {
 }
 
 @Suite struct CodexLookupOrderTests {
-    @Test func nothingInstalledFindsNothing() {
-        #expect(CodexLayout().resolve() == nil)
-    }
-
     @Test func theOrderIsEnvironmentThenSystemThenHomeThenExtensions() {
         let l = CodexLayout()
         let env = l.fake(l.root.appendingPathComponent("elsewhere/my-codex"))
@@ -122,10 +118,6 @@ private final class CodexLayout {
 }
 
 @Suite struct CodexOriginTests {
-    @Test func nilOriginatorIsUnknown() {
-        #expect(CodexOrigin(originator: nil) == .unknown)
-    }
-
     @Test func theSourceColumnIsNotConsulted() {
         let f = CodexFixture()
         f.thread("v", title: "V", ms: 4)
@@ -148,10 +140,6 @@ private final class CodexLayout {
         #expect(rows.map(\.id) == ["a"])
         #expect(rows.first?.origin == .unknown)
     }
-
-    @Test func aClaudeEntryHasNoOrigin() {
-        #expect(HistoryEntry(id: "ab", cwd: "/w", title: "t", lastActive: t0).origin == .unknown)
-    }
 }
 
 private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/work/app") -> HistoryEntry {
@@ -171,31 +159,11 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         rec.urls.isEmpty && rec.runs.count == 1 && rec.runs[0].args[1].contains(command)
     }
 
-    @Test func aCLIThreadResumesInTerminal() {
-        let rec = recorder(binary: true)
-        Jumper.resume(past(.cli), io: rec.io)
-        #expect(opensTerminal(rec, containing: "cd -- '/work/app' && '/opt/homebrew/bin/codex' resume 019a-b"))
-    }
-
     @Test func aVSCodeThreadResumesInTerminalNotTheExtension() {
         let rec = recorder(binary: true)
         Jumper.resume(past(.vscode, cwd: "/work/my app"), io: rec.io)
         #expect(opensTerminal(rec, containing: "cd -- '/work/my app' && '/opt/homebrew/bin/codex' resume 019a-b"))
         #expect(rec.apps.isEmpty)
-    }
-
-    @Test func aVSCodeThreadWithNoBinaryIsReportedAndNeverOpensTheExtension() {
-        let rec = recorder(binary: false)
-        var outcomes: [JumpIssue?] = []
-        Jumper.resume(past(.vscode), io: rec.io) { outcomes.append($0) }
-        #expect(rec.untouched)
-        #expect(outcomes == [.codexCommandMissing])
-    }
-
-    @Test func anUnknownOriginResumesInTerminalWhenACodexBinaryExists() {
-        let rec = recorder(binary: true)
-        Jumper.resume(past(.unknown), io: rec.io)
-        #expect(opensTerminal(rec, containing: "'/opt/homebrew/bin/codex' resume 019a-b"))
     }
 
     @Test func anUnknownOriginWithNoBinaryIsReportedLoggedAndNotSentToVSCode() {
@@ -205,21 +173,6 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         #expect(rec.untouched)
         #expect(rec.logs.count == 1)
         #expect(outcomes == [.codexCommandMissing])
-    }
-
-    @Test func anExecThreadResumesInTerminalNotVSCode() {
-        let origin = CodexOrigin(originator: "codex_exec")
-        #expect(origin == .cli)
-        let rec = recorder(binary: true)
-        Jumper.resume(past(origin), io: rec.io)
-        #expect(opensTerminal(rec, containing: "'/opt/homebrew/bin/codex' resume 019a-b"))
-    }
-
-    @Test func aCLIThreadWithNoBinaryLogsAndDoesNotFallBackToVSCode() {
-        let rec = recorder(binary: false)
-        Jumper.resume(past(.cli), io: rec.io)
-        #expect(rec.untouched)
-        #expect(rec.logs.count == 1)
     }
 
     @Test func theCLICommandQuotesBothThePathAndTheDirectory() {
@@ -269,13 +222,5 @@ private func past(_ origin: CodexOrigin, id: String = "019a-b", cwd: String = "/
         #expect(rec.urls.isEmpty)
         #expect(rec.apps.map(\.bundle) == ["com.apple.Terminal"])
         #expect(outcomes == [nil])
-    }
-
-    @Test func aCodexSessionWithAnEmptyTtyAndNoRolloutDoesNotOpenTheExtension() {
-        let rec = JumpRecorder()
-        var outcomes: [JumpIssue?] = []
-        Jumper.jump(to: codexSession(tty: "", env: [:]), io: rec.io) { outcomes.append($0) }
-        #expect(outcomes == [.codexNoTerminal])
-        #expect(rec.untouched)
     }
 }

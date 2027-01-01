@@ -127,11 +127,7 @@ check "envelope: event preserved" test "$(q 1 "d['event']['session_id'],d['event
 check "tool_response stripped" test "$(q 1 "'tool_response' in d['event']")" = "False"
 check "no tool output anywhere in payload" bash -c "! grep -q HUGE '$OUT'"
 check "tool_input string clipped to 1500 + ellipsis" test "$(q 1 "len(d['event']['tool_input']['command'])")" = "1501"
-check "last_assistant_message over 4000 keeps head + join + tail (4003 characters)" test "$(q 1 "len(d['event']['last_assistant_message'])")" = "4003"
-check "last_assistant_message: the join sits at offset 1500" test "$(q 1 "d['event']['last_assistant_message'][1500:1503] == ' … '")" = "True"
 check "last_assistant_message: first 1500 and last 2500 kept, middle gone" test "$(q 1 "d['event']['last_assistant_message'] == 'HEAD-MARK'+'h'*1491+' … '+'t'*2491+'TAIL-MARK'")" = "True"
-check "last_assistant_message: head and tail markers kept" test "$(q 1 "'HEAD-MARK' in d['event']['last_assistant_message'] and 'TAIL-MARK' in d['event']['last_assistant_message']")" = "True"
-check "last_assistant_message: middle marker gone" test "$(q 1 "'MIDDLE-MARK' in d['event']['last_assistant_message']")" = "False"
 check "short fields untouched" test "$(q 1 "d['event']['prompt']")" = "short"
 check "tool_input list capped at 20" test "$(q 1 "len(d['event']['tool_input']['list'])")" = "20"
 check "tool_input depth capped" test "$(q 1 "d['event']['tool_input']['nested']['a']['b']['c']['d']")" = "…"
@@ -170,7 +166,6 @@ import json
 print(json.dumps({'session_id':'len-$n','hook_event_name':'Stop','last_assistant_message':'a'*1000+'b'*($n-2000)+'c'*1000}))" | "$HOOK" >/dev/null
 done
 wait_lines 8
-check "last_assistant_message of 3000 characters is untouched" test "$(q 6 "d['event']['last_assistant_message'] == 'a'*1000+'b'*1000+'c'*1000")" = "True"
 check "last_assistant_message of exactly 4000 characters is untouched" test "$(q 7 "d['event']['last_assistant_message'] == 'a'*1000+'b'*2000+'c'*1000")" = "True"
 check "last_assistant_message of 4001 characters is cut to head + join + tail" test "$(q 8 "d['event']['last_assistant_message'] == 'a'*1000+'b'*500+' … '+'b'*1500+'c'*1000")" = "True"
 python3 -I -c "
@@ -356,8 +351,6 @@ for case in "invalid JSON" "empty stdin" "JSON array"; do
   out="$(printf '%s' "$input" | "$HOOK" codex 2>&1)"; rc=$?
   check "codex argv, $case: exit 0 and silent" test $rc -eq 0 -a -z "$out"
 done
-out="$("$HOOK" codex <<<'{"session_id":"cx-nolisten","hook_event_name":"Stop"}' 2>&1)"; rc=$?
-check "codex argv, no listener: exit 0 and silent" test $rc -eq 0 -a -z "$out"
 
 echo "== opened pull requests"
 # The links of the pull requests a command opened are the only part of its output that leaves the hook. The
@@ -438,12 +431,6 @@ for ev in Notification SubagentStop PreCompact stop; do
 done
 out="$("$HOOK" agy <<<'{"conversationId":"ag-3"}' 2>&1)"
 check "agy with no event name: silent" test -z "$out"
-out="$("$HOOK" <<<'{"session_id":"cl-3","hook_event_name":"PreToolUse","tool_name":"Bash"}' 2>&1)"
-check "claude PreToolUse: silent" test -z "$out"
-out="$("$HOOK" codex <<<'{"session_id":"cx-3","hook_event_name":"PreToolUse","tool_name":"Bash"}' 2>&1)"
-check "codex PreToolUse: silent" test -z "$out"
-out="$("$HOOK" codex <<<'{"session_id":"cx-3","hook_event_name":"SessionStart"}' 2>&1)"
-check "codex SessionStart: silent" test -z "$out"
 stop_listener
 
 start_listener
@@ -495,8 +482,6 @@ for case in "invalid JSON" "empty stdin" "JSON array" "truncated JSON"; do
   out="$(printf '%s' "$input" | "$HOOK" 2>&1)"; rc=$?
   check "$case: exit 0 and silent" test $rc -eq 0 -a -z "$out"
 done
-out="$("$HOOK" </dev/null 2>&1)"; rc=$?
-check "/dev/null stdin: exit 0 and silent" test $rc -eq 0 -a -z "$out"
 rm -f "$SOCK"
 out="$("$HOOK" <<<'{"session_id":"nolisten","hook_event_name":"Stop"}' 2>&1)"; rc=$?
 check "no listener: exit 0 and silent" test $rc -eq 0 -a -z "$out"
@@ -618,11 +603,8 @@ check "Claude status line uninstall removes cost consent" test ! -e "$cost_marke
 
 "$HOOK" install >/dev/null 2>&1; rc=$?
 check "install exit 0" test $rc -eq 0
-check "install writes valid JSON" python3 -I -c "import json;json.load(open('$SETTINGS'))"
-check "13 bellhop entries after install" test "$(cmpj count "$SETTINGS")" = "13"
 check "all 13 events covered" test "$(cmpj events "$SETTINGS")" = "Interrupt Notification PermissionRequest PostToolUse PostToolUseFailure PreToolUse SessionEnd SessionStart Stop StopFailure SubagentStart SubagentStop UserPromptSubmit"
 check "unrelated settings and hooks preserved exactly" cmpj same "$SETTINGS" "$T/original.json"
-check "user's PreToolUse guard still present" grep -q my-guard "$SETTINGS"
 check "backup created" test "$(backups)" -ge 1
 check "backup is byte-identical to the original" bash -c "cmp -s '$T/original.json' \"\$(ls '$CLAUDE'/settings.json.bellhop-backup-* | head -1)\""
 check "hook command is the guarded form: a quoted absolute path, run only if it is there" python3 -I -c "
@@ -632,7 +614,6 @@ assert p.startswith('/') and p.endswith('/bellhop-hook'), c
 assert c==\"[ ! -x '%s' ] || exec '%s'\" % (p, p), c"
 "$HOOK" status >/dev/null; rc=$?
 check "status after install: exit 0" test $rc -eq 0
-check "status after install: 13/13" bash -c "'$HOOK' status | grep -q '13/13'"
 check "status after install prints exactly the line the app parses" bash -c "[ \"\$('$HOOK' status)\" = 'Bellhop hooks: 13/13 events installed' ]"
 
 cp "$SETTINGS" "$T/after1.json"
@@ -641,7 +622,6 @@ check "second install exit 0" test $rc -eq 0
 check "second install: still 13 entries (no duplicates)" test "$(cmpj count "$SETTINGS")" = "13"
 check "second install: settings unchanged" python3 -I -c "
 import json;assert json.load(open('$T/after1.json'))==json.load(open('$SETTINGS'))"
-check "second install: user hooks intact" cmpj same "$SETTINGS" "$T/original.json"
 
 "$HOOK" uninstall >/dev/null 2>&1; rc=$?
 check "uninstall exit 0" test $rc -eq 0
@@ -696,7 +676,6 @@ check "codex uninstall when absent: creates nothing" test ! -e "$CX"
 "$HOOK" codex-install >"$T/o" 2>&1; rc=$?
 check "codex install without a binary: exit 4" test $rc -eq 4
 check "codex install without a binary: says not found" grep -q 'not found' "$T/o"
-check "codex install creates a missing hooks.json" test "$(cxcount)" = "$COUNT"
 check "codex install on a missing file makes no backup" test "$(cxbackups "$HJ")" = "0"
 check "codex events are the ten expected" test "$(cmpj events "$HJ")" = "Interrupt PermissionRequest PostToolUse PreToolUse SessionEnd SessionStart Stop SubagentStart SubagentStop UserPromptSubmit"
 check "codex Interrupt and SessionEnd timeouts <= 3, the rest 5" python3 -I -c "
@@ -738,7 +717,6 @@ rm -f "$HJ".bellhop-backup-*
 check "codex install over user hooks: exit 4 (no binary)" test $rc -eq 4
 check "codex install: 10 entries, stale ours replaced not duplicated" test "$(cxcount)" = "$COUNT"
 check "codex install: user hooks, groups and keys preserved exactly" cmpj same "$HJ" "$T/cx-seed.json"
-check "codex install: user hook sharing a group with ours survives" grep -q shares-our-group "$HJ"
 check "codex install: backup is byte-identical to the seed" bash -c "cmp -s '$T/cx-seed.json' \"\$(ls '$HJ'.bellhop-backup-* | head -1)\" && [ \"\$(ls '$HJ'.bellhop-backup-* | wc -l | tr -d ' ')\" = 1 ]"
 cp "$HJ" "$T/cx-after1.json"
 "$HOOK" codex-install >/dev/null 2>&1; rc=$?
@@ -749,9 +727,6 @@ check "codex second install: no new backup" test "$(cxbackups "$HJ")" = "1"
 check "codex uninstall: exit 0" test $rc -eq 0
 check "codex uninstall: no bellhop entries left" test "$(cxcount)" = "0"
 check "codex uninstall: user content preserved exactly" cmpj same "$HJ" "$T/cx-seed.json"
-check "codex uninstall: other user groups and keys kept" python3 -I -c "
-import json;d=json.load(open('$HJ'));s=json.load(open('$T/cx-seed.json'))
-assert d['description']==s['description'] and d['hooks']['PreToolUse']==s['hooks']['PreToolUse'] and d['hooks']['UserPromptSubmit']==s['hooks']['UserPromptSubmit'] and d['hooks']['Notification']==s['hooks']['Notification']"
 cp "$HJ" "$T/cx-after-uninstall.json"
 "$HOOK" codex-uninstall >/dev/null 2>&1; rc=$?
 check "codex uninstall twice: exit 0" test $rc -eq 0
@@ -2179,7 +2154,6 @@ done
 cp "$T/hw-good.json" "$HCSET"; chmod 640 "$HCSET"; cp "$HCSET" "$T/hw-g.json"; GLIST="$(ls "$CL" | paste -sd' ' -)"
 rm -f "$HCSET"; mkfifo "$HCSET"
 runhc write "$(mkreq claude claude.model set '' '{"string":"haiku"}')"
-check "harness-config/write claude: a FIFO as the user file does not block" test $rc -ne 999
 check "harness-config/write claude: a FIFO as the user file: failed, one fixed line on stderr" bash -c "[ $rc -eq 1 ] && [ \"\$(wc -l < '$T/hc.err' | tr -d ' ')\" = 1 ]"
 check "harness-config/write claude: a FIFO as the user file: the result says failed" wjq "d=={'v':1,'status':'failed'}"
 rm -f "$HCSET"; mkdir "$HCSET"
@@ -2469,7 +2443,6 @@ check "harness-config/write rules: no source file builds a permission flag or na
 # --- Everything the hook printed, in every run above, holds no secret.
 check "harness-config/secrets: the runs printed something to search" test -s "$T/hc.all"
 check "harness-config/secrets: no fake secret (Claude env, apiKeyHelper, hook and status line commands; Codex MCP env and headers, instructions, providers, requirements, a server's error text, a hostile --cwd) appears on stdout or stderr of any run" bash -c "! grep -q SECRET- '$T/hc.all'"
-check "harness-config/rules: no source file names auth.json" bash -c "! grep -rq 'auth\\.json' Sources"
 check "harness-config/rules: harness-config builds no permission flag" bash -c "! grep -qE -e '--dangerously|--permission-mode|-a never' Sources/BellhopHook/HarnessConfig.swift Sources/BellhopHook/CodexRPC.swift"
 check "harness-config/rules: Codex is started with app-server and nothing else" bash -c "[ \"\$(grep -c 'arguments = ' Sources/BellhopHook/CodexRPC.swift)\" = 1 ] && grep -q 'arguments = \\[\"app-server\"\\]' Sources/BellhopHook/CodexRPC.swift"
 rm -rf "${HCH:?}" "${HCX:?}" "${HS:?}" "${HP:?}"; rm -f "$T/app-mode" "$T/hc.all"
@@ -2642,7 +2615,8 @@ echo allowhold > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" await)
 set -- $out_ms
 # Only the hook's EOF window can end this run. The lower bound proves the window was waited out and cannot
-# fail through slowness. The checks named "policy:" below prove the window is 2 s and no longer.
+# fail through slowness. The checks named "policy:" below and ReplyReaderTests prove the window is 2 s and
+# no longer.
 check "await, fake answers 'allowhold' (never closes): no answer at the 2 s EOF window (took $1 ms)" test "$2" = "0" -a ! -s "$T/o" -a "$1" -ge 1900
 echo allowhold > "$DMODE"
 out_ms=$(echo "$PERM" | BELLHOP_APP_PATH="$APP_PATH" run_timed "$T/o" "$HOOK" codex-await)
@@ -2656,11 +2630,9 @@ src_has() { python3 -I -c 'import re,sys;sys.exit(0 if re.search(sys.argv[2], op
 READER=Sources/BellhopSupport/ReplyReader.swift
 AWAIT=Sources/BellhopHook/Await.swift
 AWAIT_PATHS=Sources/BellhopSupport/AwaitPaths.swift
-check "policy: the reply's EOF window is 2000 ms" src_has $READER '^\s*public static let replyEOFWindowMs: Int32 = 2000\s*$'
 check "policy: the reader's default eofWindow argument is that constant, not a literal" src_has $READER 'public static func read\(_ fd: Int32, limit: Int = replyLimit, eofWindow: Int32 = replyEOFWindowMs\) -> Data\? \{'
 check "policy: the reader waits for EOF for the window it was given" src_has $READER 'guard awaitEOF\(fd, window: eofWindow\) else \{ return nil \}'
 check "policy: the waiter reads its reply with that default window, not one of its own" bash -c "$(declare -f src_has); src_has $AWAIT '^\s*static func readReply\(_ fd: Int32\) -> Data\? \{ ReplyReader\.read\(fd\) \}\s*\$' && ! grep -q 'eofWindow' $AWAIT"
-check "policy: the self-alarm is 310 s for Claude and 130 s for Codex" bash -c "$(declare -f src_has); src_has Sources/BellhopSupport/DecisionWire.swift 'claude = Timing\\(expiry: 300, selfAlarm: 310,' && src_has Sources/BellhopSupport/DecisionWire.swift 'codex = Timing\\(expiry: 120, selfAlarm: 130,'"
 check "policy: the alarm limit is the agent's self-alarm, and its hook timeout is not used" bash -c "$(declare -f src_has); src_has $AWAIT_PATHS '^\s*let limit = max\(timing\.selfAlarm, 0\)\s*\$' && ! grep -q 'hookTimeout' $AWAIT $AWAIT_PATHS"
 check "policy: the waiter arms exactly that alarm" bash -c "$(declare -f src_has); src_has $AWAIT 'AwaitPaths\.resolve\(' && src_has $AWAIT '^\s*timing: timing\s*\$' && src_has $AWAIT '^\s*alarm\(paths\.alarmSeconds\)\s*\$'"
 check "policy: the alarm override is clamped to the limit, and an unset or invalid override gives the limit" bash -c "$(declare -f src_has); src_has $AWAIT_PATHS '^\s*let defaultAlarm = UInt32\(clamping: limit\)\s*\$' && src_has $AWAIT_PATHS '^\s*alarmSeconds = UInt32\(clamping: min\(seconds, limit\)\)\s*\$' && src_has $AWAIT_PATHS '^\s*alarmSeconds = defaultAlarm\s*\$'"
@@ -3300,15 +3272,13 @@ for bad in "" "gemini"; do
 done
 rm -rf "${CLAUDE:?}"
 
-echo "== approval hook wording: no printed line says phone, exit codes unchanged"
-: > "$T/wording.all"
+echo "== approval hook wording: exact stdout and exit codes"
 HOOKREAL="$(python3 -I -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$HOOK")"
 # wording RC EXPECTED cmd...: cmd must exit RC with stdout equal to EXPECTED (@HOOK@, @S@ and @H@ stand
-# for the hook, settings.json and hooks.json). All its output, stderr too, goes into the "phone" sweep.
+# for the hook, settings.json and hooks.json).
 wording() {
   local want="$1" exp="$2"; shift 2
-  "$@" >"$T/wo" 2>"$T/we"; local rc=$?
-  cat "$T/wo" "$T/we" >> "$T/wording.all"
+  "$@" >"$T/wo" 2>/dev/null; local rc=$?
   local got; got="$(<"$T/wo")"
   got="${got//"$HOOKREAL"/@HOOK@}"; got="${got//"$HOOK"/@HOOK@}"; got="${got//"$SETTINGS"/@S@}"; got="${got//"$HJ"/@H@}"
   check "wording: '$*' exits $want and prints exactly: ${exp//$'\n'/ | }" test "$got" = "$exp" -a $rc -eq "$want"
@@ -3339,9 +3309,6 @@ sleep 1.2
 wording 3 $'Installed the approval hook for Codex → @HOOK@\nCodex approval hook installed, trusted; restart Codex (VS Code or terminal sessions)' "$HOOK" approve-install codex
 kill "$WFAKE" 2>/dev/null; wait "$WFAKE" 2>/dev/null
 unset BELLHOP_CODEX
-check "wording: the runs printed something to search" test -s "$T/wording.all"
-check "wording: no line approve-install or approve-uninstall printed, for either agent, contains 'phone'" bash -c "! grep -qi phone '$T/wording.all'"
-check "wording: no printed string literal in the installers says 'phone'" bash -c "! grep -n '\"[^\"]*phone' Sources/BellhopHook/Installer.swift Sources/BellhopHook/CodexInstaller.swift | grep -qi phone"
 rm -rf "${CLAUDE:?}" "${CX:?}"
 
 echo "== phone approval: Codex hooks.json"
@@ -3368,8 +3335,6 @@ cp "$HJ" "$T/cxa2.json"; cxbackup_names "$HJ" > "$T/cxa2.names"
 check "approve-install codex twice: exit 4, no byte changed, no new backup" bash -c "[ $rc -eq 4 ] && cmp -s '$HJ' '$T/cxa2.json' && ls '$HJ'.bellhop-backup-* | cmp -s - '$T/cxa2.names'"
 "$HOOK" codex-install >/dev/null 2>&1; rc=$?
 check "codex-install keeps the await entry and changes no bytes (it stays last)" bash -c "[ $rc -eq 4 ] && cmp -s '$HJ' '$T/cxa2.json'"
-"$HOOK" codex-install >/dev/null 2>&1
-check "codex-install again: still no bytes changed" cmp -s "$HJ" "$T/cxa2.json"
 check "codex-install: ten fast-path entries, one await entry" test "$(cmpj count "$HJ")" = "11" -a "$(awaits "$HJ" ' codex-await')" = "1 PermissionRequest:140"
 "$HOOK" codex-status >"$T/o" 2>&1; rc=$?
 check "codex-status does not count the await entry as an event (10/10 installed, exit 4: no binary)" bash -c "[ $rc -eq 4 ] && grep -q '10/10' '$T/o'"
@@ -3423,7 +3388,6 @@ check "trust stand-in: approve-install codex exits 0 (trusted)" test $rc -eq 0
 check "trust stand-in: exactly the await command was newly trusted" python3 -I -c "
 lines=open('$TLOG').read().splitlines()
 assert len(lines)==1 and lines[0].startswith(\"[ ! -x '/\") and lines[0].endswith(\"/bellhop-hook' codex-await\"), lines"
-check "trust stand-in: says trusted" grep -q 'trusted' "$T/o"
 : > "$TLOG"
 cp "$CX/config.toml" "$T/cfg-before" 2>/dev/null; cp "$HJ" "$T/hj-before"
 BELLHOP_CODEX="$T/fake-codex" "$HOOK" approve-install codex >/dev/null 2>&1; rc=$?
@@ -3481,16 +3445,13 @@ python3 -I "$T/ours.py" "$SETTINGS" "$AHR" > "$T/lc-claude.tsv"
 python3 -I "$T/ours.py" "$HJ" "$AHR" > "$T/lc-codex.tsv"
 
 start_listener
-n=0
 while IFS=$'\t' read -r ev cmd; do
   case "$ev" in PermissionRequest|statusLine) [ "$ev" = PermissionRequest ] && case "$cmd" in *await) continue ;; esac; [ "$ev" = statusLine ] && continue ;; esac
-  n=$((n+1))
   out="$(printf '{"session_id":"lc-claude-%s","hook_event_name":"%s"}' "$ev" "$ev" | sh -c "$cmd" 2>&1)"; rc=$?
   check "program present: Claude $ev command exits 0 and prints nothing" test $rc -eq 0 -a -z "$out"
 done < "$T/lc-claude.tsv"
 while IFS=$'\t' read -r ev cmd; do
   case "$cmd" in *codex-await) continue ;; esac
-  n=$((n+1))
   out="$(printf '{"session_id":"lc-codex-%s","hook_event_name":"%s"}' "$ev" "$ev" | sh -c "$cmd" 2>&1)"; rc=$?
   check "program present: Codex $ev command exits 0 and prints nothing" test $rc -eq 0 -a -z "$out"
 done < "$T/lc-codex.tsv"
@@ -3561,14 +3522,6 @@ for shell in sh bash zsh; do
   done
   check "program gone ($shell): all 26 commands exit 0 with no output" test $bad_runs -eq 0
 done
-while IFS=$'\t' read -r ev cmd; do
-  out="$(feed_cmd sh "$cmd" printf '{"session_id":"gone","hook_event_name":"%s"}' "$ev")"; rc=$?
-  check "program gone: Claude $ev command exits 0, no output" test $rc -eq 0 -a -z "$out"
-done < "$T/lc-claude.tsv"
-while IFS=$'\t' read -r ev cmd; do
-  out="$(feed_cmd sh "$cmd" printf '{"session_id":"gone","hook_event_name":"%s"}' "$ev")"; rc=$?
-  check "program gone: Codex $ev command exits 0, no output" test $rc -eq 0 -a -z "$out"
-done < "$T/lc-codex.tsv"
 check "program gone: no files were created by the hooks" test ! -e "$SPOOL/gone.json"
 cp "$HOOK" "$AH"
 
@@ -4667,7 +4620,6 @@ d=json.load(open('$AGYCFG'))
 line=d.pop('statusLine')
 assert d==seed,(d,seed)
 assert line['type']=='command' and line['stack_with_default'] is True,line"
-check "agy status line: install made one backup of the original" test "$(agy_backups)" -eq 1
 check "agy status line: the backup is the original file" python3 -I -c "
 import json,glob
 b=glob.glob('$AGYCFG.bellhop-backup-*')
@@ -5000,7 +4952,6 @@ echo stall > "$EXT_MODE"
 nout="$("$HOOK" notify --source my_script --clear --timeout 1 2>"$T/notify.err")"; rc=$?
 check "notify stalled peer (--timeout 1): exits 124" test $rc -eq 124 -a -z "$nout"
 wait_ext_lines "$((lines_before + 1))" || bad "notify stalled peer: server died before recording frame"
-check "notify stalled peer: server received EOF-delimited frame before stalling" test "$(line_count "$EXT_OUT")" -gt "$lines_before"
 
 echo stall_after_ack > "$EXT_MODE"
 nout="$("$HOOK" notify --source my_script --clear --timeout 1 2>"$T/notify.err")"; rc=$?

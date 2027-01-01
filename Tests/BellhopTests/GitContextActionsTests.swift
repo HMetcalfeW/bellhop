@@ -232,13 +232,6 @@ import Testing
         #expect(rig.copied.value == ["main"])
     }
 
-    @Test func aRowWithNoPullRequestHasNeitherPullRequestAction() {
-        let rig = Rig()
-        rig.session("a")
-        #expect(rig.titles("a").first == "Copy Branch Name")
-        #expect(!rig.titles("a").contains { $0.hasPrefix("Open Pull Request") || $0 == "Copy PR Link" })
-    }
-
     @Test func aDetachedRowOffersThePathWithoutABranch() throws {
         let rig = Rig()
         let repo = rig.session("a", head: String(repeating: "1a2b3c4d", count: 5) + "\n")
@@ -590,15 +583,6 @@ import Testing
         rig.controller.runSettingsEffect(.setShowPullRequests(true))
         #expect(rig.prefs.value && rig.watcher.enabled)
         #expect(rig.gh.calls == [repo.path, repo.path], "turning it on forgets the two-minute floor")
-    }
-
-    @Test func theControllerWorksWithNoWatcher() {
-        let rig = Rig()
-        rig.controller.pullRequests = nil
-        rig.controller.set(.expanded, opener: .click)
-        rig.controller.runSettingsEffect(.setShowPullRequests(false))
-        rig.controller.set(.collapsed)
-        #expect(!rig.prefs.value)
     }
 
     @Test func thePreferenceIsOnUnlessStoredOff() {

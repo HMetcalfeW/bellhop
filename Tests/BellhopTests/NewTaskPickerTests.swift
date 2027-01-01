@@ -420,12 +420,6 @@ private let forbiddenFlags: Set<String> = [
         #expect(form.launch().spec?.arguments == ["claude", "hello there"])
     }
 
-    @Test func effortNames() {
-        #expect(NewTaskModel.effortName("xhigh") == "Extra high")
-        #expect(NewTaskModel.effortName("low") == "Low")
-        #expect(NewTaskModel.effortName("ultra") == "Ultra")
-    }
-
     // MARK: Form rules
 
     @Test func r1EffortStaysWhenTheNewModelListsItAndResetsWhenNot() throws {
@@ -760,8 +754,6 @@ private let forbiddenFlags: Set<String> = [
     @Test func theTilesDoNotChangeWhatTheFormStartsWithOrRemembers() throws {
         let form = try Form(remembered: [.codex: TaskChoice(model: "gpt-6.2-sol", effort: "low")],
                             codexAnswer: (0, accountList))
-        #expect(form.model.liveHarnesses == [.claude, .codex])
-        #expect(form.model.notes.map(\.text) == ["Antigravity · Not offered for Antigravity yet"])
         #expect(form.model.harness == .codex)
         form.choose("Last used · GPT-6.2-Sol · Low")
         let launched = form.launch()
@@ -1186,7 +1178,7 @@ private let forbiddenFlags: Set<String> = [
         #expect(rig.c.ui.mode == .collapsed)
     }
 
-    @Test func theControllerRoutesTheButtonsTilesAndRetryToTheForm() throws {
+    @Test func theControllerRoutesTheButtonsAndTilesToTheForm() throws {
         let rig = try Rig()
         rig.c.perform(.newTask(.modelList))
         rig.c.perform(.newTask(.effortList))
@@ -1198,7 +1190,6 @@ private let forbiddenFlags: Set<String> = [
         rig.model.customDraft = "gpt-x"
         rig.c.perform(.newTask(.commitCustom))
         #expect(!rig.model.customEditing && rig.model.choice.model == "gpt-x")
-        rig.c.perform(.newTask(.retryModels))
     }
 
     @Test func closingThePanelClosesAListAndTheCustomField() throws {

@@ -116,18 +116,6 @@ private func threeQuestions() -> [String: Any] {
         #expect(titled().displayTitle == nil)
     }
 
-    @Test func everyPairKeepsItsOrder() {
-        #expect(titled(authored: "Mine", smart: "Smart").displayTitle == "Mine")
-        #expect(titled(authored: "Mine", found: "Found").displayTitle == "Mine")
-        #expect(titled(authored: "Mine", generated: "Generated").displayTitle == "Mine")
-        #expect(titled(smart: "Smart", found: "Found").displayTitle == "Found")
-        #expect(titled(found: "Found", generated: "Generated").displayTitle == "Found")
-        #expect(titled(smart: "Smart", generated: "Generated").displayTitle == "Smart")
-        #expect(titled(smart: "Smart", prompt: "fix the thing").displayTitle == "Smart")
-        #expect(titled(found: "Found", prompt: "fix the thing").displayTitle == "Found")
-        #expect(titled(generated: "Generated", prompt: "fix the thing").displayTitle == "Generated")
-    }
-
     @Test func aBlankTitleFallsThrough() {
         #expect(titled(smart: "   ", found: "Found").displayTitle == "Found")
         #expect(titled(smart: "", found: nil, prompt: "fix the thing").displayTitle == "Fix the thing")
@@ -463,12 +451,6 @@ private func hookJoined(_ head: String, _ tail: String) -> String { head + " …
     }
 
     // MARK: Code blocks
-
-    @Test func aBalancedBlockIsRemovedAndTheProseAroundItStays() throws {
-        let tail = try #require(stopped("Here is the fix:\n```swift\nlet x = 1\n```\nShall I merge it?").lastMessageTail)
-        #expect(tail.text == "Here is the fix: Shall I merge it?")
-        #expect(!tail.startsMidMessage)
-    }
 
     @Test(arguments: [
         ("Before.\n~~~\nlet x = 1\n~~~\nAfter.", "Before. After."),

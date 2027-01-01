@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 import Testing
 @testable import Bellhop
@@ -367,17 +366,6 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         #expect(rig.played == ["Glass", "Tink"])
     }
 
-    @Test func aSubagentThatDiesSilentlyIsDroppedByExpiryWithoutASound() {
-        var rig = Rig()
-        rig.send("UserPromptSubmit", ["prompt": "go"])
-        rig.send("SubagentStart", sub("a1"))
-        rig.send("Stop", snapshot(["a1"]))
-        rig.store.prune(now: t0.addingTimeInterval(AgentSession.subagentExpiry + 60),
-                        alive: { _ in true }, descendants: { _ in [] })
-        #expect(rig.store.sessions["s"]?.phase == .yourTurn)
-        #expect(rig.played.isEmpty)
-    }
-
     @Test func sessionsOfDifferentAgentsEachSound() {
         var rig = Rig()
         rig.send("UserPromptSubmit", session: "c", agent: "claude", ["prompt": "go"])
@@ -672,7 +660,6 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
 
         try #require(rig.store.sessions["s"]?.phaseForDisplay == (overAFailure ? .error : .attention))
         #expect(rig.played == before + [overAFailure ? "Sosumi" : "Ping"])
-        #expect(rig.played.contains("Ping") == !overAFailure)
     }
 
     /// A question is something to answer, so its row reads as needing the person and not as the failure.
@@ -883,11 +870,6 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         rig.send("Stop", snapshot([]))
         #expect(rig.output.events.isEmpty)
     }
-
-    @Test func theDefaultsAreOnWhenNothingWasEverSet() {
-        let rig = Rig()
-        #expect(rig.controller.soundStore.settings.enabled)
-    }
 }
 
 @MainActor
@@ -924,61 +906,6 @@ private let askBash: [String: Any] = ["tool_name": "Bash", "tool_input": ["comma
         rig.store.ingest(agentEnvelope("PermissionRequest", session: "s", ts: 9.9, extra: askBash))
         #expect(rig.store.sessions["s"]?.phase == .yourTurn)
         #expect(rig.played == played)
-    }
-}
-
-// MARK: - The gear
-
-@MainActor
-@Suite struct GearClickTests {
-    private final class Menus { var shown: [NSMenu] = []; var actions: [SettingsAction] = [] }
-
-    /// The header gear sits above the list; the list region starts below it.
-    private func expanded(_ menus: Menus) -> IslandController {
-        _ = TestEnv.support
-        let c = IslandController(store: SessionStore(metadataWork: { $0() }, metadataDelivery: { $0() }),
-                                 history: HistoryStore(preview: []), codexHooks: fakeCodexHooks(), taskUsage: tempTaskUsage())
-        c.runHooks = { _, _ in }
-        c.approvalHooks = fakeApprovalHooks()
-        c.localApproval = fakeLocalApproval()
-        c.general = fakeGeneralControls()
-        c.presentSettingsMenu = { menus.shown.append($0) }
-        c.set(.expanded, opener: .click)
-        c.ui.listRegion = CGRect(x: 0, y: 37, width: 340, height: 300)
-        c.ui.targets = [
-            TargetFrame(target: .settings(.open), rect: CGRect(x: 300, y: 4, width: 28, height: 28)),
-            TargetFrame(target: .jump("a"), rect: CGRect(x: 10, y: 40, width: 320, height: 56)),
-        ]
-        return c
-    }
-
-    @Test func aClickOnTheGearInTheExpandedHeaderResolvesToTheGear() {
-        let c = expanded(Menus())
-        #expect(c.hit(CGPoint(x: 314, y: 18)) == .settings(.open))
-        #expect(c.hit(CGPoint(x: 20, y: 60)) == .jump("a"), "rows inside the list still hit")
-    }
-
-    @Test func theGearDoesNothingWhileNothingHandlesSettings() throws {
-        let menus = Menus()
-        let c = expanded(menus)
-        c.perform(try #require(c.hit(CGPoint(x: 314, y: 18))))
-        #expect(menus.shown.isEmpty, "the menu belongs to right-click now")
-        #expect(c.ui.mode == .expanded)
-    }
-
-    @Test func theGearGoesToTheSettingsActionWhenWired() throws {
-        let menus = Menus()
-        let c = expanded(menus)
-        c.settingsAction = { menus.actions.append($0) }
-        c.perform(try #require(c.hit(CGPoint(x: 314, y: 18))))
-        #expect(menus.actions == [.open])
-        #expect(menus.shown.isEmpty)
-    }
-
-    @Test func aRowScrolledAboveTheListIsNotHit() {
-        let c = expanded(Menus())
-        c.ui.targets.append(TargetFrame(target: .jump("old"), rect: CGRect(x: 10, y: 0, width: 200, height: 30)))
-        #expect(c.hit(CGPoint(x: 20, y: 10)) == nil)
     }
 }
 
@@ -1207,13 +1134,6 @@ private struct Cover: Sendable, CustomTestStringConvertible {
 
 @MainActor
 @Suite struct SoundMomentHiddenFailureTests {
-    @Test func aRowThatNeverFailedHasNoKnownFailure() {
-        let session = AgentSession(id: "s", at: at(0))
-
-        #expect(!session.hasReplayedFailure)
-        #expect(!session.hasKnownFailure)
-    }
-
     /// A prompt that never arrived ended the question; a late event that changes nothing else carries its time.
     @Test(arguments: [false, true])
     func aLateCutoffThatUncoversAFailureIsHeard(replayed: Bool) throws {

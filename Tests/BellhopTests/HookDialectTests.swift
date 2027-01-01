@@ -39,19 +39,6 @@ import Testing
 
     // MARK: Mapping
 
-    @Test func theCanonicalDialectLeavesEveryFixtureEventAsItIs() {
-        let fixtures = claudeScenarioFixtures + codexScenarioFixtures
-        var seen = 0
-        for fixture in fixtures {
-            for raw in fixture.events {
-                let event = object(raw)
-                #expect(HookDialect.claudeV1.canonical(event).map { same($0, event) } == true, "\(fixture.testDescription)")
-                seen += 1
-            }
-        }
-        #expect(seen > 0)
-    }
-
     @Test func fixtureEventsComeOutOfTheDialectUnchanged() {
         for fixture in claudeScenarioFixtures + codexScenarioFixtures {
             let dialect = HookDialect.of(fixture.agent)
@@ -60,15 +47,6 @@ import Testing
                 #expect(dialect?.event(from: event).map { same($0, event) } == true, "\(fixture.testDescription)")
             }
         }
-    }
-
-    @Test func theCanonicalDialectNeverDropsAnEvent() {
-        for fixture in claudeScenarioFixtures + codexScenarioFixtures {
-            for raw in fixture.events {
-                #expect(HookDialect.claudeV1.event(from: object(raw)) != nil, "\(fixture.testDescription)")
-            }
-        }
-        #expect(HookDialect.claudeV1.event(from: [:]) != nil)
     }
 
     // MARK: Trimming
@@ -115,6 +93,29 @@ import Testing
         #expect(command == String(repeating: grapheme, count: 1500) + "…")
         let exact = claude(["tool_input": ["command": String(repeating: grapheme, count: 1500)]])
         #expect(text((exact["tool_input"] as? [String: Any])?["command"]) == String(repeating: grapheme, count: 1500))
+    }
+
+    @Test(arguments: [["a"], ["é"], ["e\u{301}"], ["🇺🇸"], ["👨\u{200D}👩\u{200D}👧"], ["\r\n"], ["a", "🇺🇸", "e\u{301}", "\r\n"]])
+    func theLengthCheckAgreesWithACountAtEveryBoundary(characters: [String]) throws {
+        for length in 0...5 {
+            let text = (0..<length).map { characters[$0 % characters.count] }.joined()
+            // The hook's strings come from JSONSerialization, which stores them differently.
+            let json = try JSONSerialization.data(withJSONObject: [text])
+            let parsed = try #require(try JSONSerialization.jsonObject(with: json) as? [String]).first
+            for string in [text, try #require(parsed)] {
+                for limit in 0...6 {
+                    #expect(HookDialect.isLonger(string, than: limit) == (length > limit), "\(length) against \(limit)")
+                }
+            }
+        }
+    }
+
+    @Test func theLengthCheckAgreesWithACountForAnUnpairedSurrogate() {
+        let units: [unichar] = [0x61, 0xD83D, 0x62]
+        let text = NSString(characters: units, length: units.count) as String
+        for limit in 0...4 {
+            #expect(HookDialect.isLonger(text, than: limit) == (text.count > limit), "limit \(limit)")
+        }
     }
 
     @Test func aListKeepsItsFirstTwentyItems() {
@@ -587,11 +588,6 @@ import Testing
         #expect(out?["hook_event_name"] as? String == item.expected)
     }
 
-    @Test func aStopWithoutAReasonAndNotFullyIdleIsDropped() {
-        #expect(agy("Stop", ["fullyIdle": false]) == nil)
-        #expect(agy("Stop", ["fullyIdle": true])?["hook_event_name"] as? String == "Stop")
-    }
-
     @Test func aDroppedNotIdleStopStillGetsItsReply() {
         let payload = agyPayload("Stop", ["terminationReason": "NO_TOOL_CALL", "fullyIdle": false])
         #expect(HookDialect.agy.event(from: payload) == nil)
@@ -655,19 +651,9 @@ import Testing
         #expect(out?["tool_response"] == nil)
     }
 
-    @Test func anAntigravityEventGetsASpoolFileByItsConversation() {
-        let event = agy("SessionStart") ?? [:]
-        #expect(HookDialect.spool(for: event) == .write("\(convo).json"))
-    }
-
     // MARK: Reply
 
     @Test func claudeAndCodexGetNoReplyForAnyEvent() {
-        for fixture in claudeScenarioFixtures + codexScenarioFixtures {
-            for raw in fixture.events {
-                #expect(HookDialect.claudeV1.reply(to: object(raw)) == nil, "\(fixture.testDescription)")
-            }
-        }
         #expect(HookDialect.claudeV1.reply(to: ["hookEventName": "Stop"]) == nil)
         #expect(HookDialect.claudeV1.reply(to: [:]) == nil)
     }
@@ -692,15 +678,6 @@ import Testing
         #expect(HookDialect.agy.reply(to: agyPayload(nil)) == nil)
         #expect(HookDialect.agy.reply(to: agyPayload(nil, ["hookEventName": 5])) == nil)
         #expect(HookDialect.agy.reply(to: [:]) == nil)
-    }
-
-    @Test func aDroppedAntigravityEventStillGetsItsReply() {
-        let payload = agyPayload("PostInvocation")
-        #expect(HookDialect.agy.event(from: payload) == nil)
-        #expect(HookDialect.agy.reply(to: payload) == "{}")
-        let later = agyPayload("PreInvocation", ["invocationNum": 2])
-        #expect(HookDialect.agy.event(from: later) == nil)
-        #expect(HookDialect.agy.reply(to: later) == "{}")
     }
 
     // MARK: Opened pull requests

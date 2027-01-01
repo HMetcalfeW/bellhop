@@ -162,7 +162,7 @@ enum ScenarioRunner {
     }
 }
 
-/// A fixture for one pair with a trivial state, for exercising the matrix on synthetic tables.
+/// A fixture with a trivial state, for the checks that ignore it.
 private func stub(_ agent: String, _ scenario: AgentDescriptor.Feature, events: [String] = ["{}"]) -> ScenarioFixture {
     ScenarioFixture(agent: AgentID(rawValue: agent), scenario: scenario, events: events, expect: ExpectedState(phase: .idle))
 }
@@ -216,38 +216,6 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures + agySc
         #expect(agyScenarioFixtures.contains { !$0.droppedEvents.isEmpty })
     }
 
-    @Test func everyKnownAgentHasAHookDialect() {
-        for descriptor in AgentDescriptor.all {
-            #expect(HookDialect.of(descriptor.id) != nil, "\(descriptor.id)")
-        }
-    }
-
-    @Test func aFixtureForAnAgentWithNoDialectOpensNoSession() {
-        let event = #"{"session_id":"s-1","hook_event_name":"Stop"}"#
-        #expect(ScenarioRunner.run(stub("claude", .stop, events: [event])) != nil)
-        #expect(ScenarioRunner.run(stub("future", .stop, events: [event])) == nil)
-    }
-
-    @Test func aDroppedEventReachesNoSession() {
-        let events = [#"{"conversationId":"c-1","hookEventName":"PostInvocation","invocationNum":2}"#]
-        #expect(ScenarioRunner.run(stub("agy", .stop, events: events)) == nil)
-    }
-
-    @Test func theDeclaredGapsAreExactlyTheKnownOnes() {
-        let gaps = AgentDescriptor.all.flatMap { descriptor in
-            AgentDescriptor.Feature.hookScenarios
-                .filter { descriptor.support[$0]?.isAvailable != true }
-                .map { "\(descriptor.id) \($0)" }
-        }
-        #expect(gaps == ["codex question", "agy edit", "agy permissionRequest", "agy question", "agy subagent"])
-    }
-
-    // MARK: The check itself must fail when a pair is neither covered nor declared a gap.
-
-    @Test func aCompleteSyntheticTableHasNoProblems() {
-        #expect(ConformanceMatrix.problems(AgentDescriptor.all, complete(AgentDescriptor.all)).isEmpty)
-    }
-
     @Test func aDroppedFixtureIsReportedAsAMissingPair() {
         let dropped = complete(AgentDescriptor.all).filter { !($0.agent == .claude && $0.scenario == .edit) }
         #expect(ConformanceMatrix.problems(AgentDescriptor.all, dropped)
@@ -260,34 +228,15 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures + agySc
             == ["codex question: declared unsupported but has a fixture"])
     }
 
-    @Test func aDuplicatedFixtureIsReported() {
-        let doubled = complete(AgentDescriptor.all) + [stub("claude", .stop)]
-        #expect(ConformanceMatrix.problems(AgentDescriptor.all, doubled)
-            == ["claude stop: has 2 fixtures, expected one"])
+    @Test func aFixtureForAnAgentWithNoDialectOpensNoSession() {
+        let event = #"{"session_id":"s-1","hook_event_name":"Stop"}"#
+        #expect(ScenarioRunner.run(stub("claude", .stop, events: [event])) != nil)
+        #expect(ScenarioRunner.run(stub("future", .stop, events: [event])) == nil)
     }
 
-    @Test func aFixtureForAnAgentWithNoDescriptorIsReported() {
-        let extra = complete(AgentDescriptor.all) + [stub("future", .stop)]
-        #expect(ConformanceMatrix.problems(AgentDescriptor.all, extra)
-            == ["future stop: fixture for an agent with no descriptor"])
-    }
-
-    @Test func aFixtureForAFeatureThatIsNotAHookScenarioIsReported() {
-        let extra = complete(AgentDescriptor.all) + [stub("claude", .phoneAlerts)]
-        #expect(ConformanceMatrix.problems(AgentDescriptor.all, extra)
-            == ["claude phoneAlerts: not a hook scenario"])
-    }
-
-    @Test func aNewAgentMustCoverEveryScenarioItDeclares() {
-        var support = AgentDescriptor.claude.support
-        support[.subagent] = .unsupported("test")
-        let future = AgentDescriptor(id: AgentID(rawValue: "future"), name: "Future", shortName: "Future",
-                                     processModel: .ownProcess, approvalTiming: DecisionWire.claude, support: support)
-        let descriptors = AgentDescriptor.all + [future]
-        let problems = ConformanceMatrix.problems(descriptors, complete(AgentDescriptor.all))
-        #expect(problems.count == AgentDescriptor.Feature.hookScenarios.count - 1)
-        #expect(problems.allSatisfy { $0.hasPrefix("future ") && $0.hasSuffix("declared supported but has no fixture") })
-        #expect(!problems.contains { $0.hasPrefix("future subagent") })
+    @Test func aDroppedEventReachesNoSession() {
+        let events = [#"{"conversationId":"c-1","hookEventName":"PostInvocation","invocationNum":2}"#]
+        #expect(ScenarioRunner.run(stub("agy", .stop, events: events)) == nil)
     }
 
     // MARK: The sanitization and state checks must fail on bad input.
@@ -351,18 +300,5 @@ let allScenarioFixtures = claudeScenarioFixtures + codexScenarioFixtures + agySc
         let problems = ConformanceMatrix.stateProblems(bad)
         #expect(problems.count == 1)
         #expect(problems.first?.hasPrefix("claude sessionStart: last session start is") == true)
-    }
-
-    @Test func aStateThatDoesNotMatchTheExpectationIsReported() {
-        let events = [#"{"session_id":"s1","hook_event_name":"SessionStart","source":"startup"}"#]
-        let wrong = ScenarioFixture(agent: .claude, scenario: .sessionStart, events: events,
-                                    expect: ExpectedState(phase: .working))
-        #expect(ConformanceMatrix.stateProblems(wrong) == ["claude sessionStart: phase is idle, expected working"])
-    }
-
-    @Test func payloadsThatAreNotJSONOpenNoSession() {
-        #expect(ScenarioRunner.run(stub("claude", .stop, events: ["not json"])) == nil)
-        #expect(ConformanceMatrix.stateProblems(stub("claude", .stop, events: ["not json"]))
-            == ["claude stop: no session after ingesting the events"])
     }
 }

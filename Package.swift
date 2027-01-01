@@ -30,9 +30,11 @@ let package = Package(
             path: "Sources/BellhopHook",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        // Linked into the tests only: it ends a test process that has outlived `swift test`.
+        .target(name: "TestOrphanGuard", path: "Tests/TestOrphanGuard"),
         .testTarget(
             name: "BellhopTests",
-            dependencies: ["Bellhop", "BellhopSupport"],
+            dependencies: ["Bellhop", "BellhopSupport", "TestOrphanGuard"],
             path: "Tests/BellhopTests",
             resources: [.copy("Fixtures/external-v1")],
             swiftSettings: [.swiftLanguageMode(.v5)]

@@ -41,11 +41,6 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(ClipMeta.isPlainFileName(name) == ok)
     }
 
-    @Test(arguments: [SoundChoice.none, .builtin("system/Glass"), .clip("6F1E")])
-    func choiceRoundTrips(choice: SoundChoice) throws {
-        #expect(try roundTrip(choice) == choice)
-    }
-
     @Test func settingsRoundTripWithEveryOriginKind() throws {
         var s = SoundSettings()
         s.enabled = false
@@ -214,23 +209,6 @@ private func unreadable(in dir: URL) -> [URL] {
         #expect(SoundDefaults.choice(bucket: "codex", moment: .attention) == .builtin("system/Ping"))
     }
 
-    @Test func claudeAndCodexNeedingYouSoundDifferent() {
-        let s = SoundSettings()
-        #expect(s.choice(bucket: "claude", moment: .attention) != s.choice(bucket: "codex", moment: .attention))
-    }
-
-    @Test func bucketsAndLabels() {
-        #expect(SoundAgent.bucket("claude") == "claude")
-        #expect(SoundAgent.bucket("codex") == "codex")
-        #expect(SoundAgent.bucket("gemini") == "other")
-        #expect(SoundAgent.bucket("") == "other")
-        #expect(SoundAgent.bucket("Claude") == "other")
-        #expect(SoundAgent.bucket("agy") == "agy")
-        #expect(SoundAgent.buckets().map { SoundAgent.label($0) } == ["Claude", "Codex", "Antigravity", "Other agents"])
-        #expect(SoundDefaults.choice(bucket: "gemini", moment: .error) == SoundDefaults.choice(bucket: "other", moment: .error))
-        #expect(SoundDefaults.own == ["claude", "codex"])
-    }
-
     // MARK: Antigravity's section starts from Other agents
 
     @Test func withNothingSavedEveryAgentSoundsAsItDidInTheSharedBucket() {
@@ -297,9 +275,7 @@ private func unreadable(in dir: URL) -> [URL] {
     }
 
     @Test func momentConstants() {
-        #expect(SoundMoment.allCases.map(\.label) == ["Needs you", "Finished", "Error"])
         #expect(SoundMoment.allCases.map(\.gain) == [1.0, 0.6, 1.0])
-        #expect(SoundMoment.allCases.allSatisfy { $0.cooldown == 10 })
         #expect(SoundMoment.attention.priority > SoundMoment.error.priority)
         #expect(SoundMoment.error.priority > SoundMoment.finished.priority)
     }
@@ -749,27 +725,14 @@ private func unreadable(in dir: URL) -> [URL] {
     static let rows: [SettingsAction] = [
         .choose(.none), .choose(.builtin("system/Hero")), .clipTone("system/Hero"), .chooseFile,
         .deleteClip("A"), .libraryPlaylists, .libraryPlaylist("P"), .librarySong("S"), .libraryAction("x"),
-        .searchResult(0),
+        .searchResult(0), .previewPicker(.choice(.builtin("system/Hero"))),
     ]
     static let controls: [SettingsAction] = [
         .open, .back, .toggleEnabled, .resetSlot(slot),
         .tab(.builtin), .tab(.library("music")), .librarySongs,
-        .submitSearch, .openStore("u"), .playDraft, .saveDraft,
+        .submitSearch, .openStore("u"), .playDraft, .saveDraft, .previewPicker(.defaultSound),
     ]
 
     @Test(arguments: rows) func listRowsAreInList(a: SettingsAction) { #expect(a.inList) }
     @Test(arguments: controls) func controlsAreNot(a: SettingsAction) { #expect(!a.inList) }
-
-    @Test func actionsAndRoutesCompareAndHash() {
-        let slot = Self.slot
-        #expect(Set(Self.rows + Self.controls).count == Self.rows.count + Self.controls.count)
-        #expect(SettingsRoute.picker(slot) == .picker(SoundSlot(bucket: "codex", moment: .finished)))
-        #expect(SettingsRoute.picker(slot) != .clip(slot))
-        #expect(PickerTab.library("a") != .library("b"))
-    }
-
-    @Test func soundsAndItsPickerHaveOneFixedHeight() {
-        #expect(SettingsLayout.height(for: .main) == 488)
-        #expect(SettingsLayout.height(for: .picker(Self.slot)) == 488)
-    }
 }

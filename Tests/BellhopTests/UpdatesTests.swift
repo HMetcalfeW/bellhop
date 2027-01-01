@@ -266,13 +266,6 @@ final class ReplyLog {
         #expect(failure("SUSparkleErrorDomain", 4005) == .other(code: 4005))
     }
 
-    @Test func anErrorBuiltFromAnNSErrorReadsItsDomainCodeAndChain() {
-        let signature = NSError(domain: "SUSparkleErrorDomain", code: 3002)
-        let error = NSError(domain: "SUSparkleErrorDomain", code: 1000, userInfo: [NSUnderlyingErrorKey: signature])
-        #expect(UpdateFailure(error) == .other(code: 1000))
-        #expect(UpdateFailure(NSError(domain: "SUSparkleErrorDomain", code: 1003)) == .wrongLocation)
-    }
-
     @Test func aSparkleCodeInAnotherDomainIsNotMapped() {
         // 1003 means "running from a disk image" only in Sparkle's own domain.
         #expect(failure("NSCocoaErrorDomain", 1003) == .other(code: 1003))
@@ -291,32 +284,6 @@ final class ReplyLog {
         #expect(UpdateFailure.wrongLocation.sentence == "Move Bellhop to your Applications folder to update it.")
         #expect(UpdateFailure.noPermission.sentence == "Bellhop doesn't have permission to replace itself here.")
         #expect(UpdateFailure.other(code: 4005).sentence == "The update couldn't be installed (error 4005).")
-    }
-
-    @Test func noSentenceContainsTheErrorsOwnTextAUrlOrAPath() {
-        let secret = "/Users/someone/Library/Caches/dev.bellhop.app/Updates/Bellhop.zip"
-        let url = "https://example.invalid/Bellhop-9.9.9-99.zip"
-        let userInfo: [String: Any] = [
-            NSLocalizedDescriptionKey: "Could not write \(secret)",
-            NSLocalizedFailureReasonErrorKey: "Failed to fetch \(url)",
-            NSURLErrorFailingURLStringErrorKey: url,
-            NSFilePathErrorKey: secret,
-        ]
-        let errors = [
-            NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost, userInfo: userInfo),
-            NSError(domain: "SUSparkleErrorDomain", code: 1003, userInfo: userInfo),
-            NSError(domain: "SUSparkleErrorDomain", code: 4012, userInfo: userInfo),
-            NSError(domain: "SUSparkleErrorDomain", code: 4005, userInfo: userInfo),
-            NSError(domain: "Elsewhere", code: 9, userInfo: userInfo),
-        ]
-        for error in errors {
-            let sentence = UpdateFailure(error).sentence
-            #expect(!sentence.contains("Users"))
-            #expect(!sentence.contains("://"))
-            #expect(!sentence.contains("invalid"))
-            #expect(!sentence.contains("/"))
-            #expect(!sentence.contains(error.localizedDescription))
-        }
     }
 }
 

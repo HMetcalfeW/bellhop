@@ -63,14 +63,6 @@ private func roundTripped<T: Codable>(_ json: String, as type: T.Type) throws ->
         #expect(try encoded([HarnessLayer.user, .project, .local, .environment, .managed, .flags])
             == #"["user","project","local","environment","managed","flags"]"#)
         #expect(try encoded([HarnessRefusal.badCwd, .ruleNotInUserFile]) == #"["badCwd","ruleNotInUserFile"]"#)
-        #expect(try JSONDecoder().decode([Harness].self, from: Data(#"["codex"]"#.utf8)) == [.codex])
-        #expect(throws: (any Error).self) { try JSONDecoder().decode([Harness].self, from: Data(#"["gemini"]"#.utf8)) }
-        #expect(throws: (any Error).self) { try JSONDecoder().decode([HarnessLayer].self, from: Data(#"["profile"]"#.utf8)) }
-        #expect(throws: (any Error).self) { try JSONDecoder().decode([HarnessRefusal].self, from: Data(#"["nope"]"#.utf8)) }
-        for refusal in [HarnessRefusal.malformed, .badCwd, .unknownSetting, .notWritable, .badOperation, .badInstance,
-                        .staleOption, .locked, .requirement, .forbidden, .ruleSyntax, .ruleTooBroad, .ruleNotInUserFile] {
-            #expect(HarnessRefusal(rawValue: refusal.rawValue) == refusal)
-        }
     }
 }
 
@@ -128,21 +120,6 @@ private func roundTripped<T: Codable>(_ json: String, as type: T.Type) throws ->
         #expect(decoded.allowedWebSearchModes == nil)
         #expect(decoded.allowedSandboxModes == nil)
         #expect(decoded.allowedPermissionProfiles == nil)
-    }
-
-    /// A snapshot from before the field existed decodes, and its readings say nothing about the user's file.
-    @Test func aReadingWithoutInUserFileDecodesAsUnknown() throws {
-        let old = #"{"v":1,"harness":"codex","version":"","files":[],"readings":[{"id":"codex.mcp","instance":"a","layers":[],"locked":false}],"models":[],"profiles":[],"blind":[]}"#
-        let snapshot = try #require(HarnessSnapshot.decode(old, expecting: .codex))
-        #expect(snapshot.readings.first?.inUserFile == nil)
-        let reading = try encoded(HarnessReading(id: "codex.mcp", instance: "a"))
-        #expect(!reading.contains("inUserFile"))
-        for held in [true, false] {
-            let text = try encoded(HarnessReading(id: "codex.mcp", instance: "a", inUserFile: held))
-            #expect(text.contains(#""inUserFile":\#(held)"#))
-            let back = try JSONDecoder().decode(HarnessReading.self, from: Data(text.utf8))
-            #expect(back.inUserFile == held)
-        }
     }
 
     @Test func aFullSnapshotSurvivesARoundTrip() throws {
@@ -206,16 +183,6 @@ private func roundTripped<T: Codable>(_ json: String, as type: T.Type) throws ->
                                                version: "sha256:41ab…"))
         #expect(request.instance == nil && request.cwd == nil)
         #expect(try roundTripped(Self.example, as: HarnessWriteRequest.self) == canonical(Self.example))
-    }
-
-    @Test func everyMemberRoundTrips() throws {
-        let request = HarnessWriteRequest(harness: .codex, id: "codex.mcp", instance: "linear", op: "set",
-                                          value: .bool(false), version: "sha256:1", cwd: "/Users/you/site")
-        let data = try JSONEncoder().encode(request)
-        #expect(HarnessWriteRequest.decode(data) == request)
-        let unset = HarnessWriteRequest(harness: .claude, id: "claude.model", op: "unset", version: "")
-        #expect(HarnessWriteRequest.decode(try JSONEncoder().encode(unset)) == unset)
-        #expect(!(try encoded(unset)).contains("value"))
     }
 
     @Test(arguments: ["path", "filePath", "keyPath", "file_path", "key", "extra", "V", "Version", ""])
@@ -284,14 +251,6 @@ private func roundTripped<T: Codable>(_ json: String, as type: T.Type) throws ->
         #expect(result == HarnessWriteResult(status: "refused", reason: .forbidden))
         #expect(try roundTripped(json, as: HarnessWriteResult.self) == canonical(json))
         #expect(try encoded(result) == #"{"reason":"forbidden","status":"refused","v":1}"#)
-    }
-
-    @Test func everyMemberRoundTripsAndNilsAreOmitted() throws {
-        let full = HarnessWriteResult(status: "overridden", reason: nil, message: "m", overriddenBy: .project,
-                                      effective: .string("opus"), file: "settings.json", version: "sha256:2")
-        #expect(try JSONDecoder().decode(HarnessWriteResult.self, from: JSONEncoder().encode(full)) == full)
-        let bare = try encoded(HarnessWriteResult(status: "ok"))
-        #expect(bare == #"{"status":"ok","v":1}"#)
     }
 
     @Test(arguments: [

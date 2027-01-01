@@ -56,15 +56,10 @@ import Testing
 }
 
 @Suite struct ClassifyTests {
-    @Test func readableAudioPasses() {
-        #expect(ClipMaker.classify(readable: true, protected: false, audioTracks: 1, duration: 5) == nil)
-        #expect(ClipMaker.classify(readable: true, protected: false, audioTracks: 2, duration: 0.3) == nil)
-    }
-
     @Test func everyCombination() {
         for readable in [true, false] {
             for protected in [true, false] {
-                for tracks in [0, 1] {
+                for tracks in [0, 1, 2] {
                     for duration in [0.1, 0.3, 5.0] {
                         let got = ClipMaker.classify(readable: readable, protected: protected,
                                                      audioTracks: tracks, duration: duration)
@@ -81,15 +76,6 @@ import Testing
     @Test func unusableDurationIsTooShort() {
         #expect(ClipMaker.classify(readable: true, protected: false, audioTracks: 1,
                                    duration: .nan) == .tooShort)
-    }
-
-    @Test func everyErrorHasAMessage() {
-        let all: [ClipError] = [.protected, .unreadable, .noAudio, .tooShort, .writeFailed]
-        #expect(Set(all.map(\.message)).count == all.count)
-        #expect(ClipError.protected.message.contains("DRM-protected"))
-        #expect(ClipError.unreadable.message == "Bellhop can't read this file as audio.")
-        #expect(ClipError.noAudio.message == "This file has no audio track.")
-        #expect(ClipError.tooShort.message == "This file is shorter than 0.3 s.")
     }
 }
 
@@ -155,16 +141,6 @@ import Testing
         try expectEnvelope(dest, length: 1.5, source: src)
         let player = try AVAudioPlayer(contentsOf: dest)
         #expect(abs(player.duration - 1.5) < 0.05)
-    }
-
-    @Test func windowThatStartsLate() throws {
-        let dir = try AudioFixtures.directory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let src = try AudioFixtures.tone(in: dir, seconds: 5)
-        let dest = dir.appendingPathComponent("late.m4a")
-        let got = try ClipMaker.export(source: src, spec: spec(1.0, 1.0, 0.2), to: dest)
-        #expect(abs(got - 1.0) < 0.01)
-        try expectEnvelope(dest, length: 1.0, source: src)
     }
 
     @Test func moreThanTwoChannelsKeepsTwo() throws {

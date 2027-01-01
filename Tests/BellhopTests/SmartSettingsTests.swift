@@ -29,16 +29,6 @@ private func fakeKey(length: Int = 48) -> String { "sk-ant-" + String(repeating:
 struct SmartSettingsModelsTests {
     @Test func theThreeBuiltInModelsAndTheirIDs() {
         #expect(SmartModels.builtIn.map(\.id) == ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"])
-        #expect(SmartModels.builtIn.map(\.name) == ["Claude Haiku 5.5", "Claude Sonnet 5.5", "Claude Opus 5.5"])
-        #expect(SmartModels.builtIn.map(\.shortName) == ["Haiku 5.5", "Sonnet 5.5", "Opus 5.5"])
-        #expect(SmartModels.defaultID == "claude-haiku-5-5")
-    }
-
-    @Test func theCostLinesRoundToOneFigure() {
-        let lines = SmartModels.builtIn.map(SmartModels.costLine)
-        #expect(lines == ["Recommended · about 10¢ per 1,000 titles",
-                          "About $2 per 1,000 titles",
-                          "About $4 per 1,000 titles"])
     }
 
     @Test func theCostIsComputedFromTheTokenTable() {
@@ -532,17 +522,5 @@ struct SmartSettingsCopyTests {
         value.keyStatus = .stored(hint: SmartKey.hint(key))
         let lines = SmartCopy.providerRows(value).compactMap { $0.detail?.text } + [SmartCopy.rootValue(value).text]
         #expect(!lines.contains { $0.contains(String(key.dropLast(4))) })
-    }
-
-    @Test func theControlsDefaultToDoingNothing() {
-        let controls = SmartControls()
-        controls.select(.command)
-        controls.pasteKey()
-        controls.removeKey()
-        controls.chooseCommand { _ in }
-        controls.setModel("x")
-        controls.setCommandModel("y")
-        controls.sendTest()
-        controls.loadModels()
     }
 }

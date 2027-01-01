@@ -40,7 +40,6 @@ ExternalNotifyCLITests
 RunTests
 JumperResumeTests
 JumperJumpTests
-CodexLocatorTests
 NoBlockingCallsTests
 JumperProcessSafetyTests
 

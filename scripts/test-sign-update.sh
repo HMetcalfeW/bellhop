@@ -2,6 +2,8 @@
 # Exercise the pinned signer with disposable synthetic material held only in memory.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# shellcheck source=/dev/null
+. scripts/test-linked-fakes.bash
 
 sign="$PWD/scripts/sign-update.sh"
 verify="$PWD/scripts/verify-update-signature.swift"
@@ -33,7 +35,7 @@ cat > "$scratch/bin/date" <<'STUB'
 [ "$#" -eq 2 ] && [ "$1" = -u ] || exit 1
 printf '%s\n' 'Tue, 15 Dec 2026 18:00:00 +0000'
 STUB
-chmod +x "$scratch/bin/date"
+link_fakes "$scratch/bin/date"
 export PATH="$scratch/bin:$PATH"
 
 feed_url=https://github.com/HMetcalfeW/bellhop/releases/latest/download/appcast.xml
@@ -68,7 +70,7 @@ printf '%s\n' "${3-}" >> "$CALLS"
 [ "$1" = --ed-key-file ] && [ "$2" = - ] && [ "$#" -ge 3 ] && [ "$#" -le 4 ] || exit 1
 exec "$REAL_SIGNER" "$@"
 STUB
-chmod +x "$scratch/bin/record-signer"
+link_fakes "$scratch/bin/record-signer"
 export REAL_SIGNER="$real_signer" CALLS="$scratch/calls"
 
 # Match the workflow's unset environment and missing newline; the second call matches Keychain.
@@ -169,7 +171,7 @@ case "$3" in
   *) exec "$REAL_SIGNER" "$@" ;;
 esac
 STUB
-chmod +x "$scratch/bin/fail-signer"
+link_fakes "$scratch/bin/fail-signer"
 for stage in -p appcast.xml --verify; do
   BELLHOP_SIGN_UPDATE="$scratch/bin/fail-signer" FAIL_AT="$stage" \
     check_sign_failure "a signer failure at $stage" "$key" "$archive"
