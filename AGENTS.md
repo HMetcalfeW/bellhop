@@ -22,7 +22,9 @@ Each rule gives its reason, which usually comes from a real incident.
   `Swift and hook tests` is a Linux job that passes only when both do. On a PR that changes nothing the
   `test-entry` and `hang-guard` stages read (`affects_runner_tests` in `scripts/ci-changes.sh`), the second
   job adds `--skip-runner-tests` and leaves out those two, which test only the test runner; a push to
-  `main`, the nightly run and a missing or failed decision run them. `Static checks` runs shellcheck,
+  `main`, the nightly run and a missing or failed decision run them. On a PR that changes only
+  `Sources/Bellhop/`, its Swift tests, renders, `README.md` or docs (`script_tests`), that job runs its
+  release build and no stage. `Static checks` runs shellcheck,
   actionlint, `scripts/check-banned.sh` and
   `scripts/test.sh portable` (the stages check-banned, ci-workflows and ci-changes, which run no
   Swift). `scripts/test.sh` with no argument still runs every stage, and so does `scripts/gate.sh`; a

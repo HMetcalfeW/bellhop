@@ -5,6 +5,7 @@
 # (b) AI-attribution strings in any tracked file but AGENTS.md, this check and its test.
 # (c) Vendor icons.
 # (d) Code that signals a process (a tripwire, see below).
+# (e) `auth.json`, in any case, anywhere under Sources/: Bellhop never reads Codex's credentials file.
 #
 # Reads tracked files only. Every git grep is `--text`, or a `-diff` or `binary` line in .gitattributes
 # could hide a banned flag.
@@ -458,6 +459,9 @@ if [ -n "$signal_hits" ]; then
   printf '%s' "$signal_hits" >&2
   failed=1
 fi
+
+# (e) Here as well as in test-hook.sh, because this check runs on every pull request and that stage does not.
+scan "auth.json named under Sources/ (AGENTS.md: Safety, credentials)" -iF -e 'auth.json' -- ':(icase)Sources'
 
 EXEMPT=(':(exclude)AGENTS.md' ':(exclude)scripts/check-banned.sh' ':(exclude)scripts/test-check-banned.sh')
 

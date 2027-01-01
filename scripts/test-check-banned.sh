@@ -754,6 +754,23 @@ rc=0
 run_check "$repo_d14" "$TMP/out.$n" || rc=$?
 if [ "$rc" -eq 2 ]; then PASS=$((PASS + 1)); echo "ok   - a git that cannot list Sources exits 2"; else FAIL=$((FAIL + 1)); echo "FAIL - corrupt index (wanted exit 2, got $rc)"; sed 's/^/       /' "$TMP/out.$n"; fi
 
+# --- (e) auth.json under Sources/ ------------------------------------------------------------
+CREDS="auth.json"
+expect fail "auth.json named in the app's sources" "$(fresh_repo e1)" Sources/App/Login.swift "let p = \"~/.codex/$CREDS\""
+if grep -q 'check-banned: auth.json named under Sources/' "$TMP/out.$n"; then PASS=$((PASS + 1)); echo "ok   - the failure says what was named"; else FAIL=$((FAIL + 1)); echo "FAIL - no auth.json label in: $(cat "$TMP/out.$n")"; fi
+expect fail "auth.json named in the hook's sources" "$(fresh_repo e2)" Sources/BellhopHook/Login.swift "let p = \"$CREDS\""
+expect fail "auth.json in a comment in Sources" "$(fresh_repo e3)" Sources/BellhopSupport/Note.swift "// reads $CREDS"
+expect fail "auth.json in a non-Swift file under Sources" "$(fresh_repo e4)" Sources/App/paths.txt "$CREDS"
+expect fail "auth.json in another case, the same file on APFS" "$(fresh_repo e10)" Sources/App/Login.swift "let p = \"Auth.JSON\""
+repo_e5="$(fresh_repo e5)"
+printf '*.swift -diff\n' > "$repo_e5/.gitattributes"
+git -C "$repo_e5" add .gitattributes
+expect fail "auth.json in a file marked -diff" "$repo_e5" Sources/App/Login.swift "let p = \"$CREDS\""
+expect pass "auth.json under Tests/ passes" "$(fresh_repo e6)" Tests/AppTests/LoginTests.swift "let p = \"~/.codex/$CREDS\""
+expect pass "auth.json under docs/ passes" "$(fresh_repo e7)" docs/readme.md "Bellhop never reads ~/.codex/$CREDS."
+expect pass "auth.json in a script passes" "$(fresh_repo e8)" scripts/build.sh "! grep -rq $CREDS Sources"
+expect pass "a name that only resembles auth.json passes" "$(fresh_repo e9)" Sources/App/Login.swift 'let p = "oauth_json authXjson auth.jso"'
+
 # --- error handling --------------------------------------------------------------------------
 n=$((n + 1))
 rc=0
