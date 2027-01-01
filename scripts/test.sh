@@ -82,8 +82,11 @@ case "$min_tests" in ''|*[!0-9]*) echo "BELLHOP_TEST_MIN_TESTS must be a number 
 # The blocking suites as one regex over Swift Testing's `Module.Suite/test()` ids. Each name must
 # follow a dot and be followed by a dot or a slash, so `Foo` never matches `FooBar`.
 blocking_list="${BELLHOP_TEST_BLOCKING_LIST:-scripts/blocking-test-suites.txt}"
-blocking_regex=""
-if [ "$run_swift" -eq 1 ] && [ ${#filter[@]} -eq 0 ]; then
+# Read before the wait for a build slot, so that a refusal is immediate, and again with the slot, because the
+# list may change during the wait.
+read_blocking_list() {
+  blocking_regex=""
+  [ "$run_swift" -eq 1 ] && [ ${#filter[@]} -eq 0 ] || return 0
   [ -r "$blocking_list" ] || { echo "cannot read the blocking suite list $blocking_list" >&2; exit 2; }
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"
@@ -96,7 +99,8 @@ if [ "$run_swift" -eq 1 ] && [ ${#filter[@]} -eq 0 ]; then
   done <"$blocking_list"
   [ -n "$blocking_regex" ] || { echo "$blocking_list names no suite, so pass B would run nothing" >&2; exit 2; }
   blocking_regex="\\.($blocking_regex)[./]"
-fi
+}
+read_blocking_list
 
 # One slot per swift test process: pass A and pass B, or the one focused run in slot 0.
 pass_n=0
@@ -110,8 +114,6 @@ fifo_dir=""
 guard_pid=""
 tee_pid=""
 slot_take_pid=""
-slot_holder=""
-slot_file=""
 pending_sig=""
 tmp_home=""
 mount_cmd="${BELLHOP_TEST_MOUNT:-mount}"
@@ -200,8 +202,6 @@ cleanup() {
   [ -z "$fifo_dir" ] || rm -rf "$fifo_dir"
   remove_pass_files
   [ -z "$tmp_home" ] || remove_tmp_home || true
-  [ -z "$slot_file" ] || rm -f "$slot_file" || true
-  [ -z "$slot_holder" ] || kill "$slot_holder" 2>/dev/null || true
   exit "$status"
 }
 # Signals exit through the EXIT trap, so the temp files are removed. The guard runs in the background
@@ -234,17 +234,12 @@ install_traps
 # Blocks until this run has a build slot, or needs none. The wait is in the background for the same reason as
 # the guard: bash holds a trap back while a foreground command runs.
 take_slot() {
-  slot_file="$(mktemp "${TMPDIR:-/tmp}/bellhop-build-slot.XXXXXX")" || {
-    slot_file=""; echo "build slots: not queueing, no temp file" >&2; return 0; }
   hold_traps
-  python3 -I scripts/build-slot.py take --for $$ --command "$slot_command" >"$slot_file" &
+  python3 -I scripts/build-slot.py take --for $$ --command "$slot_command" >/dev/null &
   slot_take_pid=$!
   settle_signal
   wait "$slot_take_pid" || echo "build slots: not queueing, scripts/build-slot.py failed" >&2
   slot_take_pid=""
-  slot_holder="$(cat "$slot_file")" || slot_holder=""
-  rm -f "$slot_file"
-  slot_file=""
   export BELLHOP_BUILD_SLOT_HELD=1
 }
 
@@ -261,6 +256,7 @@ else
 fi
 
 [ "$what" = portable ] || take_slot
+read_blocking_list
 
 failed=()
 summary=()

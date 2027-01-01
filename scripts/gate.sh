@@ -17,6 +17,10 @@
 #
 # Exit status: 0 when every step passed, 1 when a step failed, 2 for a usage error or a refused run.
 #
+# SIGHUP, SIGINT or SIGTERM during the release build, a test run or the render stops that step, waits for it and
+# exits 129, 130 or 143. A step that ignores TERM runs to its end first, with the slot still held. SIGKILL of the
+# gate cannot be covered: the step goes on without a slot.
+#
 # --post-status sets `local-gate` on HEAD (success, or failure naming the step), for while live protection
 # requires it. Run it in a clean checkout of the exact commit to merge, with gh logged in.
 #   - Refused (exit 2, before anything is built) if `git status` prints anything or fails, if the output
@@ -150,6 +154,40 @@ take_slot() {
   export BELLHOP_BUILD_SLOT_HELD=1
 }
 
+# A long step is a background job, because bash holds a trap back while a foreground command runs. `set -m`
+# leaves SIGINT at its default in the step, where a plain background job would ignore it, and gives the step a
+# process group of its own, which no Ctrl-C reaches: the gate passes every signal on as TERM.
+step_pid="" step_signal=0
+stop_step() { # STATUS
+  trap '' HUP INT TERM
+  kill -TERM "$step_pid" 2>/dev/null || true
+  wait "$step_pid" 2>/dev/null || true
+  # What the step leaves in its group, such as compilers, would go on without a slot.
+  while kill -TERM -- "-$step_pid" 2>/dev/null; do sleep 0.1 || true; done
+  exit "$1"
+}
+run_step() { # COMMAND...: returns the command's exit status
+  local self job status=0
+  step_signal=0
+  trap 'step_signal=129' HUP
+  trap 'step_signal=130' INT
+  trap 'step_signal=143' TERM
+  set -m
+  "$@" </dev/null &
+  step_pid=$!
+  set +m
+  # A TERM sent before the job has become the command is lost. Until then it has the gate's own command line.
+  self="$(ps -o args= -p $$ 2>/dev/null)" || self=""
+  while job="$(ps -o args= -p "$step_pid" 2>/dev/null)" && [ "$job" = "$self" ]; do sleep 0.01; done
+  trap 'stop_step 129' HUP
+  trap 'stop_step 130' INT
+  trap 'stop_step 143' TERM
+  [ "$step_signal" -eq 0 ] || stop_step "$step_signal"
+  wait "$step_pid" || status=$?
+  trap - HUP INT TERM
+  return "$status"
+}
+
 # Once before the wait, so that a refusal is immediate, and again with the slot: the wait can be long.
 preflight
 take_slot
@@ -196,7 +234,7 @@ fail_gate() { # STEP [STATUS]
 
 echo "== release build (fresh build path)"
 rc=0
-"$swift_cmd" build -c release --build-path "$out/release-build" ${swiftpm[@]+"${swiftpm[@]}"} >"$out/release.log" 2>&1 || rc=$?
+run_step "$swift_cmd" build -c release --build-path "$out/release-build" ${swiftpm[@]+"${swiftpm[@]}"} >"$out/release.log" 2>&1 || rc=$?
 if [ "$rc" -ne 0 ]; then
   tail -n 30 "$out/release.log"; echo "FAIL release build"; fail_gate "release build failed" "$rc"
 fi
@@ -214,7 +252,7 @@ for ((run = 1; run <= runs; run++)); do
   # BELLHOP_TEST_HOMES_PROVIDED tells test.sh to use these homes, kept under $out, instead of making its own.
   # -u: a floor or seam inherited from the caller must not weaken the gate's test run.
   rc=0
-  env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_SWIFT -u BELLHOP_TEST_STAGE_DIR \
+  run_step env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_SWIFT -u BELLHOP_TEST_STAGE_DIR \
       -u BELLHOP_TEST_MOUNT -u BELLHOP_TEST_DETACH -u BELLHOP_TEST_RM -u BELLHOP_TEST_BLOCKING_LIST \
       -u BELLHOP_BUILD_SLOTS_DIR -u BELLHOP_BUILD_SLOTS_REPORT_SECONDS -u BELLHOP_BUILD_SLOTS_NO_KQUEUE \
       BELLHOP_TEST_HOMES_PROVIDED=1 HOME="$home" CFFIXED_USER_HOME="$home" BELLHOP_HOME="$home/bellhop" CODEX_HOME="$home/codex" \
@@ -250,7 +288,7 @@ fi
 shots="$out/snapshots"
 # Only ever `--snapshot DIR`: any other launch starts a second live island.
 rc=0
-"$bin/Bellhop" --snapshot "$shots" >"$out/snapshots.log" 2>&1 || rc=$?
+run_step "$bin/Bellhop" --snapshot "$shots" >"$out/snapshots.log" 2>&1 || rc=$?
 if [ "$rc" -ne 0 ]; then
   tail -n 20 "$out/snapshots.log"; echo "FAIL snapshot render (log: $out/snapshots.log)"; fail_gate "snapshot render failed" "$rc"
 fi

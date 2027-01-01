@@ -83,13 +83,23 @@ python3 -I "$SLOT" take --for $$ --command "owner $1" >"$FAKE_DIR/$1.holder"
 exec sleep 600
 STUB
 owner=0
+forget() { # PID: once it has been waited for, the number may be another process's
+  local p kept=()
+  for p in ${pids[@]+"${pids[@]}"}; do [ "$p" = "$1" ] || kept+=("$p"); done
+  pids=(${kept[@]+"${kept[@]}"})
+}
+reap() { # PID: waits for a child and sets $code
+  code=0
+  wait "$1" 2>/dev/null || code=$?
+  forget "$1"
+}
 start() { # NAME: sets $owner
   rm -f "$dir/$1".{holder,done,err,orphan}
   bash "$dir/owner" "$1" 2>"$dir/$1.err" &
   owner=$!
   pids+=("$owner")
 }
-stop() { kill -KILL "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; }
+stop() { kill -KILL "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; forget "$1"; }
 
 # Two takes that overlap say nothing while there is a slot for each. The first is held just after its first
 # lock, which makes the overlap certain and leaves nothing to which of two starts is faster.
@@ -179,7 +189,7 @@ start d; d=$owner
 check "a run goes ahead past a stopped waiter" until_true has_slot d
 check "and says nothing about waiting" empty "$dir/d.err"
 kill -KILL -- "-$c" 2>/dev/null || true
-wait "$c" 2>/dev/null || true
+reap "$c"
 stopped=""
 stop "$d"
 check "the slot is freed after it" until_true held_is 0
@@ -196,6 +206,8 @@ for kqueue in kqueue no-kqueue; do
   check "$kqueue: the orphan was still there" alive "$orphan"
   check "$kqueue: the holder is gone" until_true gone "$(cat "$dir/e.holder")"
   kill -KILL "$orphan" 2>/dev/null || true
+  until_true gone "$orphan"
+  forget "$orphan"
 done
 
 # A signal to the owner's process group ends the holder only with the owner.
@@ -223,14 +235,31 @@ exec sleep 600
 STUB
 mkfifo "$dir/fd7"
 { cat "$dir/fd7" >/dev/null; : >"$dir/fd7.eof"; } &
-pids+=("$!")
+fd7_reader=$!; pids+=("$fd7_reader")
 bash "$dir/piped" &
 g=$!; pids+=("$g")
 check "out=\$(take) returns while the holder lives" until_true test -s "$dir/piped.out"
 check "the holder keeps no other descriptor of the caller open" until_true test -e "$dir/fd7.eof"
 check "and it does hold the slot" held_is 1
 stop "$g"
+reap "$fd7_reader"
 check "the slot is freed after the piped take" until_true held_is 0
+
+# A caller with its standard descriptors closed still gets a slot: a lock that landed on one of them would be
+# replaced by the holder's /dev/null.
+cat > "$dir/closed" <<'STUB'
+#!/bin/bash
+exec 0<&- 1>&- 2>&-
+python3 -I "$SLOT" take --for $$
+: >"$FAKE_DIR/closed.done"
+exec sleep 600
+STUB
+bash "$dir/closed" &
+h=$!; pids+=("$h")
+check "a take with its standard descriptors closed returns" until_true has_slot closed
+check "and holds a slot" held_is 1
+stop "$h"
+check "that slot is freed with its owner" until_true held_is 0
 
 # A long wait repeats its line.
 start a; a=$owner
@@ -246,6 +275,7 @@ stop "$c"
 mkfifo "$dir/w1.pipe" "$dir/w2.pipe"
 for w in w1 w2; do
   { cat "$dir/$w.pipe" >"$dir/$w.err"; : >"$dir/$w.eof"; } &
+  eval "${w}_reader=\$!"
   pids+=("$!")
   bash "$dir/owner" "$w" 2>"$dir/$w.pipe" &
   eval "$w=\$!"
@@ -258,6 +288,10 @@ check "a second waiter ends when its owner is killed" until_true test -e "$dir/w
 # shellcheck disable=SC2154
 stop "$w1"
 check "the first waiter ends when its owner is killed" until_true test -e "$dir/w1.eof"
+# shellcheck disable=SC2154
+reap "$w1_reader"
+# shellcheck disable=SC2154
+reap "$w2_reader"
 
 # Nothing queues, and the directory is not even made, when no slot is wanted. Both real slots are taken.
 take() { # [ENV...]: a take by this script, its status in $code
@@ -359,7 +393,8 @@ no_waiter() { # PID
   listing="$(ps -axo args=)" || return 1
   ! grep -q -- "build-slot.py take --for $1 " <<<"$listing"
 }
-specs="TERM:143 HUP:129"
+# The third field is a signal ignored when the script starts, which the take inherits.
+specs="TERM:143 HUP:129 HUP:129:TERM"
 if [ "$(bash -c 'kill -INT $$; echo ignored' 2>/dev/null)" = ignored ]; then
   echo "skip SIGINT cases: SIGINT is ignored in this environment"
 else
@@ -367,37 +402,116 @@ else
 fi
 for script in test.sh gate.sh; do
   for spec in $specs; do
-    sig="${spec%%:*}"
-    want="${spec#*:}"
+    IFS=: read -r sig want ignore <<<"$spec"
     rm -rf "$dir/signal.log" "$dir/gate-out"
     rm -f "$dir"/tmp/*
+    case_name="SIG$sig${ignore:+ with SIG$ignore ignored}"
     set -m
-    if [ "$script" = test.sh ]; then
-      TMPDIR="$dir/tmp" "$TEST_SH" hook >"$dir/signal.log" 2>&1 &
-    else
-      BELLHOP_GATE_SWIFT=/usr/bin/true BELLHOP_GATE_TEST=/usr/bin/false \
-        "$GATE_SH" --out "$dir/gate-out" >"$dir/signal.log" 2>&1 &
-    fi
+    (
+      [ -z "$ignore" ] || trap '' "$ignore"
+      if [ "$script" = test.sh ]; then
+        TMPDIR="$dir/tmp" exec "$TEST_SH" hook
+      else
+        BELLHOP_GATE_SWIFT=/usr/bin/true BELLHOP_GATE_TEST=/usr/bin/false exec "$GATE_SH" --out "$dir/gate-out"
+      fi
+    ) >"$dir/signal.log" 2>&1 &
     waiter=$!; pids+=("$waiter")
     set +m
-    check "$script waits for a slot (SIG$sig)" until_true logged_wait
+    check "$script waits for a slot ($case_name)" until_true logged_wait
     kill "-$sig" "$waiter"
     if until_true gone "$waiter"; then
-      code=0
-      wait "$waiter" || code=$?
+      reap "$waiter"
     else
       stop "$waiter"
       code=none
     fi
-    check "SIG$sig while $script waits exits $want" test "$code" = "$want"
-    check "SIG$sig while $script waits leaves no waiting process" no_waiter "$waiter"
-    check "SIG$sig while $script waits ran no build or stage" \
+    check "$case_name while $script waits exits $want" test "$code" = "$want"
+    check "$case_name while $script waits leaves no waiting process" until_true no_waiter "$waiter"
+    check "$case_name while $script waits ran no build or stage" \
       test "$(grep -c -e '^== release build' -e '^== hook build' "$dir/signal.log" || true)" -eq 0
-    [ "$script" != test.sh ] || check "SIG$sig while test.sh waits leaves no temp file" test -z "$(ls -A "$dir/tmp")"
+    [ "$script" != test.sh ] || check "$case_name while test.sh waits leaves no temp file" test -z "$(ls -A "$dir/tmp")"
   done
 done
+
+# test.sh reads the blocking suite list before the wait, and again once it has a slot. This fake swift logs
+# its arguments and reports a passing run.
+cat > "$dir/listing-swift" <<'STUB'
+#!/bin/bash
+echo "$*" >>"$FAKE_DIR/swift.args"
+echo "Test run with 1 tests in 1 suites passed after 0.1 seconds."
+STUB
+chmod +x "$dir/listing-swift"
+listed() { # LOG: starts a unit run with the list $dir/suites, sets $u
+  rm -f "$dir/swift.args"
+  BELLHOP_TEST_SWIFT="$dir/listing-swift" BELLHOP_TEST_BLOCKING_LIST="$dir/suites" BELLHOP_TEST_MIN_TESTS=1 \
+    "$TEST_SH" unit >"$dir/$1" 2>&1 &
+  u=$!; pids+=("$u")
+}
+# shellcheck disable=SC2329  # invoked through until_true
+list_waits() { grep -q 'build slots: waiting for a slot' "$dir/$1" 2>/dev/null || gone "$u"; }
+
+echo 'not a suite' >"$dir/suites"
+listed refused.log
+check "a bad suite list is refused while both slots are taken" until_true gone "$u"
+reap "$u"
+check "with exit 2" test "$code" -eq 2
+check "and without waiting" test "$(grep -c 'build slots:' "$dir/refused.log" || true)" -eq 0
+
+echo Before >"$dir/suites"
+listed broken.log
+check "a unit run waits with a good list" until_true list_waits broken.log
+echo 'not a suite' >"$dir/suites"
 stop "$a"
+check "a list broken during the wait ends the run" until_true gone "$u"
+reap "$u"
+check "with exit 2 too" test "$code" -eq 2
+check "naming the line" grep -q '"not a suite" is not a Swift suite name' "$dir/broken.log"
+check "before any swift run" test ! -e "$dir/swift.args"
+
+start a; a=$owner
+until_true has_slot a
+echo Before >"$dir/suites"
+listed changed.log
+check "a unit run waits before the list changes" until_true list_waits changed.log
+echo After >"$dir/suites"
+stop "$a"
+check "the run goes on" until_true gone "$u"
+reap "$u"
+check "and passes" test "$code" -eq 0
+check "with the suites the list names after the wait" grep -q -- '--filter .*(After)' "$dir/swift.args"
+check "and none that it named before" test "$(grep -c Before "$dir/swift.args" || true)" -eq 0
 stop "$b"
+
+# A take that cannot run never ends a run. This python3 fails for scripts/build-slot.py only.
+mkdir "$dir/nopython"
+printf '#!/bin/bash\ncase "$*" in *scripts/build-slot.py*) exit 1 ;; esac\nexec %q "$@"\n' "$(command -v python3)" \
+  >"$dir/nopython/python3"
+chmod +x "$dir/nopython/python3"
+code=0
+PATH="$dir/nopython:$PATH" "$TEST_SH" hook >"$dir/nopython.log" 2>&1 || code=$?
+check "test.sh passes when python3 cannot take a slot" test "$code" -eq 0
+check "after saying so" grep -q 'build slots: not queueing, scripts/build-slot.py failed' "$dir/nopython.log"
+check "and running its stages" grep -q 'all stages passed' "$dir/nopython.log"
+code=0
+PATH="$dir/nopython:$PATH" BELLHOP_GATE_SWIFT=/usr/bin/false BELLHOP_GATE_TEST=/usr/bin/false \
+  "$GATE_SH" --out "$dir/nopython-out" >"$dir/nopython-gate.log" 2>&1 || code=$?
+check "gate.sh says so too" grep -q 'build slots: not queueing, scripts/build-slot.py failed' "$dir/nopython-gate.log"
+check "and goes on to its release build" grep -q '^FAIL release build' "$dir/nopython-gate.log"
+check "whose failure is its exit status" test "$code" -eq 1
+
+# The holder's pid may be another process's by the time the run ends, so nothing signals it. The stand-in for
+# `take` prints the pid of a bystander, which must still be there to be killed here.
+mkdir -p "$dir/reused/scripts"
+cp "$TEST_SH" scripts/hang-guard.sh "$dir/reused/scripts/"
+printf 'import os\nprint(os.environ["BYSTANDER"])\n' >"$dir/reused/scripts/build-slot.py"
+sleep 600 &
+bystander=$!; pids+=("$bystander")
+code=0
+BYSTANDER="$bystander" bash "$dir/reused/scripts/test.sh" hook >"$dir/reused.log" 2>&1 || code=$?
+check "a run with a remembered holder passes" test "$code" -eq 0
+kill -KILL "$bystander" 2>/dev/null || true
+reap "$bystander"
+check "test.sh signals no holder pid" test "$code" -eq 137
 
 # A TERM that lands before the background job has become `take` is lost, so the scripts send it until the job
 # is gone. This stand-in for `take` ignores the first one. /bin/bash is 3.2 on a Mac.
@@ -436,8 +550,7 @@ for interp in bash /bin/bash; do
     check "[$interp] $script waits on its take" until_true test -s "$dir/stubborn.ready"
     kill -TERM "$waiter"
     if until_true gone "$waiter"; then
-      code=0
-      wait "$waiter" || code=$?
+      reap "$waiter"
     else
       stop "$waiter"
       code=none
@@ -447,6 +560,7 @@ for interp in bash /bin/bash; do
   done
 done
 check "no slot is held at the end" until_true held_is 0
+check "nothing waited for is left for the cleanup to kill" test "${#pids[@]}" -eq 0
 
 [ "$fail" -eq 0 ] && echo "build slot tests passed"
 exit "$fail"

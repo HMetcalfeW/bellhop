@@ -150,7 +150,6 @@ def hold(slot, ready, go, owner):
     # Its own session: a signal to the caller's process group must not free the slot while the caller,
     # which may still be stopping its build, is alive.
     os.setsid()
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     null = os.open(os.devnull, os.O_RDWR)
     for fd in (0, 1, 2):
         os.dup2(null, fd)
@@ -189,6 +188,8 @@ def start_holder(slot, owner):
 
 
 def take(owner, command):
+    # Inherited as ignored, TERM would not end a wait, and the caller sends it until this process is gone.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     if (os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("BELLHOP_BUILD_SLOTS") == "off"
             or os.environ.get("BELLHOP_BUILD_SLOT_HELD")):
         return 0

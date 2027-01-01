@@ -19,7 +19,7 @@ dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-gate-tests.XXXXXXXX")"
 trap 'rm -rf "$dir"' EXIT
 dir="$(cd "$dir" && pwd)"  # same spelling as gate.sh prints (TMPDIR may end in a slash)
 fakes="$dir/fakes"
-mkdir -p "$fakes/bin" "$fakes/shim" "$fakes/gitshim"
+mkdir -p "$fakes/bin" "$fakes/shim" "$fakes/gitshim" "$fakes/ps"
 # Every gate.sh run here queues in this directory, never for the slots real runs share.
 export BELLHOP_BUILD_SLOTS_DIR="$dir/slots"
 # Prints how many slots are held.
@@ -51,11 +51,32 @@ while os.getppid() == parent:
     time.sleep(0.05)
 STUB
 
+# Sourced by the step that FAKE_HANG names. It notes a TERM in told and stays until let-go exists, as a step
+# does while it stops or when it ignores TERM. With FAKE_HANG_LEAVES it ends on TERM at once and leaves a
+# child in its group that stays instead.
+cat > "$fakes/hang" <<'STUB'
+hang_on() { while [ ! -e "$FAKE_DIR/let-go" ] && [ -d "$FAKE_DIR" ]; do sleep 0.05; done; }
+python3 -I -c 'import signal; print(signal.getsignal(signal.SIGINT) == signal.SIG_IGN)' > "$FAKE_DIR/int-ignored"
+if [ -n "${FAKE_HANG_LEAVES:-}" ]; then
+  ( trap 'echo TERM >> "$FAKE_DIR/child-told"' TERM; : > "$FAKE_DIR/child-up"; hang_on ) &
+  echo $! > "$FAKE_DIR/child.pid"
+  while [ ! -e "$FAKE_DIR/child-up" ]; do sleep 0.05; done
+  trap 'echo TERM >> "$FAKE_DIR/told"; exit 143' TERM
+else
+  trap 'echo TERM >> "$FAKE_DIR/told"' TERM
+fi
+echo "$PPID" > "$FAKE_DIR/gate.pid"
+echo $$ > "$FAKE_DIR/step.pid"
+hang_on
+exit 0
+STUB
+
 # Fake Bellhop: renders FAKE_SHOTS (space separated names) into the --snapshot dir, or fails. It exits
 # FAKE_RENDER_EXIT when that is set, and exits 0 without making the directory when FAKE_RENDER_NO_DIR is.
 cat > "$fakes/bin/Bellhop" <<'STUB'
 #!/bin/bash
 echo "Bellhop $*" >> "$FAKE_DIR/bellhop.log"
+[ "${FAKE_HANG:-}" != render ] || . "$FAKE_DIR/fakes/hang"
 [ "${1:-}" = --snapshot ] && [ -n "${2:-}" ] || { echo "launched without --snapshot DIR" >&2; exit 9; }
 [ -z "${FAKE_RENDER_FAILS:-}" ] || { echo "render failed" >&2; exit 134; }
 [ -z "${FAKE_RENDER_EXIT:-}" ] || exit "$FAKE_RENDER_EXIT"
@@ -68,6 +89,7 @@ STUB
 cat > "$fakes/swift" <<'STUB'
 #!/bin/bash
 echo "$*" >> "$FAKE_DIR/swift.log"
+[ "${FAKE_HANG:-}" != build ] || . "$FAKE_DIR/fakes/hang"
 [ -z "${FAKE_SLOT_PROBE:-}" ] || echo "build $(python3 -I "$FAKE_DIR/fakes/held.py" "$FAKE_DIR/slots")" >> "$FAKE_DIR/slot.log"
 case " $* " in
   *" --show-bin-path "*) [ -z "${FAKE_BINPATH_EXIT:-}" ] || exit "$FAKE_BINPATH_EXIT"
@@ -88,6 +110,7 @@ STUB
 cat > "$fakes/test.sh" <<'STUB'
 #!/bin/bash
 echo "HOME=$HOME BELLHOP_HOME=$BELLHOP_HOME CODEX_HOME=$CODEX_HOME CFFIXED_USER_HOME=$CFFIXED_USER_HOME PROVIDED=${BELLHOP_TEST_HOMES_PROVIDED:-} MIN=${BELLHOP_TEST_MIN_TESTS:-} SEAMS=${BELLHOP_TEST_SWIFT:-}${BELLHOP_TEST_STAGE_DIR:-}${BELLHOP_TEST_BLOCKING_LIST:-}" >> "$FAKE_DIR/test.log"
+[ "${FAKE_HANG:-}" != test ] || . "$FAKE_DIR/fakes/hang"
 echo "marker=${BELLHOP_BUILD_SLOT_HELD:-} slotseams=${BELLHOP_BUILD_SLOTS_DIR:-}${BELLHOP_BUILD_SLOTS_REPORT_SECONDS:-}${BELLHOP_BUILD_SLOTS_NO_KQUEUE:-}" >> "$FAKE_DIR/marker.log"
 [ -z "${FAKE_SLOT_PROBE:-}" ] || echo "test $(python3 -I "$FAKE_DIR/fakes/held.py" "$FAKE_DIR/slots")" >> "$FAKE_DIR/slot.log"
 [ -z "${FAKE_TEST_COMMIT_IN:-}" ] || git -C "$FAKE_TEST_COMMIT_IN" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m moved
@@ -145,6 +168,14 @@ fi
 echo "$method $endpoint state=$state context=$context description=$description" >> "$FAKE_DIR/gh-posts.log"
 echo '{"id":1}'
 STUB
+# Fake ps, used only under FAKE_PATH_PREFIX: one command line for every process until execd exists, then it
+# fails.
+cat > "$fakes/ps/ps" <<'STUB'
+#!/bin/bash
+[ ! -e "$FAKE_DIR/execd" ] || exit 1
+echo ps >> "$FAKE_DIR/ps.log"
+echo the-same-command-line
+STUB
 # Stubs named gh and swift, first on PATH: a run that falls through the seams fails here instead of reaching
 # GitHub or a build, and is logged to leak.log (whole test) and leak-run.log (per run).
 for tool in gh swift; do
@@ -172,7 +203,7 @@ if [ -n "$kind" ]; then
 fi
 exec "$FAKE_REAL_GIT" "$@"
 STUB
-chmod +x "$fakes"/swift "$fakes"/test.sh "$fakes"/gh "$fakes"/bin/Bellhop "$fakes"/shim/* "$fakes"/gitshim/git
+chmod +x "$fakes"/swift "$fakes"/test.sh "$fakes"/gh "$fakes"/bin/Bellhop "$fakes"/shim/* "$fakes"/gitshim/git "$fakes"/ps/ps
 
 fail=0
 out=""
@@ -189,7 +220,7 @@ gate() {
     BELLHOP_GATE_SWIFT="${SEAM_SWIFT-$fakes/swift}" BELLHOP_GATE_TEST="${SEAM_TEST-$fakes/test.sh}" \
     BELLHOP_GATE_GH="${SEAM_GH-$fakes/gh}" \
     PATH="$fakes/shim:${FAKE_PATH_PREFIX:+$FAKE_PATH_PREFIX:}$PATH" \
-    "$interp" "$SCRIPT" ${outarg[@]+"${outarg[@]}"} "$@"
+    ${GATE_EXEC:-} "$interp" "$SCRIPT" ${outarg[@]+"${outarg[@]}"} "$@"
 }
 fresh() {
   rm -rf "$dir/out" "$dir"/{swift.log,test.log,bellhop.log,gh.log,gh-posts.log,git-status.log,git-rev-parse.log,leak-run.log,marker.log,slot.log}
@@ -616,6 +647,96 @@ else
   echo "info the test volume is case-sensitive: the case-differing --out checks are skipped"
 fi
 
+# A signal to the gate stops the step that is running, and the gate and its slot stay until that step has gone.
+# Each step here says that it was told to stop and then stays until let go.
+# shellcheck disable=SC2329
+told_or_gone() { [ -s "$dir/$1" ] || gone "$gate_pid"; }
+# shellcheck disable=SC2329
+step_or_gone() { [ -s "$dir/step.pid" ] || gone "$gate_pid"; }
+# shellcheck disable=SC2329
+slot_is_held() { [ "$(python3 -I "$fakes/held.py" "$dir/slots")" = 1 ]; }
+# What a step of this test sees: SIGINT ignored or not, as in the caller of the gate.
+int_ignored="$(python3 -I -c 'import signal; print(signal.getsignal(signal.SIGINT) == signal.SIG_IGN)')"
+# start_step STEP: the gate in a process group of its own, up to where its STEP is running.
+start_step() {
+  rm -f "$dir"/{told,child-told,child-up,child.pid,gate.pid,step.pid,let-go,int-ignored,bg.log,ps.log,execd}
+  fresh
+  set -m
+  FAKE_HANG="$1" GATE_EXEC=exec gate --post-status >"$dir/bg.log" 2>&1 &
+  gate_pid=$!
+  set +m
+  until_true step_or_gone || true
+}
+# Lets the step end, then sets $out and $code. A gate that does not end is killed and reported as code 124.
+finish_step() {
+  : > "$dir/let-go"
+  code=0
+  if until_true gone "$gate_pid"; then
+    wait "$gate_pid" || code=$?
+  else
+    kill -KILL "$gate_pid"; wait "$gate_pid" 2>/dev/null || true; code=124
+  fi
+  out="$(cat "$dir/bg.log")"
+}
+signal_checks() {
+  local t="[$interp]" step spec sig want what
+  local specs="TERM:143 HUP:129"
+  [ "$int_ignored" = True ] || specs="INT:130 $specs"
+  for step in build test render; do
+    for spec in $specs; do
+      sig="${spec%%:*}" want="${spec#*:}" what="$t SIG$sig during the $step"
+      start_step "$step"
+      # Ctrl-C signals the whole process group, the others only the gate.
+      if [ "$sig" = INT ]; then kill -INT -- "-$gate_pid"; else kill "-$sig" "$gate_pid"; fi
+      until_true told_or_gone told || true
+      check "$what tells the step to stop" test -s "$dir/told"
+      check "$what: the gate waits for the step" alive "$gate_pid"
+      check "$what: the slot stays held while the step goes on" slot_is_held
+      finish_step
+      check "$what exits $want" test "$code" -eq "$want"
+      check "$what: the step has gone with the gate" gone "$(cat "$dir/step.pid")"
+      check "$what: the slot is released" slot_released
+      check "$what posts nothing" test "$(gh_calls)" -eq 0
+      check "$what: the step has SIGINT as the gate's caller does" test "$(cat "$dir/int-ignored")" = "$int_ignored"
+    done
+  done
+
+  FAKE_HANG_LEAVES=1 start_step build
+  kill -TERM "$gate_pid"
+  until_true told_or_gone child-told || true
+  check "$t what a step leaves in its group is told to stop" test -s "$dir/child-told"
+  check "$t the gate waits for it" alive "$gate_pid"
+  check "$t with the slot held" slot_is_held
+  finish_step
+  check "$t and exits 143" test "$code" -eq 143
+  check "$t once it has gone" until_true gone "$(cat "$dir/child.pid")"
+
+  # A TERM sent to a job that has not yet become its command is lost, so the gate holds the signal until then.
+  # This ps reports the same command line for every process until the file execd exists.
+  FAKE_PATH_PREFIX="$fakes/ps" start_step build
+  kill -TERM "$gate_pid"
+  : > "$dir/ps.log"
+  until_true asked_or_told || true
+  check "$t the gate asks again whether the job is its command" asked
+  check "$t and sends it nothing before" test ! -e "$dir/told"
+  : > "$dir/execd"
+  until_true told_or_gone told || true
+  check "$t the held signal is sent once it is" test -s "$dir/told"
+  finish_step
+  check "$t and ends the gate with 143" test "$code" -eq 143
+  : > "$dir/execd"
+  FAKE_PATH_PREFIX="$fakes/ps" run
+  check "$t a gate whose ps fails goes on" test "$code" -eq 0
+  rm -f "$dir/execd"
+}
+# The gate handles a signal between two of its calls to ps, so three more calls mean that it has this one.
+# shellcheck disable=SC2329
+asked() { [ "$(wc -l < "$dir/ps.log" | tr -d ' ')" -ge 3 ]; }
+# shellcheck disable=SC2329
+asked_or_told() { asked || [ -e "$dir/told" ] || gone "$gate_pid"; }
+# shellcheck disable=SC2329
+alive() { kill -0 "$1" 2>/dev/null; }
+
 # The guards must hold under macOS's bash 3.2 too, so the test names the interpreter that runs gate.sh.
 regression_checks() {
   local t="[$interp]" v
@@ -857,6 +978,8 @@ regression_checks() {
   run --out "$dir/fulllink"
   check "$t an --out that is a symlink to a directory holding files is refused" refused
   rm -rf "$dir/full" "$dir/fulllink"
+
+  signal_checks
 }
 interps=(bash)
 if [ -x /bin/bash ]; then interps+=(/bin/bash); fi
