@@ -160,11 +160,14 @@ EOF
     FAIL=$((FAIL + 1)); echo "FAIL - Ctrl-C did not stop the running checks (exit $rc, left '$left')"
   fi
 
-  # The check takes its time to stop, and a second Ctrl-C comes meanwhile.
+  # The check takes its time to stop, and a second Ctrl-C comes meanwhile. It ends by itself once the folder is
+  # gone, or after about a minute, so a run that is cut off leaves no check behind.
   cat >"$TMP/slow.sh" <<'EOF'
-trap ': >"$STUCK/stopping.$$"; until [ -e "$STUCK/go" ]; do sleep 0.1; done; exit 1' TERM
+tries=0
+pause() { [ -d "$STUCK" ] && [ $((tries += 1)) -le 600 ] || exit 1; sleep 0.1; }
+trap ': >"$STUCK/stopping.$$"; until [ -e "$STUCK/go" ]; do pause; done; exit 1' TERM
 : >"$STUCK/started.$$"
-while :; do sleep 0.1; done
+while :; do pause; done
 EOF
   start_stuck slow
   interrupt
@@ -172,7 +175,7 @@ EOF
   interrupt
   : >"$TMP/slow/go"
   wait "$stuck" || true
-  stopping="$(compgen -G "$TMP/slow/stopping.*" | wc -l)"
+  stopping="$({ compgen -G "$TMP/slow/stopping.*" || true; } | wc -l)"
   left="$(ls "$TMP/slow-tmp")"
   if [ "$stopping" -eq "$combinations" ] && [ -z "$left" ]; then
     PASS=$((PASS + 1)); echo "ok   - a second Ctrl-C does not cut the cleanup short"
