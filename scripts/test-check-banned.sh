@@ -14,13 +14,14 @@ done
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK="$HERE/check-banned.sh"
-TMP="$(mktemp -d)"
-# Checks still running after an early exit write here, so they end before it goes. They are told to, because a
-# background job ignores Ctrl-C.
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-check-banned-tests.XXXXXXXX")"
+# Checks still running after an early exit write here, so they end before it goes. Each leads a process group,
+# so the command it is waiting for ends with it. A second Ctrl-C must not cut this short.
 # shellcheck disable=SC2329  # invoked through the EXIT trap
 cleanup() {
   local pid
-  for pid in $(jobs -p); do kill "$pid" 2>/dev/null || true; done
+  trap '' HUP INT TERM
+  for pid in $(jobs -p); do kill -- "-$pid" 2>/dev/null || true; done
   wait
   rm -rf "$TMP"
 }
@@ -58,14 +59,17 @@ fi
 run_check() {
   local dir="$1" out="$2" sh loc rc first="" i
   local pids=() names=()
-  # The combinations only read the repo, so they run at the same time, each with its own output file.
+  # The combinations only read the repo, so they run at the same time, each with its own output file and, for
+  # cleanup, its own process group.
+  set -m
   for sh in "${SHELLS[@]}"; do
     for loc in "${LOCALES[@]}"; do
-      LC_ALL="$loc" "$sh" "${CHECK_SCRIPT:-$CHECK}" ${dir:+"$dir"} >"$out.${#pids[@]}" 2>&1 &
+      LC_ALL="$loc" "$sh" "${CHECK_SCRIPT:-$CHECK}" ${dir:+"$dir"} >"$out.${#pids[@]}" 2>&1 </dev/null &
       pids+=("$!")
       names+=("$sh with LC_ALL=$loc")
     done
   done
+  set +m
   for ((i = 0; i < ${#pids[@]}; i++)); do
     rc=0
     wait "${pids[i]}" || rc=$?
@@ -97,12 +101,14 @@ for sh in "${SHELLS[@]}"; do
   done
 done
 
-# Ctrl-C stops checks that are still running. This script runs itself with a check that sleeps and then leaves
-# a file, in a process group of its own, as a terminal would. perl restores an INT that the caller ignored.
+# Ctrl-C stops checks that are still running. This script runs itself, in a process group of its own as a
+# terminal would, with a check that waits for a command that sleeps and then leaves a file. perl restores an
+# INT that the caller ignored.
 if [ -z "${CHECK_SCRIPT:-}" ]; then
   mkdir "$TMP/stuck" "$TMP/stuck-tmp"
   # shellcheck disable=SC2016  # the fake expands these, not this script
-  echo ': >"$STUCK/started.$$"; exec perl -e "sleep 60; open(F, q(>), shift)" "$STUCK/ran-on"' >"$TMP/stuck.sh"
+  printf '%s\n' 'perl -e '"'"'open(F, ">", "$ENV{STUCK}/started.$$"); sleep 60; open(F, ">", "$ENV{STUCK}/ran-on")'"'" \
+    'exit 0' >"$TMP/stuck.sh"
   set -m
   STUCK="$TMP/stuck" CHECK_SCRIPT="$TMP/stuck.sh" TMPDIR="$TMP/stuck-tmp" \
     perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die' "$BASH" "$HERE/test-check-banned.sh" >/dev/null 2>&1 &
@@ -114,6 +120,10 @@ if [ -z "${CHECK_SCRIPT:-}" ]; then
   rc=0
   wait "$stuck" || rc=$?
   left="$(ls "$TMP/stuck-tmp")"
+  # A command that was not stopped ends by itself and leaves its file.
+  for file in "$TMP/stuck"/started.*; do
+    while kill -0 "${file##*.}" 2>/dev/null; do sleep 0.1; done
+  done
   # 130, or 129 from bash 3.2 when the signal ends its `wait`.
   if [ "$rc" -gt 128 ] && [ ! -e "$TMP/stuck/ran-on" ] && [ -z "$left" ] && ! kill -0 -- "-$stuck" 2>/dev/null; then
     PASS=$((PASS + 1)); echo "ok   - Ctrl-C stops the checks that are running"
