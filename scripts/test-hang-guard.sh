@@ -956,6 +956,17 @@ check "a hang with an unwritable error output stops the command" gone fake
 check "a hang with an unwritable error output stops its grandchild" gone grandchild
 forget fake grandchild
 
+# A builtin whose write fails keeps the words, and bash 3.2 hands them to a later capture of pids. Not every
+# message of the sample can be provoked, so its source is read: it writes through say alone.
+# shellcheck disable=SC2329  # invoked in a command substitution
+sample_builtin_writes() {
+  local body
+  body="$(sed -n '/^sample_stacks() {/,/^}/p' "$GUARD" | grep -vE '^[[:space:]]*#')"
+  case "$body" in *'say "'*) ;; *) echo "sample_stacks not found"; return ;; esac
+  grep -E '(^|[^[:alnum:]_/.-])(echo|printf)([^[:alnum:]_]|$)' <<<"$body" || true
+}
+check "the sample writes no message with a builtin" test -z "$(sample_builtin_writes)"
+
 # The two places a word becomes a target, run alone against a kill and a ps that only print.
 # shellcheck disable=SC2329  # invoked in command substitutions
 sent_for() { ( eval "$(sed -n '/^send() {/,/^}/p' "$GUARD")"; kill() { printf '%s' "$*"; }; send TERM "$@" ); }
