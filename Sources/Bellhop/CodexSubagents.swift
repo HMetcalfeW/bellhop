@@ -109,7 +109,7 @@ struct CodexSubagents {
 
     mutating func record(_ name: String, id: String, sessionID: String, event: [String: Any],
                          meta: CodexRollout.SubagentMeta?, at time: Date,
-                         snapshot: CodexWorkerRun.Snapshot?, after cutoff: Date) -> Bool {
+                         snapshot: CodexWorkerRun.Snapshot?, after cutoff: Date, openedLive: Bool = false) -> Bool {
         var entry = entries[id] ?? Entry(id: id, at: time)
         if entry.child.lastSeenAt <= cutoff {
             entry.run = CodexWorkerRun()
@@ -148,7 +148,7 @@ struct CodexSubagents {
         case .ignored, .timing:
             return applyEarlier && entry.attention.applyWorkerAttention(name, event, at: time,
                                                                         saved: snapshot?.attention,
-                                                                        after: cutoff)
+                                                                        after: cutoff, openedLive: openedLive)
         case .stopped:
             entry.child.holds = false
             entry.attention = AgentSession(id: id, at: time, followingEnd: time)
@@ -164,7 +164,7 @@ struct CodexSubagents {
                 entry.child.tool = ToolActivity(name: tool, summary: AgentSession.summarize(tool, input))
             }
             _ = entry.attention.applyWorkerAttention(name, event, at: time, saved: snapshot?.attention,
-                                                     after: cutoff)
+                                                     after: cutoff, openedLive: openedLive)
         }
         entry.child.lastSeenAt = time
         return true
@@ -192,6 +192,33 @@ struct CodexSubagents {
         guard let entry = entries[id], entry.child.holds,
               let pending = entry.attention.latestWorkerAttention else { return nil }
         return Request(id: id, time: pending.time, attention: pending.attention, briefIdentity: pending.briefIdentity)
+    }
+
+    func hasPendingAttentionSound(_ requestID: UUID?, for id: String, allowLive: Bool,
+                                  since start: Date = .distantPast, after end: Date) -> Bool {
+        guard let entry = entries[id], entry.child.holds else { return false }
+        return entry.attention.hasPendingAttentionSound(requestID, allowLive: allowLive, since: start, after: end)
+    }
+
+    func liveAttentionSoundIDs(for id: String, since start: Date, after end: Date,
+                               humanOnly: Bool = false) -> Set<UUID> {
+        guard let entry = entries[id], entry.child.holds else { return [] }
+        return entry.attention.liveAttentionSoundIDs(since: start, after: end, humanOnly: humanOnly)
+    }
+
+    mutating func queueAttentionSound(_ request: UUID, for id: String, claim: UUID) -> Bool {
+        entries[id]?.attention.queueAttentionSound(request, claim: claim) == true
+    }
+
+    func attentionSoundClaims(for id: String) -> [UUID: UUID] {
+        entries[id]?.attention.attentionSoundClaims ?? [:]
+    }
+
+    func requestsClaimedByAttentionSound(_ claim: UUID) -> [String: Set<UUID>] {
+        entries.reduce(into: [:]) { requests, entry in
+            let matches = entry.value.attention.attentionSoundClaims.filter { $0.value == claim }
+            if !matches.isEmpty { requests[entry.key] = Set(matches.keys) }
+        }
     }
 
     func questions(for id: String) -> [QuestionIndex.Request] {
@@ -241,7 +268,7 @@ struct CodexSubagents {
     /// `tool` (see `AgentSession.dropAnsweredPermission`). Only this worker's entry is looked at.
     mutating func dropAnsweredPermission(_ id: String, tool: String, at time: Date) -> Bool {
         guard var entry = entries[id],
-              entry.attention.dropAnsweredPermission(from: nil, transcriptPath: nil, tool: tool, at: time)
+              entry.attention.dropAnsweredPermission(from: nil, transcriptPath: nil, tool: tool, at: time) != nil
         else { return false }
         entry.transferredApprovals.formIntersection(entry.attention.workerApprovalKeys)
         entries[id] = entry
