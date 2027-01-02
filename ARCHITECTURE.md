@@ -286,6 +286,10 @@ Usage is in [CONTRIBUTING.md](CONTRIBUTING.md).
 - `scripts/hang-guard.sh`: runs a command in its own process group and stops it, naming the unfinished
   tests, when it prints nothing for `BELLHOP_TEST_HANG_SECONDS` (default 300). `scripts/test.sh` runs
   each `swift test` pass, the hook build and every script stage in it.
+- `scripts/signal-box.bash`: sourced first by every shell test script but `test-hook.sh` and
+  `test-worktree.sh`, which start sandboxes of their own. The one Python test, `test-task-hook.py`, is not
+  boxed and signals only the child it forked. On macOS it runs the test under `sandbox-exec` with a profile that refuses any
+  signal to a process outside the run, and lets `ps` (setuid) start outside the sandbox.
 - `scripts/gate.sh` runs a fresh zero-warning release build, the full tests (the posted count is the
   sum of both Swift passes) and a snapshot render locally. `--post-status` posts `local-gate` on the exact clean HEAD it tested for use when live
   branch protection requires that status.

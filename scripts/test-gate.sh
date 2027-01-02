@@ -2,6 +2,8 @@
 # Tests scripts/gate.sh with a fake swift, test command and gh: no build, no launch, never GitHub (stubs sit
 # first on PATH, so a regression cannot reach the real gh or swift).
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 # The throwaway repo's commit must not pick up the owner's signing, hooks or identity.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 # Runs nested inside test.sh and gate.sh, which export these; gate.sh reads some of them.
@@ -1505,6 +1507,21 @@ run --runs 0
 check "--runs 0 is a usage error" test "$code" -eq 2
 run --runs
 check "--runs without a value is a usage error" test "$code" -eq 2
+
+# The list a stop reads is captured text, so it is filtered where it is signalled. Everything here is a stub.
+# shellcheck disable=SC2329  # the stubs are called by the function under test
+stopped_with() { # LINE...
+  ( eval "$(sed -n '/^stop_step() {/,/^}/p' scripts/gate.sh)"
+    calls=0 rows="$(printf '%s\n' "$@")"
+    list_step() { calls=$((calls + 1)); listed=""; [ "$calls" -ne 2 ] || listed="$rows"; }
+    kill() { [ "$1" != -0 ] || return 1; printf '%s;' "$*"; }
+    note_wait() { :; }
+    # shellcheck disable=SC2034  # read by the function under test
+    step_pid=4099998 step_group="" listed=""
+    stop_step 0 )
+}
+check "a stop signals only whole numbers above 1" \
+  test "$(stopped_with '0 x' '1 x' '-1 x' 'gate.sh: x' '4099999 x')" = "-TERM 4099998;-TERM 4099999;"
 
 check "no run reached a real gh or swift" test ! -e "$dir/leak.log"
 

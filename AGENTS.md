@@ -70,7 +70,8 @@ swift build -c release                # must finish with zero warnings (CI fails
 - **Sandboxed sessions** (Codex sets `CODEX_SANDBOX`). Set `BELLHOP_SWIFTPM_FLAGS=--disable-sandbox`;
   `scripts/test.sh` and `scripts/gate.sh` pass it to SwiftPM. A sandbox may still be unable to bind
   the hook test's Unix socket, reach DNS or `gh`, remove worktrees (EPERM) or launch the app bundle
-  (exit 134). Do not retry those with escalation. Partial runs are not a pass: report what you could
+  (exit 134). The boxed test scripts cannot start their sandbox inside another one, so they fail there.
+  Do not retry those with escalation. Partial runs are not a pass: report what you could
   not run in the item, and hand the gate, the push or the cleanup to a session that can do it.
 
 ## Safety (hard rules, no exceptions without the owner)
@@ -82,6 +83,15 @@ swift build -c release                # must finish with zero warnings (CI fails
 - **Tests never touch the real `~/.claude`, `~/.codex`, `~/.gemini` or `~/Library/Application Support/Bellhop`.**
   Use temp homes through `BELLHOP_HOME` and `CODEX_HOME`. Setting `HOME` is not enough, because
   `homeDirectoryForCurrentUser` ignores it. `scripts/test.sh` also sets temp homes for its stages, as a backstop.
+- **Code that signals processes only runs where the signal cannot leave.** Every `scripts/test-*.sh`
+  sources `scripts/signal-box.bash` first, which runs it where the macOS kernel refuses a signal to any
+  process outside the run. `test-hook.sh` and `test-worktree.sh` start sandboxes of their own and are the
+  two exceptions. So is `test-task-hook.py`, which is not a shell script and signals only the child it
+  forked. Anything else that runs a signalling script while changing it, an experiment, a fuzzer
+  or a copy included, runs under the same rules. A script signals only whole numbers above 1, and filters
+  a captured list where it signals it: bash 3.2 keeps a write that failed and flushes it into a later
+  `$(...)`. (An edited hang guard read the `1` of its own message as launchd and signalled every process
+  on the Mac.)
 - **Credentials:** never read `~/.codex/auth.json`, another app's Keychain items or OAuth tokens.
   Bellhop reads only the Keychain items it created (the relay pairing, the Smart Titles API key).
   With that key it calls only `POST /v1/messages` and `GET /v1/models`, and only while the Claude API

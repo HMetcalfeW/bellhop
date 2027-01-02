@@ -2,6 +2,8 @@
 # Tests scripts/build-slot.py, and how scripts/test.sh and scripts/gate.sh wait for it, with a temp lock
 # directory and fakes: no build, no real suite, never the shared slots.
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 cd "$(dirname "$0")/.."
 # Runs nested inside test.sh and gate.sh, which hold a slot and export their own homes and seams; on a
 # hosted runner GITHUB_ACTIONS would turn the queue off.

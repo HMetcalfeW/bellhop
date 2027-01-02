@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Exercise the pinned signer with disposable synthetic material held only in memory.
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 cd "$(dirname "$0")/.."
 # shellcheck source=/dev/null
 . scripts/test-linked-fakes.bash

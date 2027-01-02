@@ -2,6 +2,8 @@
 # Tests scripts/build.sh in a throwaway project with fake swift, security, codesign, ditto, mv and rm and a
 # fake relaunch. The real build, keychain, signing, install and app are never run or touched.
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 cd "$(dirname "$0")/.."
 SRC="$PWD"
 # shellcheck source=/dev/null
