@@ -14,8 +14,39 @@ done
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK="$HERE/check-banned.sh"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-check-banned-tests.XXXXXXXX")"
+# Checks still running after an early exit write here, so they end before it goes. Each leads a process group, so
+# the command it is waiting for ends with it. TERM is sent again because one sent just after a check starts can
+# be lost, and KILL after 5 s ends a check that ignores it.
+# shellcheck disable=SC2329  # invoked through the EXIT trap
+stop_checks() {
+  local checks still targets pid try
+  checks="$(jobs -p)"
+  for ((try = 0; try <= 50; try++)); do
+    still="" targets=""
+    for pid in $checks; do
+      if kill -0 -- "-$pid" 2>/dev/null; then
+        still="$still $pid" targets="$targets -$pid"
+      elif grep -qx "$pid" <<<"$(jobs -pr)"; then  # started, and not leading its group yet
+        still="$still $pid" targets="$targets $pid"
+      fi
+    done
+    [ -n "$still" ] || return 0
+    checks="$still"
+    # shellcheck disable=SC2086  # a list of pids
+    if [ "$try" -eq 50 ]; then kill -KILL -- $targets 2>/dev/null || true
+    elif [ $((try % 10)) -eq 0 ]; then kill -TERM -- $targets 2>/dev/null || true; fi
+    sleep 0.1
+  done
+}
+# shellcheck disable=SC2329
+cleanup() {
+  trap '' HUP INT TERM  # a second Ctrl-C must not cut this short
+  stop_checks
+  wait
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
 
 PASS=0
 FAIL=0
@@ -47,20 +78,115 @@ fi
 # run_check <dir or empty> <output file>: returns the first combination's exit code and reports any
 # combination that differs. An empty dir runs the check with no argument (its default: this repo).
 run_check() {
-  local dir="$1" out="$2" sh loc rc first=""
+  local dir="$1" out="$2" sh loc rc first="" i
+  local pids=() names=()
+  # The combinations only read the repo, so they run at the same time, each with its own output file and, for
+  # cleanup, its own process group. perl makes the group, because `set -m` now and then fails to on macOS.
   for sh in "${SHELLS[@]}"; do
     for loc in "${LOCALES[@]}"; do
-      rc=0
-      LC_ALL="$loc" "$sh" "${CHECK_SCRIPT:-$CHECK}" ${dir:+"$dir"} >"$out.next" 2>&1 || rc=$?
-      if [ -z "$first" ]; then
-        first="$rc"; cp "$out.next" "$out"
-      elif [ "$rc" != "$first" ]; then
-        FAIL=$((FAIL + 1)); echo "FAIL - ${dir:-the real tree}: exit $rc under $sh with LC_ALL=$loc, but $first under the first combination"
-      fi
+      LC_ALL="$loc" perl -e 'setpgrp(0, 0); exec { $ARGV[0] } @ARGV or die "exec: $!"' \
+        "$sh" "${CHECK_SCRIPT:-$CHECK}" ${dir:+"$dir"} >"$out.${#pids[@]}" 2>&1 &
+      pids+=("$!")
+      names+=("$sh with LC_ALL=$loc")
     done
+  done
+  for ((i = 0; i < ${#pids[@]}; i++)); do
+    rc=0
+    wait "${pids[i]}" || rc=$?
+    if [ -z "$first" ]; then
+      first="$rc"; cp "$out.$i" "$out"
+    elif [ "$rc" != "$first" ]; then
+      FAIL=$((FAIL + 1)); echo "FAIL - ${dir:-the real tree}: exit $rc under ${names[i]}, but $first under the first combination"
+    fi
   done
   return "$first"
 }
+
+# Each combination in turn disagrees with the first: it must be named, and the output kept is the first one's.
+# shellcheck disable=SC2016  # the fake expands these, not this script
+echo 'me="$BASH_VERSION $LC_ALL"; echo "$me"; [ "$me" != "$DISAGREES" ]' >"$TMP/disagree.sh"
+first_one=""
+for sh in "${SHELLS[@]}"; do
+  for loc in "${LOCALES[@]}"; do
+    # shellcheck disable=SC2016
+    this_one="$("$sh" -c 'echo "$BASH_VERSION"') $loc"
+    if [ -z "$first_one" ]; then first_one="$this_one"; continue; fi
+    report="$(export DISAGREES="$this_one"; CHECK_SCRIPT="$TMP/disagree.sh"; run_check "" "$TMP/out.disagree")" || true
+    if [ "$report" = "FAIL - the real tree: exit 1 under $sh with LC_ALL=$loc, but 0 under the first combination" ] \
+      && [ "$(cat "$TMP/out.disagree")" = "$first_one" ]; then
+      PASS=$((PASS + 1)); echo "ok   - a disagreement under bash $this_one is reported"
+    else
+      FAIL=$((FAIL + 1)); echo "FAIL - a disagreement under bash $this_one: report '$report', output '$(cat "$TMP/out.disagree")'"
+    fi
+  done
+done
+
+# Ctrl-C stops checks that are still running. This script runs itself with a check that does not end, in a process
+# group of its own, as a terminal would. perl restores an INT that the caller ignored.
+if [ -z "${CHECK_SCRIPT:-}" ]; then
+  combinations=$((${#SHELLS[@]} * ${#LOCALES[@]}))
+  # start_stuck NAME: the check is NAME.sh. Returns once every combination has left a started.PID file.
+  start_stuck() {
+    mkdir "$TMP/$1" "$TMP/$1-tmp"
+    set -m
+    STUCK="$TMP/$1" CHECK_SCRIPT="$TMP/$1.sh" TMPDIR="$TMP/$1-tmp" \
+      perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die' "$BASH" "$HERE/test-check-banned.sh" >/dev/null 2>&1 &
+    stuck=$!
+    set +m
+    await_files "$TMP/$1/started.*"
+  }
+  await_files() { # GLOB: until every combination has made its file, or the script has ended
+    until [ "$(compgen -G "$1" | wc -l)" -eq "$combinations" ] || ! kill -0 "$stuck" 2>/dev/null; do sleep 0.1; done
+  }
+  interrupt() { kill -INT -- "-$stuck" 2>/dev/null || true; }
+
+  # The check waits for a command that ignores TERM and, if nothing stops it, leaves a file.
+  cat >"$TMP/stuck.sh" <<'EOF'
+perl -e '$SIG{TERM} = "IGNORE"; open(F, ">", "$ENV{STUCK}/started.$$"); sleep 60; open(F, ">", "$ENV{STUCK}/ran-on")'
+exit 0
+EOF
+  start_stuck stuck
+  interrupt
+  rc=0
+  wait "$stuck" || rc=$?
+  left="$(ls "$TMP/stuck-tmp")"
+  for file in "$TMP/stuck"/started.*; do
+    while kill -0 "${file##*.}" 2>/dev/null; do sleep 0.1; done
+  done
+  # 130, or 129 from bash 3.2 when the signal ends its `wait`.
+  if [ "$rc" -gt 128 ] && [ ! -e "$TMP/stuck/ran-on" ] && [ -z "$left" ]; then
+    PASS=$((PASS + 1)); echo "ok   - Ctrl-C stops the checks that are running"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL - Ctrl-C did not stop the running checks (exit $rc, left '$left')"
+  fi
+
+  # The check takes its time to stop, and a second Ctrl-C comes meanwhile. If nothing stops it, it ends once the
+  # folder is gone or after 600 pauses, a few minutes at most.
+  cat >"$TMP/slow.sh" <<'EOF'
+tries=0
+pause() { [ -d "$STUCK" ] && [ $((tries += 1)) -le 600 ] || exit 1; sleep 0.1; }
+trap ': >"$STUCK/stopping.$$"; until [ -e "$STUCK/go" ]; do pause; done; exit 1' TERM
+: >"$STUCK/started.$$"
+while :; do pause; done
+EOF
+  start_stuck slow
+  interrupt
+  await_files "$TMP/slow/stopping.*"
+  interrupt
+  : >"$TMP/slow/go"
+  wait "$stuck" || true
+  stopping="$({ compgen -G "$TMP/slow/stopping.*" || true; } | wc -l)"
+  left="$(ls "$TMP/slow-tmp")"
+  if [ "$stopping" -eq "$combinations" ] && [ -z "$left" ]; then
+    PASS=$((PASS + 1)); echo "ok   - a second Ctrl-C does not cut the cleanup short"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL - a second Ctrl-C cut the cleanup short ($stopping checks told to stop, left '$left')"
+  fi
+else
+  # Only one check: if the run that started this one is killed, nothing interrupts this one, and it must end soon.
+  run_check "" "$TMP/out.fake" || true
+  exit 1
+fi
 
 # The signal check (d) needs the one file that may signal, and every pinned file with its pinned lines:
 # a missing file or line is a stale pin. Each baseline repo holds them, as the real tree does.
