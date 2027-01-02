@@ -126,7 +126,8 @@ printf '#!/bin/sh\necho useless\n' >"$dir/ext-diff"
 printf '#!/bin/sh\ntr a-z A-Z <"$1"\n' >"$dir/upper"
 chmod +x "$dir/ext-diff" "$dir/upper"
 mkdir -p "$dir/proj/.git/info"
-for setting in "diff.external $dir/ext-diff" "diff.up.textconv $dir/upper"; do
+for setting in "diff.external $dir/ext-diff" "diff.up.textconv $dir/upper" "color.ui always" "color.diff always" \
+  "diff.noprefix true" "diff.srcPrefix x/y/" "diff.dstPrefix x/y/" "diff.context 0"; do
   key="${setting%% *}"
   git -C "$dir/proj" config "$key" "${setting#* }"
   echo 'a.txt diff=up' >"$dir/proj/.git/info/attributes"
@@ -135,10 +136,12 @@ for setting in "diff.external $dir/ext-diff" "diff.up.textconv $dir/upper"; do
   git -C "$wts/$key" add a.txt
   wt role "$key" copy
   check "with $key set, a role still gets the staged change" grep -qx changed "$wts/$key-copy/a.txt"
-  git -C "$dir/proj" worktree remove --force "$wts/$key-copy"
   wt clean "$key" --save-dirty --apply
-  check "with $key set, the patch still holds the local change" \
-    grep -q '^+changed' "$(find "$wts/_removed-patches" -name "$key-*.patch" | head -n 1)"
+  patch="$(find "$wts/_removed-patches" -name "$key-*.patch" | head -n 1)"
+  check "with $key set, the patch still holds the local change" grep -q '^+changed' "$patch"
+  # The copy has the change, so a patch that can be taken back out of it can be applied.
+  check "with $key set, the patch can be applied" git -C "$wts/$key-copy" apply --check -R "$patch"
+  git -C "$dir/proj" worktree remove --force "$wts/$key-copy"
   git -C "$dir/proj" config --unset "$key"
   rm "$dir/proj/.git/info/attributes"
 done
@@ -514,6 +517,9 @@ if [ "$dir/PROJ" -ef "$dir/proj" ]; then
   out="$(cd "$target" && "$SCRIPT" list 2>&1)" || code=$?
   check "a list from that worktree has its row" row_has act feat/act
   check "a list from that worktree has no row for the main checkout" bash -c '! grep -i "^$2 " <<<"$1" >/dev/null' _ "$out" "$dir/proj"
+  code=0
+  out="$(cd "$target" && "$SCRIPT" clean "$dir/proj" 2>&1)" || code=$?
+  check "a clean from that worktree refuses the main checkout" has "Never cleaned: $dir/proj"
   printf '%s\n' "$gitfile" >"$target/.git"
 fi
 

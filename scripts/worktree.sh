@@ -110,13 +110,19 @@ cmd_new() {
   echo "Created $root/$1 on $2 at $(git -C "$root/$1" rev-parse --short HEAD)"
 }
 
+# patch_diff WORKTREE ARG: a diff that plain `git apply` takes, whatever diff program, text filter, colour, prefix or
+# context the user has configured.
+patch_diff() {
+  git -C "$1" diff --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ -U3 "$2"
+}
+
 cmd_role() {
   [ $# -eq 2 ] || die "Usage: scripts/worktree.sh role NAME ROLE"
   local src="$root/$1" dst="$root/$1-$2"
   [ -d "$src" ] || die "No worktree $src"
   git -C "$main" worktree add --detach "$dst" "$(git -C "$src" rev-parse HEAD)"
   if ! git -C "$src" diff --cached --quiet; then
-    git -C "$src" diff --cached --binary --no-ext-diff --no-textconv | git -C "$dst" apply --index
+    patch_diff "$src" --cached | git -C "$dst" apply --index
     echo "Carried the staged diff of $1"
   fi
   echo "Created $dst (detached). Remove it when the $2 role is done: scripts/worktree.sh clean $1-$2 --apply"
@@ -184,7 +190,7 @@ cmd_list() {
 clean_one() {
   local path="$1" save="$2" apply="$3" dry_cwds="$4" phys rec stamp wip active_rc untracked tracked_dirty
   phys="$(canonical_path "$path")" || die "Could not resolve path: $path"
-  [ "$phys" != "$main" ] && [ "$(basename "$phys")" != install-main ] && [ "$(basename "$path")" != install-main ] || die "Never cleaned: $path"
+  ! [ "$phys" -ef "$main" ] && [ "$(basename "$phys")" != install-main ] && [ "$(basename "$path")" != install-main ] || die "Never cleaned: $path"
   rec="$(git -C "$main" worktree list --porcelain | TARGET_WT="worktree $phys" awk 'BEGIN { p = ENVIRON["TARGET_WT"] } $0==p{f=1} f&&/^$/{exit} f')"
   if [ -z "$rec" ] && [ "$phys" != "$path" ]; then
     rec="$(git -C "$main" worktree list --porcelain | TARGET_WT="worktree $path" awk 'BEGIN { p = ENVIRON["TARGET_WT"] } $0==p{f=1} f&&/^$/{exit} f')"
@@ -216,8 +222,7 @@ $(printf '%s\n' "$untracked" | head -n 20)"
     stamp="$(basename "$phys")-$(date +%Y%m%d-%H%M%S)"
     if [ "$apply" = 1 ]; then
       mkdir -p "$patches" || die "Could not create $patches"
-      # A configured diff program or text filter would write something that cannot be applied.
-      git -C "$phys" diff --binary --no-ext-diff --no-textconv HEAD >"$patches/$stamp.patch" || die "Could not save the patch for $path"
+      patch_diff "$phys" HEAD >"$patches/$stamp.patch" || die "Could not save the patch for $path"
       [ -s "$patches/$stamp.patch" ] || die "The patch for $path is empty; not removing it"
       git -C "$phys" rev-parse HEAD >"$patches/$stamp.base" || die "Could not save the base for $path"
       echo "Saved $patches/$stamp.patch (base in .base)"
