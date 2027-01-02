@@ -1225,41 +1225,48 @@ test("answerStore: the first answer wins, and a read answer outlasts storage", (
   assert.equal(second.get(PID, "A"), "allow");
 });
 
-test("answerStore: forget drops only that pairing's answers", () => {
-  const other = "0000000000000000";
-  const exp = NOW / 1000 + 60;
-  for (const storage of [fakeStorage(), undefined]) {
-    const answers = answerStore(() => storage, () => NOW);
-    storage?.setItem("unrelated", PID);
-    answers.set(PID, "A", "allow", exp);
-    answers.set(PID, "B", "deny", exp);
-    answers.set(other, "A", "deny", exp);
-    answers.forget(PID);
-    assert.deepEqual([answers.get(PID, "A"), answers.get(PID, "B"), answers.get(other, "A")], [null, null, "deny"]);
-    if (storage) assert.deepEqual([...storage.entries.keys()], ["unrelated", `bellhop-answer:${other}:A`]);
-  }
+test("answerStore: creating a store drops old stored answers and keeps the rest", () => {
+  const day = 86_400;
+  const at = NOW / 1000;
+  const entry = (exp) => JSON.stringify({ d: "allow", exp });
+  const storage = fakeStorage(new Map([
+    [`bellhop-answer:${PID}:old`, entry(at - day - 1)],
+    ["bellhop-answer:0000000000000000:old", entry(at - day - 1)],
+    [`bellhop-answer:${PID}:kept`, entry(at - day)],
+    ["unrelated", entry(0)],
+  ]));
+  answerStore(() => storage, () => NOW);
+  assert.deepEqual([...storage.entries.keys()], [`bellhop-answer:${PID}:kept`, "unrelated"]);
 });
 
-test("answerStore: forget drops stored answers that this page never read", () => {
-  const storage = fakeStorage();
-  const other = "0000000000000000";
-  const exp = NOW / 1000 + 60;
-  const earlier = answerStore(() => storage, () => NOW);
-  earlier.set(PID, "A", "allow", exp);
-  earlier.set(PID, "B", "deny", exp);
-  earlier.set(other, "A", "deny", exp);
-  answerStore(() => storage, () => NOW).forget(PID);
-  assert.deepEqual([...storage.entries.keys()], [`bellhop-answer:${other}:A`]);
+test("answerStore: storage that throws while a store is created does not stop it", () => {
+  const refuse = () => { throw new Error("denied"); };
+  const old = () => fakeStorage(new Map([[`bellhop-answer:${PID}:old`, JSON.stringify({ d: "allow", exp: 0 })]]));
+  const stores = {
+    "reaching for storage throws": refuse,
+    "no storage": () => undefined,
+    "length throws": () => Object.defineProperty(old(), "length", { get: refuse }),
+    "key throws": () => ({ ...old(), key: refuse }),
+    "getItem throws": () => ({ ...old(), getItem: refuse }),
+    "removeItem throws": () => ({ ...old(), removeItem: refuse }),
+  };
+  for (const [name, storage] of Object.entries(stores)) {
+    let answers;
+    assert.doesNotThrow(() => { answers = answerStore(storage, () => NOW); }, name);
+    answers.set(PID, "A", "deny", NOW / 1000 + 60);
+    assert.equal(answers.get(PID, "A"), "deny", name);
+  }
 });
 
 test("answerStore: recording drops old stored answers that this page never read", () => {
   const day = 86_400;
   const at = NOW / 1000;
   const storage = fakeStorage();
-  const earlier = answerStore(() => storage, () => NOW - 2 * day * 1000);
-  earlier.set(PID, "old", "allow", at - day - 1);
-  earlier.set(PID, "kept", "deny", at - day);
-  answerStore(() => storage, () => NOW).set(PID, "new", "allow", at + 60);
+  const answers = answerStore(() => storage, () => NOW);
+  // Written once this store exists, as by another tab.
+  storage.setItem(`bellhop-answer:${PID}:old`, JSON.stringify({ d: "allow", exp: at - day - 1 }));
+  storage.setItem(`bellhop-answer:${PID}:kept`, JSON.stringify({ d: "deny", exp: at - day }));
+  answers.set(PID, "new", "allow", at + 60);
   assert.deepEqual([...storage.entries.keys()], [`bellhop-answer:${PID}:kept`, `bellhop-answer:${PID}:new`]);
 });
 
@@ -1270,14 +1277,14 @@ function shrunkStorage() {
   return storage;
 }
 
-test("answerStore: a key storage cannot name does not stop recording, pruning or forgetting", () => {
+test("answerStore: a key storage cannot name does not stop pruning or recording", () => {
   const storage = shrunkStorage();
+  storage.setItem(`bellhop-answer:${PID}:stale`, JSON.stringify({ d: "allow", exp: NOW / 1000 - 86_401 }));
   const answers = answerStore(() => storage, () => NOW);
+  assert.equal(storage.entries.size, 0);
   answers.set(PID, "old", "allow", NOW / 1000 - 86_401);
   answers.set(PID, "A", "deny", NOW / 1000 + 60);
   assert.deepEqual([...storage.entries.keys()], [`bellhop-answer:${PID}:A`]);
-  answers.forget(PID);
-  assert.equal(storage.entries.size, 0);
 });
 
 test("request screen: a key storage cannot name does not stop the send", async () => {
@@ -1592,7 +1599,6 @@ async function standInPage(t, { hash = "", hold = false, second = false, storage
     holdStore: false,
     storage,
     forgotten: [],
-    refuseDelete: false,
     reads: [],
     stores: [],
     posts: [],
@@ -1637,13 +1643,6 @@ async function standInPage(t, { hash = "", hold = false, second = false, storage
               return { result: [pairing, other].filter((p) => p && !page.forgotten.includes(p.pid)) };
             },
             delete(pid) {
-              if (page.refuseDelete) {
-                queueMicrotask(() => {
-                  tx.error = new Error("delete refused");
-                  tx.onerror();
-                });
-                return {};
-              }
               page.forgotten.push(pid);
               queueMicrotask(() => tx.oncomplete());
               return {};
@@ -1889,12 +1888,25 @@ test("page: a second Mac's request is answered as that Mac, from its row or its 
   assert.equal($("req-result").textContent, "Applied on your Mac");
 });
 
-test("page: a failed answer is the only one offered, also after a reload, until its Mac is forgotten", async (t) => {
+test("page: an answer is recorded under the Mac whose request it answers", async (t) => {
+  const storage = fakeStorage();
+  const page = await standInPage(t, { storage, second: true });
+  assert.notEqual(page.other.pid, PID);
+  await page.open(2);
+  assert.deepEqual(page.request(), [false, "E", true, false]);
+  page.$("deny").onclick();
+  await page.idle();
+  assert.deepEqual([...storage.entries.keys()], [`bellhop-answer:${page.other.pid}:E`]);
+});
+
+test("page: a failed answer is the only one offered, also after a reload and after its Mac is forgotten", async (t) => {
   const storage = fakeStorage();
   const key = `bellhop-answer:${PID}:A`;
   const elsewhere = "bellhop-answer:0000000000000000:A";
   storage.setItem(elsewhere, JSON.stringify({ d: "deny", exp: Math.floor(Date.now() / 1000) + 600 }));
   const short = (page) => Object.assign(page.$("req-show"), { clientHeight: 100, scrollHeight: 100 });
+  // Another tab's store, made before anything is answered, so it has read no record.
+  const there = requestPage({ storage });
 
   await t.test("the first load", async (t) => {
     const page = await standInPage(t, { storage });
@@ -1941,20 +1953,14 @@ test("page: a failed answer is the only one offered, also after a reload, until 
     $("forget-list").children[0].onclick();
     await page.idle();
     assert.deepEqual(page.forgotten, [PID]);
-    assert.deepEqual([...storage.entries.keys()], [elsewhere]);
+    assert.deepEqual([...storage.entries.keys()], [elsewhere, key]);
   });
-});
 
-test("page: a Mac that could not be forgotten keeps its recorded answer", async (t) => {
-  const storage = fakeStorage();
-  const key = `bellhop-answer:${PID}:A`;
-  storage.setItem(key, JSON.stringify({ d: "allow", exp: Math.floor(Date.now() / 1000) + 600 }));
-  const page = await standInPage(t, { storage });
-  page.refuseDelete = true;
-  await assert.rejects(page.$("forget-list").children[0].onclick(), /delete refused/);
-  assert.deepEqual([...storage.entries.keys()], [key]);
-  await page.open(0);
-  assert.equal(page.$("req-result").textContent, youTapped("Approve"));
+  there.open("A");
+  await there.ready();
+  assert.equal(there.$("req-result").textContent, youTapped("Approve"));
+  there.tap("deny");
+  assert.equal(there.sends.length, 0);
 });
 
 test("page: with storage that refuses, the page still holds the answer across its own screens", async (t) => {

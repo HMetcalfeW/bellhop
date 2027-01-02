@@ -571,7 +571,8 @@ const ANSWER_KEEP_S = 86_400;
 // The answer this phone has started to send for each request. A failed publish may still have reached
 // the Mac, and its acknowledgement names the request, not the answer, so only that answer may be sent
 // again. localStorage, because it is synchronous and every tab reads it; the copy in memory holds the
-// rule in this page when storage throws or is missing. Never the request's text or a key.
+// rule in this page when storage throws or is missing. Never the request's text or a key. Forgetting a
+// Mac keeps its answers: another open tab may still hold the pairing.
 export function answerStore(storage = () => globalThis.localStorage, now = Date.now) {
   const memory = new Map();
   // Reaching for storage can itself throw.
@@ -592,6 +593,11 @@ export function answerStore(storage = () => globalThis.localStorage, now = Date.
     memory.delete(key);
     stored((s) => s.removeItem(key));
   };
+  const prune = () => {
+    for (const key of keys()) {
+      if (now() / 1000 - read(key)?.exp > ANSWER_KEEP_S) drop(key);
+    }
+  };
   const get = (pid, rid) => {
     const key = keyOf(pid, rid);
     const entry = read(key);
@@ -600,23 +606,17 @@ export function answerStore(storage = () => globalThis.localStorage, now = Date.
     memory.set(key, entry);
     return entry.d;
   };
+  prune();
   return {
     get,
     set(pid, rid, d, exp) {
-      for (const key of keys()) {
-        if (now() / 1000 - read(key)?.exp > ANSWER_KEEP_S) drop(key);
-      }
+      prune();
       // The first answer wins: it is the one that may already be on the Mac.
       const had = get(pid, rid);
       if (had && had !== d) return;
       const key = keyOf(pid, rid);
       memory.set(key, { d, exp });
       stored((s) => s.setItem(key, JSON.stringify({ d, exp })));
-    },
-    forget(pid) {
-      for (const key of keys()) {
-        if (key.startsWith(keyOf(pid, ""))) drop(key);
-      }
     },
   };
 }
@@ -1036,7 +1036,6 @@ function boot() {
   async function confirmForget(p) {
     if (!confirm("Forget this Mac? This phone will no longer be able to approve its requests.")) return;
     await forgetPairing(p.pid);
-    answers.forget(p.pid);
     start();
   }
 

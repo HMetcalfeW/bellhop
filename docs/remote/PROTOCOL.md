@@ -409,9 +409,10 @@ stream only while pairing.
   that request, after a failed send, no confirmation, reopening or a reload: a failed publish may still
   have reached the Mac, and an acknowledgement names the request, not the answer. To change the answer,
   the person uses the Mac. Before it sends, the page writes to `localStorage` the `pid`, the `rid`, the
-  answer and `exp`, and never the request's text or any key. Recording an answer drops entries more
-  than a day past their `exp`, and forgetting a pairing drops that pairing's entries. Where storage is
-  missing or refuses, the rule holds only until the page is closed or reloaded.
+  answer and `exp`, and never the request's text or any key. Loading the page and recording an answer
+  drop entries more than a day past their `exp`. Forgetting a pairing keeps its entries, because
+  another open tab may still hold the pairing. Where storage is missing or refuses, the rule holds
+  only until the page is closed or reloaded.
 - A request is hidden from the list when it has expired by the page's clock or has a verified
   acknowledgement.
 
