@@ -61,8 +61,9 @@ aside), renders, `README.md` or docs, that job runs its release build and no sta
 gate cutover, local builds and tests are optional for the gate. UI changes require a local
 snapshot render and visual review. See [Pull requests](#pull-requests) for the required checks.
 
-On a pull request, **Swift tests** starts from the compiled output that `main` saved. If one fails only on
-that reused output, a maintainer deletes `main`'s `swift-build-` cache entries, found with
+On a pull request from a branch of this repository, **Swift tests** starts from the compiled output that
+`main` saved; one from a fork builds from nothing. If a test fails only on that reused output, a maintainer
+deletes `main`'s `swift-build-` cache entries, found with
 `gh cache list --repo HMetcalfeW/bellhop --ref refs/heads/main --key swift-build- --sort created_at`, each
 with `gh cache delete <id> --repo HMetcalfeW/bellhop` (deleting only the newest falls back to the one before
 it), and re-runs the job, which then builds from nothing. Raising `v1` in the key in

@@ -1465,10 +1465,12 @@ for event in pull_request push schedule workflow_dispatch; do
       want=0
       [ "$event" = pull_request ] && [ "$group" = unit ] && want="$runs"
       for expr in "$lookup_if" "$check_if" "$restore_if" "$reuse_if"; do
-        got="$(gha_if "$expr" "$cancelled" "$failed" "github.event_name=$event" "matrix.group=$group" steps.check-build.outputs.name=k 2>&1)" || got=error
+        got="$(gha_if "$expr" "$cancelled" "$failed" "github.event_name=$event" "matrix.group=$group" steps.check-build.outputs.name=k \
+          github.repository=o/r github.event.pull_request.head.repo.full_name=o/r 2>&1)" || got=error
         [ "$got" = "$want" ] || restore_wrong="$restore_wrong $event/$group/$cancelled$failed=$got"
       done
-      got="$(gha_if "$restore_if" "$cancelled" "$failed" "github.event_name=$event" "matrix.group=$group" steps.check-build.outputs.name= 2>&1)" || got=error
+      got="$(gha_if "$restore_if" "$cancelled" "$failed" "github.event_name=$event" "matrix.group=$group" steps.check-build.outputs.name= \
+        github.repository=o/r github.event.pull_request.head.repo.full_name=o/r 2>&1)" || got=error
       [ "$got" = 0 ] || restore_wrong="$restore_wrong $event/$group/$cancelled$failed/no-name=$got"
     done
     for ref in refs/heads/main refs/heads/other refs/pull/7/merge; do
@@ -1494,14 +1496,28 @@ if [ -z "$restore_wrong" ]; then ok "only the Swift tests of a pull request look
 if [ -z "$record_wrong" ]; then ok "times are recorded only after passing Swift tests of a push or nightly run on main"; else bad "record condition is wrong for:$record_wrong"; fi
 if [ -z "$save_wrong" ]; then ok "output is saved only where its times were recorded, so a pull request never saves"; else bad "save condition is wrong for:$save_wrong"; fi
 
+# head repository|runs|description. The head repository of a pull request is empty once it is deleted.
+while IFS='|' read -r head want desc; do
+  got=""
+  for expr in "$lookup_if" "$check_if" "$restore_if"; do
+    got="$got$(gha_if "$expr" 0 0 github.event_name=pull_request matrix.group=unit steps.check-build.outputs.name=k \
+      github.repository=o/r "github.event.pull_request.head.repo.full_name=$head" 2>&1)" || got="$got error"
+  done
+  if [ "$got" = "$want$want$want" ]; then ok "lookup, check and restore: $desc"; else bad "lookup, check and restore: $desc (wanted $want for each, got: $got)"; fi
+done <<'TABLE'
+o/r|1|a pull request from this repository runs them
+fork/r|0|a fork's pull request runs none of them
+|0|a pull request whose head repository is gone runs none of them
+TABLE
+
 # A restore can write anywhere, so on a pull request each actions/cache step of the parts job is skipped, only looks,
-# or follows the check and takes its key from it.
+# or follows the check and takes its key from it. From any other head repository it is skipped or only looks.
 cat > "$TMP/cache-steps.py" <<'PY'
 import re
 import subprocess
 import sys
 
-gha_if, job = sys.argv[1], sys.stdin.read()
+gha_if, head, job = sys.argv[1], sys.argv[2], sys.stdin.read()
 
 
 def field(step, name):
@@ -1514,6 +1530,7 @@ def runs(condition, group, name):
         return True
     condition = re.sub(r"^\$\{\{ (.*) \}\}$", r"\1", condition)
     pairs = ["github.event_name=pull_request", "matrix.group=" + group,
+             "github.repository=o/r", "github.event.pull_request.head.repo.full_name=" + head,
              "steps.check-build.outputs.name=" + name, "steps.record-build.outputs.ready="]
     answer = subprocess.run([sys.executable, "-I", gha_if, condition, "0", "0", *pairs], check=True, capture_output=True)
     return answer.stdout.strip() == b"1"
@@ -1528,14 +1545,17 @@ for step in re.split(r"(?m)^(?=      - )", job)[1:]:
     for group in ("unit", "scripts"):
         if not runs(field(step, "if"), group, "k") or field(step, "lookup-only") == "true":
             continue
-        if not (checked and field(step, "key") == "${{ steps.check-build.outputs.name }}"
+        if not (head == "o/r" and checked and field(step, "key") == "${{ steps.check-build.outputs.name }}"
                 and field(step, "restore-keys") is None and not runs(field(step, "if"), group, "")):
             wrong.append(field(step, "name") or field(step, "uses"))
 if wrong or not seen:
     sys.exit("unchecked cache steps: " + ", ".join(wrong))
 PY
-cache_steps_guarded() { python3 -I "$TMP/cache-steps.py" "$TMP/gha-if.py" <<<"$1"; }
+# cache_steps_guarded JOB [HEAD]: HEAD is the pull request's head repository, this one (o/r) unless given.
+cache_steps_guarded() { python3 -I "$TMP/cache-steps.py" "$TMP/gha-if.py" "${2-o/r}" <<<"$1"; }
 check "on a pull request no cache step of the parts job unpacks anything unchecked" cache_steps_guarded "$parts_job"
+check "on a fork's pull request no cache step of the parts job restores anything" cache_steps_guarded "$parts_job" fork/r
+check "nor on one whose head repository is gone" cache_steps_guarded "$parts_job" ''
 # in_step NAME SED: the parts job with SED applied to the lines of that one step.
 in_step() {
   awk -v want="      - name: $1" '$0 == want { f = 1; print; next } f && /^      - / { f = 0 } { print (f ? "@" : "") $0 }' \
@@ -1555,6 +1575,9 @@ check_not "a restore that runs with no checked name is caught" cache_steps_guard
   "$(in_step "Restore compiled output" "s/ && steps.check-build.outputs.name != ''//")"
 check_not "a restore with no check ahead of it is caught" cache_steps_guarded \
   "$(in_step "Check who saved compiled output" '/^        id: check-build$/d')"
+any_head="$(in_step "Restore compiled output" 's/ && github\.event\.pull_request\.head\.repo\.full_name == github\.repository//')"
+check_not "a restore that a fork's pull request would reach is caught" cache_steps_guarded "$any_head" fork/r
+check_not "and so is one reached with the head repository gone" cache_steps_guarded "$any_head" ''
 check_not "a further cache step is caught" cache_steps_guarded \
   "$parts_job"$'\n''      - uses: actions/cache@0000000000000000000000000000000000000000'
 

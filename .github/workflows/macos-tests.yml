@@ -139,10 +139,11 @@ jobs:
       - name: Look up compiled output
         # An archive can write outside the path it is restored to, so who saved an entry is checked before any of it
         # is downloaded. Only pull requests restore and only main's runs save, so main always builds from nothing and
-        # stays the check on reused output. The commit ends the key, so restore-keys takes the newest output saved
-        # with this toolchain and these pins.
+        # stays the check on reused output. A fork's pull request builds from nothing: restoring is left to this
+        # repository's own branches, which only someone with write access can push. The commit ends the key, so
+        # restore-keys takes the newest output saved with this toolchain and these pins.
         id: lookup-build
-        if: github.event_name == 'pull_request' && matrix.group == 'unit'
+        if: github.event_name == 'pull_request' && matrix.group == 'unit' && github.event.pull_request.head.repo.full_name == github.repository
         continue-on-error: true
         timeout-minutes: 2
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -156,13 +157,13 @@ jobs:
         # holds it and neither of those has an entry it would match. Asking ref by ref leaves other pull requests'
         # entries out of the answers.
         id: check-build
-        if: github.event_name == 'pull_request' && matrix.group == 'unit'
+        if: github.event_name == 'pull_request' && matrix.group == 'unit' && github.event.pull_request.head.repo.full_name == github.repository
         continue-on-error: true
         timeout-minutes: 2
         shell: bash
         env:
           FOUND_KEY: ${{ steps.lookup-build.outputs.cache-matched-key }}
-          # Only to list the caches, which the job's `contents: read` allows.
+          # Only to list the caches. The job's `contents: read` is enough for that because the repository is public.
           GH_TOKEN: ${{ github.token }}
         run: |
           if [ -z "$FOUND_KEY" ]; then
@@ -201,7 +202,7 @@ jobs:
       - name: Restore compiled output
         # No restore-keys: the name that was checked, or nothing.
         id: restore-build
-        if: github.event_name == 'pull_request' && matrix.group == 'unit' && steps.check-build.outputs.name != ''
+        if: github.event_name == 'pull_request' && matrix.group == 'unit' && github.event.pull_request.head.repo.full_name == github.repository && steps.check-build.outputs.name != ''
         continue-on-error: true
         timeout-minutes: 5
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
