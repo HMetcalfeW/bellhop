@@ -916,20 +916,22 @@ forget fake grandchild
 
 # An error output that takes a redirect and fails every write: bash 3.2 keeps what it could not write, and a
 # message that reached a list of pids named processes. The limit is 3 and the command prints 4099999, so a word of
-# the guard's messages or of its report shows up as a target. The recorder stops sending at the first word that
-# is no pid a test process can have (macOS restarts its pids at 100).
+# the guard's messages or of its report shows up as a target. The recorder sends only to words a test process can
+# have as its pid (macOS restarts its pids at 100) and notes any other.
 cat > "$dir/record-kill.bash" <<'STUB'
 kill() {
-  if [ "${1:-}" != -0 ]; then
-    local word
-    printf '%s\n' "$*" >>"$FAKE_DIR/signals"
-    for word in "${@:2}"; do
-      [ "$word" != -- ] || continue
-      case "${word#-}" in ''|*[!0-9]*) : >"$FAKE_DIR/broad" ;; *) [ "${word#-}" -ge 100 ] || : >"$FAKE_DIR/broad" ;; esac
-    done
-    [ ! -e "$FAKE_DIR/broad" ] || return 0
-  fi
-  builtin kill "$@"
+  if [ "${1:-}" = -0 ]; then builtin kill "$@"; return; fi
+  local sig=-TERM word
+  local -a pids=()
+  case "${1:-}" in -*) sig="$1"; shift ;; esac
+  printf '%s\n' "$sig $*" >>"$FAKE_DIR/signals"
+  for word in "$@"; do
+    [ "$word" != -- ] || continue
+    case "${word#-}" in ''|*[!0-9]*) : >"$FAKE_DIR/broad"; continue ;; esac
+    [ "${word#-}" -ge 100 ] || { : >"$FAKE_DIR/broad"; continue; }
+    pids+=("$word")
+  done
+  [ "${#pids[@]}" -eq 0 ] || builtin kill "$sig" -- "${pids[@]}"
 }
 STUB
 # Ends by itself, so a guard whose signals are no longer sent fails these checks instead of hanging on them.
@@ -1121,6 +1123,16 @@ check "the test process is gone after a sampled hang" gone helper
 check "a sampled hang prints no skip line" err_lacks "sample skipped"
 check "the sample's temporary file is removed" no_sample_files
 check "the sample leaves no copy of its report outside the run" no_strays
+
+# The sample's own messages carry a pid and seconds, and they are written before the command is stopped.
+reset_sample
+rm -f "$dir/signals" "$dir/broad"
+code=0
+PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" BASH_ENV="$dir/record-kill.bash" BELLHOP_TEST_HANG_SECONDS=3 \
+  FAKE_DIR="$dir" /bin/bash "$GUARD" --after "Test run started" -- "$fakes/test-driver" >"$dir/out" 2</dev/null </dev/null || code=$?
+check "a sampled hang with an unwritable error output exits 124" code_is 124
+check "a sampled hang with an unwritable error output is sampled" sample_args_are 5
+check "no word of the sample's messages is signalled" test ! -e "$dir/broad"
 
 reset_sample
 PATH="$fakes/darwin:$PATH" BELLHOP_HANG_SAMPLE="$fakes/sample" BELLHOP_HANG_SAMPLE_SECONDS=3 run 2 --after "Test run started" -- "$fakes/test-driver"

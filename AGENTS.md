@@ -86,7 +86,8 @@ swift build -c release                # must finish with zero warnings (CI fails
 - **Code that signals processes only runs where the signal cannot leave.** Every `scripts/test-*.sh`
   sources `scripts/signal-box.bash` first, which runs it where the macOS kernel refuses a signal to any
   process outside the run. `test-hook.sh` and `test-worktree.sh` start sandboxes of their own and are the
-  two exceptions. Anything else that runs a signalling script while changing it, an experiment, a fuzzer
+  two exceptions. So is `test-task-hook.py`, which is not a shell script and signals only the child it
+  forked. Anything else that runs a signalling script while changing it, an experiment, a fuzzer
   or a copy included, runs under the same rules. A script signals only whole numbers above 1, and filters
   a captured list where it signals it: bash 3.2 keeps a write that failed and flushes it into a later
   `$(...)`. (An edited hang guard read the `1` of its own message as launchd and signalled every process

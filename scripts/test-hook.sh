@@ -1396,7 +1396,9 @@ def cancel():
     helper = subprocess.Popen([hook, "codex-usage"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     try:
         assert select.select([ready], [], [], 15)[0], "fake app-server never reached the quota request"
-        child = int(os.read(ready, 32))
+        got = int(os.read(ready, 32))
+        assert got > 1, "the fake app-server sent no pid"  # -1 would signal every process
+        child = got
         helper.terminate()
         stdout, stderr = helper.communicate(timeout=8)
         assert_reaped(child)
