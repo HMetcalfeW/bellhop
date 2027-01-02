@@ -116,7 +116,7 @@ cmd_role() {
   [ -d "$src" ] || die "No worktree $src"
   git -C "$main" worktree add --detach "$dst" "$(git -C "$src" rev-parse HEAD)"
   if ! git -C "$src" diff --cached --quiet; then
-    git -C "$src" diff --cached --binary | git -C "$dst" apply --index
+    git -C "$src" diff --cached --binary --no-ext-diff --no-textconv | git -C "$dst" apply --index
     echo "Carried the staged diff of $1"
   fi
   echo "Created $dst (detached). Remove it when the $2 role is done: scripts/worktree.sh clean $1-$2 --apply"
@@ -139,7 +139,8 @@ cmd_list() {
         failed=1
         continue
       fi
-      [ "$phys" = "$main" ] && continue
+      # The same folder, not the same text, here and below: a path can be spelled in another case.
+      [ "$phys" -ef "$main" ] && continue
       if [ ! -d "$path" ]; then printf '%-60s prunable\n' "$path"; continue; fi
       flags="" sha="" branch="(detached)" ok=1
       active_rc=0
@@ -155,7 +156,6 @@ cmd_list() {
       if [ -f "$phys/.git" ]; then
         own="$(git -C "$phys" rev-parse --path-format=absolute --git-common-dir)" || ok=0
       fi
-      # The same folder, not the same text: a path can be spelled in another case.
       if [ "$own" -ef "$common" ]; then
         changes="$(git -C "$phys" status --porcelain)" || ok=0
         [ -z "$changes" ] || flags=" dirty$flags"
@@ -216,7 +216,8 @@ $(printf '%s\n' "$untracked" | head -n 20)"
     stamp="$(basename "$phys")-$(date +%Y%m%d-%H%M%S)"
     if [ "$apply" = 1 ]; then
       mkdir -p "$patches" || die "Could not create $patches"
-      git -C "$phys" diff --binary HEAD >"$patches/$stamp.patch" || die "Could not save the patch for $path"
+      # A configured diff program or text filter would write something that cannot be applied.
+      git -C "$phys" diff --binary --no-ext-diff --no-textconv HEAD >"$patches/$stamp.patch" || die "Could not save the patch for $path"
       [ -s "$patches/$stamp.patch" ] || die "The patch for $path is empty; not removing it"
       git -C "$phys" rev-parse HEAD >"$patches/$stamp.base" || die "Could not save the base for $path"
       echo "Saved $patches/$stamp.patch (base in .base)"

@@ -121,6 +121,28 @@ patch="$(find "$wts/_removed-patches" -name 'dirty-*.patch' | head -n 1)"
 check "the patch holds the local change" grep -q '^+changed' "$patch"
 check "the base commit is recorded" test -s "${patch%.patch}.base"
 
+# The owner's own diff settings must not decide what a patch holds.
+printf '#!/bin/sh\necho useless\n' >"$dir/ext-diff"
+printf '#!/bin/sh\ntr a-z A-Z <"$1"\n' >"$dir/upper"
+chmod +x "$dir/ext-diff" "$dir/upper"
+mkdir -p "$dir/proj/.git/info"
+for setting in "diff.external $dir/ext-diff" "diff.up.textconv $dir/upper"; do
+  key="${setting%% *}"
+  git -C "$dir/proj" config "$key" "${setting#* }"
+  echo 'a.txt diff=up' >"$dir/proj/.git/info/attributes"
+  wt new "$key" "feat/$key"
+  echo changed >>"$wts/$key/a.txt"
+  git -C "$wts/$key" add a.txt
+  wt role "$key" copy
+  check "with $key set, a role still gets the staged change" grep -qx changed "$wts/$key-copy/a.txt"
+  git -C "$dir/proj" worktree remove --force "$wts/$key-copy"
+  wt clean "$key" --save-dirty --apply
+  check "with $key set, the patch still holds the local change" \
+    grep -q '^+changed' "$(find "$wts/_removed-patches" -name "$key-*.patch" | head -n 1)"
+  git -C "$dir/proj" config --unset "$key"
+  rm "$dir/proj/.git/info/attributes"
+done
+
 wt new untracked feat/untracked
 echo x > "$wts/untracked/new.txt"
 wt clean untracked --apply
@@ -473,11 +495,25 @@ git -C "$dir/proj" worktree prune
 
 GIT_DIR="$dir/proj/.git/worktrees/act" wt_lsof list
 check "a git hook's GIT_DIR does not change the other rows" other_rows_listed
+wt_lsof list
+plain="$out"
+for var in "GIT_INDEX_FILE=$dir/no-index" "GIT_WORK_TREE=$dir/proj"; do
+  export "${var?}"
+  wt_lsof list
+  check "a git hook's ${var%%=*} does not change the list" test "$out" = "$plain"
+  wt clean act-two
+  check "a git hook's ${var%%=*} does not change what clean says" has "Verified $wts/act-two"
+  unset "${var%%=*}"
+done
 if [ "$dir/PROJ" -ef "$dir/proj" ]; then
   gitfile="$(cat "$target/.git")"
   echo "gitdir: $dir/PROJ/.git/worktrees/act" >"$target/.git"
   wt_lsof list
   check "a worktree that spells the checkout in another case keeps its row" row_has act feat/act
+  code=0
+  out="$(cd "$target" && "$SCRIPT" list 2>&1)" || code=$?
+  check "a list from that worktree has its row" row_has act feat/act
+  check "a list from that worktree has no row for the main checkout" bash -c '! grep -i "^$2 " <<<"$1" >/dev/null' _ "$out" "$dir/proj"
   printf '%s\n' "$gitfile" >"$target/.git"
 fi
 
