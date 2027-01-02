@@ -60,8 +60,11 @@ swift build -c release                # must finish with zero warnings (CI fails
   bash (`#!/usr/bin/env bash`, `set -euo pipefail`), as `scripts/` already does.
 - **Process limit.** Many parallel builds and test runs exhaust the per-user process limit
   ("fork failed: resource temporarily unavailable"), and that breaks every session on the Mac. Run
-  at most two `scripts/test.sh` or release builds at once across all sessions. Give builders
-  focused runs; one session runs the full gate. If a shell says "fork failed", wait 30 s and retry.
+  at most two `scripts/test.sh` or release builds at once across all sessions. `scripts/test.sh`
+  (every mode but `portable`) and `scripts/gate.sh` wait for one of those two slots by themselves
+  (`scripts/build-slot.py`), so write no lock or wait loop of your own; a waiting run names who holds
+  them. A direct `swift build` does not queue and still counts. Give builders focused runs; one
+  session runs the full gate. If a shell says "fork failed", wait 30 s and retry.
 - **The first build in a fresh worktree or build path downloads Sparkle's binary** (about 10 MB, from
   GitHub). A session with no network cannot do it, so build in a worktree that has `.build` or hand it on.
 - **Sandboxed sessions** (Codex sets `CODEX_SANDBOX`). Set `BELLHOP_SWIFTPM_FLAGS=--disable-sandbox`;

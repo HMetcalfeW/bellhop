@@ -45,6 +45,10 @@ scripts/gate.sh --post-status         # post `local-gate` after testing the exac
 swift build -c release                # must finish with zero warnings
 ```
 
+`scripts/test.sh` (every mode but `portable`) and `scripts/gate.sh` share two build slots on your Mac, so
+at most two of these runs build at once. A run that finds both taken waits and says who holds them. Set
+`BELLHOP_BUILD_SLOTS=off` to run without waiting.
+
 **Plain `swift test` runs 0 tests here.** With only the Command Line Tools it builds and passes
 while running nothing. Use `scripts/test.sh`, which passes the flags that make Swift Testing work,
 and check that its output reports a non-zero test count. A green run with no count is not a pass.
@@ -60,6 +64,14 @@ nightly run keep them. On a pull request that changes only the app, its Swift te
 aside), renders, `README.md` or docs, that job runs its release build and no stage. A bare `scripts/test.sh` runs both `mac` and `portable`. After the hosted
 gate cutover, local builds and tests are optional for the gate. UI changes require a local
 snapshot render and visual review. See [Pull requests](#pull-requests) for the required checks.
+
+On a pull request from a branch of this repository, **Swift tests** starts from the compiled output that
+`main` saved; one from a fork builds from nothing. If a test fails only on that reused output, a maintainer
+deletes `main`'s `swift-build-` cache entries, found with
+`gh cache list --repo HMetcalfeW/bellhop --ref refs/heads/main --key swift-build- --sort created_at`, each
+with `gh cache delete <id> --repo HMetcalfeW/bellhop` (deleting only the newest falls back to the one before
+it), and re-runs the job, which then builds from nothing. Raising `v1` in the key in
+`.github/workflows/macos-tests.yml` retires all entries.
 
 The Swift tests run as two `swift test` processes: pass A, everything except the suites listed in
 `scripts/blocking-test-suites.txt`, in parallel; pass B, those suites, one test at a time. Suites that
