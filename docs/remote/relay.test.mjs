@@ -910,6 +910,7 @@ const ANSWERS = [
 const couldNotSend = (name) => `Could not send. Tap ${name} to try again. To change your answer, use your Mac.`;
 const youTapped = (name) => `You tapped ${name}. You can send it again. To change your answer, use your Mac.`;
 const disabled = (page, ...ids) => ids.map((id) => page.$(id).disabled);
+const MAY_NOT_HAVE_ARRIVED = "This request has expired. Your answer may not have reached your Mac.";
 
 // Sends `answer` for A and has the send fail.
 async function failedSend(page, { same }) {
@@ -940,6 +941,43 @@ for (const answer of ANSWERS) {
     page.reads[0].resolve(APPLIED);
     await settle();
     assert.equal(page.$("req-result").textContent, "Applied on your Mac");
+  });
+
+  test(`request screen: a reopened ${d} that runs out no longer offers to send it`, async () => {
+    const page = requestPage();
+    await failedSend(page, answer);
+    page.open("A");
+    assert.equal(page.$("req-result").textContent, youTapped(name));
+    await page.advance(57_000);
+    assert.equal(page.$("req-result").textContent, youTapped(name));
+    await page.advance(3000);
+    assert.equal(page.$("req-result").textContent, MAY_NOT_HAVE_ARRIVED);
+    assert.deepEqual(disabled(page, same, other), [true, true]);
+  });
+
+  test(`request screen: a failed ${d} that then runs out no longer offers to send it`, async () => {
+    const page = requestPage();
+    await failedSend(page, answer);
+    assert.equal(page.$("req-result").textContent, couldNotSend(name));
+    await page.advance(60_000);
+    assert.equal(page.$("req-result").textContent, MAY_NOT_HAVE_ARRIVED);
+    assert.deepEqual(disabled(page, same, other), [true, true]);
+  });
+
+  test(`request screen: ${d} failing after expiry does not offer to send it`, async () => {
+    // The countdown saw the request run out, or the phone slept through it.
+    for (const pass of ["advance", "jump"]) {
+      const page = requestPage();
+      page.open("A");
+      await page.ready();
+      page.tap(same);
+      await page[pass](60_000);
+      assert.equal(page.$("req-result").textContent, "Sending...", pass);
+      page.sends[0].reject(new Error("offline"));
+      await settle();
+      assert.equal(page.$("req-result").textContent, MAY_NOT_HAVE_ARRIVED, pass);
+      assert.deepEqual(disabled(page, same, other), [true, true], pass);
+    }
   });
 
   test(`request screen: reopening keeps to ${d} after a failure, no confirmation, a closed page or a reload`, async () => {
@@ -1066,7 +1104,7 @@ test("request screen: a recorded answer on an expired request sends nothing", as
     page.tap(same);
     page.tap(other);
     assert.equal(page.sends.length, 1);
-    assert.equal(page.$("req-result").textContent, couldNotSend(answer.name));
+    assert.equal(page.$("req-result").textContent, MAY_NOT_HAVE_ARRIVED);
     assert.deepEqual(disabled(page, same, other), [true, true]);
     page.open("A", { lifetime: 0 });
     page.tap(same);
@@ -1074,6 +1112,59 @@ test("request screen: a recorded answer on an expired request sends nothing", as
     // Nothing offers to send what can no longer be sent.
     assert.equal(page.$("req-result").textContent, "");
   }
+});
+
+test("request screen: expiry replaces no line that does not offer to send again", async () => {
+  const sent = async (page) => {
+    page.sends[0].resolve();
+    await settle();
+  };
+  const acked = (result) => async (page) => {
+    await sent(page);
+    await page.advance(2000);
+    page.reads[0].resolve(new Map([["A", result]]));
+    await settle();
+  };
+  const cases = {
+    "Sending...": async () => {},
+    "Sent. Waiting for your Mac...": sent,
+    "Applied on your Mac": acked("applied"),
+    "Too late: answered or expired": acked("late"),
+    "Your Mac rejected the reply": acked("rejected"),
+    "No confirmation from your Mac": async (page) => {
+      await sent(page);
+      for (let i = 0; i < 3; i++) {
+        await page.advance(2000);
+        page.reads[i].resolve(new Map());
+        await settle();
+      }
+    },
+  };
+  for (const [line, reach] of Object.entries(cases)) {
+    const page = requestPage();
+    // A failed send first, so that the line offered to send again before this one replaced it.
+    await failedSend(page, ANSWERS[0]);
+    page.sends.length = 0;
+    page.tap("approve");
+    await reach(page);
+    assert.equal(page.$("req-result").textContent, line);
+    await page.advance(60_000);
+    assert.equal(page.$("req-countdown").textContent, "Expired", line);
+    assert.equal(page.$("req-result").textContent, line);
+  }
+});
+
+test("request screen: a retired screen's expired answer writes nothing on the next one", async () => {
+  const page = requestPage();
+  page.open("A");
+  await page.ready();
+  page.tap("approve");
+  page.open("B", { lifetime: 600 });
+  page.jump(60_000);
+  page.sends[0].reject(new Error("offline"));
+  await settle();
+  await page.advance(1000);
+  assert.equal(page.$("req-result").textContent, "");
 });
 
 test("request screen: storage that fails or is missing still holds the rule in this page", async () => {
@@ -1147,6 +1238,55 @@ test("answerStore: forget drops only that pairing's answers", () => {
     assert.deepEqual([answers.get(PID, "A"), answers.get(PID, "B"), answers.get(other, "A")], [null, null, "deny"]);
     if (storage) assert.deepEqual([...storage.entries.keys()], ["unrelated", `bellhop-answer:${other}:A`]);
   }
+});
+
+test("answerStore: forget drops stored answers that this page never read", () => {
+  const storage = fakeStorage();
+  const other = "0000000000000000";
+  const exp = NOW / 1000 + 60;
+  const earlier = answerStore(() => storage, () => NOW);
+  earlier.set(PID, "A", "allow", exp);
+  earlier.set(PID, "B", "deny", exp);
+  earlier.set(other, "A", "deny", exp);
+  answerStore(() => storage, () => NOW).forget(PID);
+  assert.deepEqual([...storage.entries.keys()], [`bellhop-answer:${other}:A`]);
+});
+
+test("answerStore: recording drops old stored answers that this page never read", () => {
+  const day = 86_400;
+  const at = NOW / 1000;
+  const storage = fakeStorage();
+  const earlier = answerStore(() => storage, () => NOW - 2 * day * 1000);
+  earlier.set(PID, "old", "allow", at - day - 1);
+  earlier.set(PID, "kept", "deny", at - day);
+  answerStore(() => storage, () => NOW).set(PID, "new", "allow", at + 60);
+  assert.deepEqual([...storage.entries.keys()], [`bellhop-answer:${PID}:kept`, `bellhop-answer:${PID}:new`]);
+});
+
+// A Storage that counts more entries than it can name, as when another tab removes one midway.
+function shrunkStorage() {
+  const storage = fakeStorage();
+  Object.defineProperty(storage, "length", { get: () => storage.entries.size + 1 });
+  return storage;
+}
+
+test("answerStore: a key storage cannot name does not stop recording, pruning or forgetting", () => {
+  const storage = shrunkStorage();
+  const answers = answerStore(() => storage, () => NOW);
+  answers.set(PID, "old", "allow", NOW / 1000 - 86_401);
+  answers.set(PID, "A", "deny", NOW / 1000 + 60);
+  assert.deepEqual([...storage.entries.keys()], [`bellhop-answer:${PID}:A`]);
+  answers.forget(PID);
+  assert.equal(storage.entries.size, 0);
+});
+
+test("request screen: a key storage cannot name does not stop the send", async () => {
+  const page = requestPage({ storage: shrunkStorage() });
+  page.open("A");
+  await page.ready();
+  page.tap("approve");
+  assert.deepEqual(page.sends.map((s) => s.d), ["allow"]);
+  assert.equal(page.$("req-result").textContent, "Sending...");
 });
 
 test("answerStore: recording drops entries more than a day past their exp", () => {
@@ -1452,6 +1592,7 @@ async function standInPage(t, { hash = "", hold = false, second = false, storage
     holdStore: false,
     storage,
     forgotten: [],
+    refuseDelete: false,
     reads: [],
     stores: [],
     posts: [],
@@ -1496,6 +1637,13 @@ async function standInPage(t, { hash = "", hold = false, second = false, storage
               return { result: [pairing, other].filter((p) => p && !page.forgotten.includes(p.pid)) };
             },
             delete(pid) {
+              if (page.refuseDelete) {
+                queueMicrotask(() => {
+                  tx.error = new Error("delete refused");
+                  tx.onerror();
+                });
+                return {};
+              }
               page.forgotten.push(pid);
               queueMicrotask(() => tx.oncomplete());
               return {};
@@ -1795,6 +1943,18 @@ test("page: a failed answer is the only one offered, also after a reload, until 
     assert.deepEqual(page.forgotten, [PID]);
     assert.deepEqual([...storage.entries.keys()], [elsewhere]);
   });
+});
+
+test("page: a Mac that could not be forgotten keeps its recorded answer", async (t) => {
+  const storage = fakeStorage();
+  const key = `bellhop-answer:${PID}:A`;
+  storage.setItem(key, JSON.stringify({ d: "allow", exp: Math.floor(Date.now() / 1000) + 600 }));
+  const page = await standInPage(t, { storage });
+  page.refuseDelete = true;
+  await assert.rejects(page.$("forget-list").children[0].onclick(), /delete refused/);
+  assert.deepEqual([...storage.entries.keys()], [key]);
+  await page.open(0);
+  assert.equal(page.$("req-result").textContent, youTapped("Approve"));
 });
 
 test("page: with storage that refuses, the page still holds the answer across its own screens", async (t) => {

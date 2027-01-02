@@ -586,7 +586,7 @@ export function answerStore(storage = () => globalThis.localStorage, now = Date.
   const read = (key) => memory.get(key) ?? stored((s) => JSON.parse(s.getItem(key)), null);
   const keys = () => {
     const saved = stored((s) => Array.from({ length: s.length }, (_, i) => s.key(i)), []);
-    return [...new Set([...memory.keys(), ...saved])].filter((key) => key.startsWith(ANSWER_PREFIX));
+    return [...new Set([...memory.keys(), ...saved])].filter((key) => key?.startsWith(ANSWER_PREFIX));
   };
   const drop = (key) => {
     memory.delete(key);
@@ -697,8 +697,12 @@ export function showRequestScreen(req, $, { current, send, readAcks, later, slee
   const block = $("req-show");
   const approve = $("approve");
   const deny = $("deny");
-  const status = (value) => {
-    if (current()) $("req-result").textContent = value;
+  // Whether the status line offers to send again, which it must stop doing once the request expires.
+  let offers = false;
+  const status = (value, resend = false) => {
+    if (!current()) return;
+    offers = resend;
+    $("req-result").textContent = value;
   };
   let atEnd = false;
   let waited = false;
@@ -725,7 +729,9 @@ export function showRequestScreen(req, $, { current, send, readAcks, later, slee
     $("req-hint").hidden = atEnd;
     // Only on an empty line: any other text here is newer than the record.
     if (open && had && $("req-result").textContent === "") {
-      status(`You tapped ${ANSWER_NAMES[had]}. You can send it again. To change your answer, use your Mac.`);
+      status(`You tapped ${ANSWER_NAMES[had]}. You can send it again. To change your answer, use your Mac.`, true);
+    } else if (offers && expired) {
+      status("This request has expired. Your answer may not have reached your Mac.");
     }
   };
   const checkEnd = () => {
@@ -765,8 +771,9 @@ export function showRequestScreen(req, $, { current, send, readAcks, later, slee
       await send(d);
     } catch {
       sent = false;
+      // Written first: the redraw replaces it if the request expired during the send.
+      status(`Could not send. Tap ${ANSWER_NAMES[d]} to try again. To change your answer, use your Mac.`, true);
       refresh();
-      status(`Could not send. Tap ${ANSWER_NAMES[d]} to try again. To change your answer, use your Mac.`);
       return;
     }
     status("Sent. Waiting for your Mac...");
