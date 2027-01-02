@@ -405,6 +405,14 @@ stream only while pairing.
 - An acknowledgement counts only if `v` is 1, `t` is `ack`, `p` is this pairing, `r` is `applied`,
   `late` or `rejected`, and `mac` verifies under `K_ack`. After sending a reply the page polls the
   data topic three times over six seconds for one, and otherwise reports no confirmation.
+- Once the page has started to send an answer for a `pid` and `rid`, it offers only that answer for
+  that request, after a failed send, no confirmation, reopening or a reload: a failed publish may still
+  have reached the Mac, and an acknowledgement names the request, not the answer. To change the answer,
+  the person uses the Mac. Before it sends, the page writes to `localStorage` the `pid`, the `rid`, the
+  answer and `exp`, and never the request's text or any key. Loading the page and recording an answer
+  drop entries more than a day past their `exp`. Forgetting a pairing keeps its entries, because
+  another open tab may still hold the pairing. Where storage is missing or refuses, the rule holds
+  only until the page is closed or reloaded.
 - A request is hidden from the list when it has expired by the page's clock or has a verified
   acknowledgement.
 
