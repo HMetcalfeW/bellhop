@@ -8,6 +8,8 @@ cd "$(dirname "$0")/.."
 . scripts/test-linked-fakes.bash
 GUARD="$PWD/scripts/hang-guard.sh"
 TEST_SH="$PWD/scripts/test.sh"
+# Runs of test.sh in here use a fake swift, so they must not wait for or use up a real build slot.
+export BELLHOP_BUILD_SLOTS=off
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-hang-guard-tests.XXXXXXXX")"
 fakes="$dir/fakes"

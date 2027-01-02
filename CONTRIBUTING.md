@@ -45,6 +45,10 @@ scripts/gate.sh --post-status         # post `local-gate` after testing the exac
 swift build -c release                # must finish with zero warnings
 ```
 
+`scripts/test.sh` (every mode but `portable`) and `scripts/gate.sh` share two build slots on your Mac, so
+at most two of these runs build at once. A run that finds both taken waits and says who holds them. Set
+`BELLHOP_BUILD_SLOTS=off` to run without waiting.
+
 **Plain `swift test` runs 0 tests here.** With only the Command Line Tools it builds and passes
 while running nothing. Use `scripts/test.sh`, which passes the flags that make Swift Testing work,
 and check that its output reports a non-zero test count. A green run with no count is not a pass.
