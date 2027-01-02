@@ -75,7 +75,8 @@ STUB
 # child in its group that stays instead. FAKE_HANG_TREE=ends ends on TERM at once. =own does so too, and has
 # a driver and under it a compiler, each in a process group of its own, as SwiftPM does. =ordered has a child
 # in its group and one outside, and on TERM waits for clean before it stops them itself, writing ordered if
-# neither had a TERM by then. With FAKE_HANG_GOES_ON the fake goes on with its work once let go.
+# neither had a TERM by then. =after starts last, outside its group, on TERM and then waits for clean. With
+# FAKE_HANG_GOES_ON the fake goes on with its work once let go.
 cat > "$fakes/hang" <<'STUB'
 hang_on() { while [ ! -e "$FAKE_DIR/let-go" ] && [ -d "$FAKE_DIR" ]; do sleep 0.05; done; }
 python3 -I -c 'import signal; print(signal.getsignal(signal.SIGINT) == signal.SIG_IGN)' > "$FAKE_DIR/int-ignored"
@@ -103,6 +104,14 @@ elif [ "${FAKE_HANG_TREE:-}" = ordered ]; then
     exit 143
   }
   trap clean_up TERM
+elif [ "${FAKE_HANG_TREE:-}" = after ]; then
+  start_last() {
+    echo TERM >> "$FAKE_DIR/told"
+    own last
+    while [ ! -e "$FAKE_DIR/clean" ] && [ -d "$FAKE_DIR" ]; do sleep 0.05; done
+    exit 143
+  }
+  trap start_last TERM
 elif [ -n "${FAKE_HANG_LEAVES:-}" ]; then
   ( trap 'echo TERM >> "$FAKE_DIR/child-told"' TERM; : > "$FAKE_DIR/child-up"; hang_on ) &
   echo $! > "$FAKE_DIR/child.pid"
@@ -182,8 +191,9 @@ STUB
 # FAKE_PS=fails or empty: every listing does that. flaky or flaky-empty: the second to fourth do. The rest show
 # the bystander in the first listing as a child of the step: with its real start time (same, then-fails,
 # then-empty, where later listings fail or print nothing), or with another one (reused), as if the pid had
-# passed to a new process since. regrouped: the listings after the first show the bystander in the step's group.
+# passed to a new process since. regrouped: once the step's group was seen empty, they show the bystander in it.
 # ghost: the first twelve listings have a child of the step that has already ended: no process can have its pid.
+# real: every listing is the real one.
 # heir: as ghost, and the later ones show the bystander, for as long as it lives, as a child of that one.
 cat > "$fakes/listing/ps" <<'STUB'
 #!/bin/bash
@@ -193,10 +203,11 @@ n="$(wc -l < "$FAKE_DIR/listings.log" | tr -d ' ')"
 case "$FAKE_PS" in
   fails) exit 1 ;;
   empty) exit 0 ;;
+  real) exec /bin/ps "$@" ;;
   flaky*) if [ "$n" -lt 2 ] || [ "$n" -gt 4 ]; then exec /bin/ps "$@"; fi
           [ "$FAKE_PS" = flaky-empty ] || exit 1
           exit 0 ;;
-  regrouped) [ "$n" -gt 1 ] || exec /bin/ps "$@"
+  regrouped) [ -e "$FAKE_DIR/empty-$(cat "$FAKE_DIR/step.pid")" ] || exec /bin/ps "$@"
              /bin/ps "$@" | awk -v other="$(cat "$FAKE_DIR/bystander.pid")" -v step="$(cat "$FAKE_DIR/step.pid")" '
                $1 == other { $3 = step }
                { print }'
@@ -813,7 +824,7 @@ int_ignored="$(python3 -I -c 'import signal; print(signal.getsignal(signal.SIGIN
 # start_step STEP: the gate in a process group of its own, up to where its STEP is running.
 start_step() {
   rm -f "$dir"/{told,child-told,child-up,child.pid,gate.pid,step.pid,let-go,int-ignored,bg.log,ps.log,execd}
-  rm -f "$dir"/{driver,compiler,late,apart,beside,bystander}{.pid,.up,-told,-stop} "$dir"/{clean,ordered,listings.log}
+  rm -f "$dir"/{driver,compiler,late,last,apart,beside,bystander}{.pid,.up,-told,-stop} "$dir"/{clean,ordered,listings.log}
   rm -f "$dir"/{reused-told,fd3-open} "$dir"/empty-*
   fresh
   set -m
@@ -904,9 +915,18 @@ start_bystander() {
   FAKE_DIR="$dir" JOIN_GROUP="${2:-0}" python3 -I "$fakes/grouped.py" "$fakes/member" "$1" >/dev/null 2>&1 &
   until_true test -e "$dir/$1.up"
 }
+# shellcheck disable=SC2329
+last_up_or_gone() { [ -e "$dir/last.up" ] || gone "$gate_pid"; }
+# One listing may have begun before last was there, two cannot. A gate that says it waits after a single listing
+# does not list again while the step stops.
+# shellcheck disable=SC2329
+listed_twice_since() { # COUNT
+  [ "$(lines_in listings.log)" -ge $(($1 + 2)) ] || gone "$gate_pid" \
+    || { [ "$(lines_in listings.log)" -le 1 ] && said_or_gone; }
+}
 # What a step starts outside its process group ends with the gate too.
 tree_checks() {
-  local t="[$interp]" spec sig want what m mode
+  local t="[$interp]" seen spec sig want what m mode
   local specs="TERM:143 HUP:129"
   [ "$int_ignored" = True ] || specs="INT:130 $specs"
   for spec in $specs; do
@@ -940,6 +960,22 @@ tree_checks() {
   finish_step
   check "$what: the gate exits 143" test "$code" -eq 143
   until_true members_gone apart beside || true
+
+  what="$t a process started while the step stops"
+  FAKE_PS=real FAKE_PATH_PREFIX="$fakes/listing" FAKE_HANG_TREE=after start_step build
+  kill -TERM "$gate_pid"
+  until_true last_up_or_gone || true
+  seen="$(lines_in listings.log)"
+  until_true listed_twice_since "$seen" || true
+  check "$what is not signalled before the step has ended" test ! -e "$dir/last-told"
+  : > "$dir/clean"
+  until_true told_or_gone last-told || true
+  check "$what is told to stop" test -s "$dir/last-told"
+  check "$what: the gate waits for it" alive "$gate_pid"
+  check "$what: with the slot held" slot_is_held
+  finish_step
+  check "$what: the gate exits 143" test "$code" -eq 143
+  check "$what: it has gone" until_true members_gone last
 
   # The bystander stands for a process that has a pid the gate listed.
   what="$t a listed pid with the same start time"

@@ -235,8 +235,10 @@ stop_step() { # STATUS
   listed=""
   list_step "$step_pid" || true
   kill -TERM "$step_pid" 2>/dev/null || true
-  # Polled before the wait, so that a step that stays can be named. The sleep lets bash reap it.
+  # Polled before the wait, so that a step that stays can be named, and listed on each pass, because a step can
+  # start more while it stops. The sleep lets bash reap it.
   while kill -0 "$step_pid" 2>/dev/null; do
+    list_step "$step_pid" || true
     note_wait "$step_pid"
     sleep 0.1 || true
   done
