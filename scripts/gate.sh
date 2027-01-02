@@ -36,8 +36,16 @@
 # Test seams (scripts/test-gate.sh only): BELLHOP_GATE_SWIFT, BELLHOP_GATE_TEST and BELLHOP_GATE_GH.
 set -euo pipefail
 # With stderr closed, every message would fail and end the gate with the wrong status. Whether it is open is not
-# enough to ask: bash 5.3 then reads this script through fd 2.
-: >>/dev/fd/2 || exec 2>/dev/null
+# enough to ask, because bash 5.3 then reads this script through fd 2. Opening /dev/fd/2 to find out is refused in a
+# sandbox that has a good stderr, so this asks for the mode it was opened with.
+stderr_rc=0
+python3 -I -c 'import fcntl, os, sys
+try:
+    mode = fcntl.fcntl(2, fcntl.F_GETFL) & os.O_ACCMODE
+except OSError:
+    mode = os.O_RDONLY
+sys.exit(3 if mode == os.O_RDONLY else 0)' || stderr_rc=$?
+[ "$stderr_rc" -ne 3 ] || exec 2>/dev/null
 
 slot_command="scripts/gate.sh${*:+ $*}"
 usage() { echo "Usage: scripts/gate.sh [--out NEW_DIR] [--runs N] [--post-status]   (NEW_DIR must not exist yet, or be empty)" >&2; exit 2; }

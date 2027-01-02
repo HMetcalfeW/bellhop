@@ -106,7 +106,7 @@ elif [ "${FAKE_HANG_TREE:-}" = ordered ]; then
 elif [ -n "${FAKE_HANG_LEAVES:-}" ]; then
   ( trap 'echo TERM >> "$FAKE_DIR/child-told"' TERM; : > "$FAKE_DIR/child-up"; hang_on ) &
   echo $! > "$FAKE_DIR/child.pid"
-  while [ ! -e "$FAKE_DIR/child-up" ]; do sleep 0.05; done
+  while [ ! -e "$FAKE_DIR/child-up" ] && [ -d "$FAKE_DIR" ]; do sleep 0.05; done
   trap 'echo TERM >> "$FAKE_DIR/told"; exit 143' TERM
 else
   trap 'echo TERM >> "$FAKE_DIR/told"' TERM
@@ -139,7 +139,7 @@ trap on_term TERM
 echo $$ > "$FAKE_DIR/$name.pid"
 if [ -n "${2:-}" ]; then
   python3 -I "$FAKE_DIR/fakes/grouped.py" "$0" "$2" &
-  while [ ! -e "$FAKE_DIR/$2.up" ]; do sleep 0.05; done
+  while [ ! -e "$FAKE_DIR/$2.up" ] && [ -d "$FAKE_DIR" ]; do sleep 0.05; done
 fi
 : > "$FAKE_DIR/$name.up"
 stay
@@ -1113,6 +1113,13 @@ stderr_checks() {
   code=0
   out="$(gate --runs 0 2>&-)" || code=$?
   check "$t with its stderr closed, the gate refuses as it does with it open" refused
+  # Opening /dev/fd/2 fails for a file without write permission, as it does in a sandbox, and writing to it works.
+  fresh
+  code=0
+  rm -f "$dir/no-open"
+  { chmod 400 "$dir/no-open"; gate --runs 0; } >"$dir/no-open" 2>&1 || code=$?
+  out="$(cat "$dir/no-open")"
+  check "$t a stderr that cannot be opened again still gets the message" has "--runs needs a number from 1 to 999"
 }
 # A caller may start the gate with SIGINT ignored, as a shell does for a background job.
 ignored_int_checks() {
@@ -1385,7 +1392,8 @@ echo "info regression checks run under: $(for b in "${interps[@]}"; do printf '%
 for interp in "${interps[@]}"; do regression_checks; done
 
 # The checks that signal a gate mostly wait, so each group runs at the same time as the others, in a folder of its
-# own. Job control leaves SIGINT as this test got it, where a plain background job would ignore it.
+# own. Their results come out mixed, as they are ready, so that a slow group does not look like a silent hang. Job
+# control leaves SIGINT as this test got it, where a plain background job would ignore it.
 set -m
 for interp in "${interps[@]}"; do
   for group in signal_checks tree_checks wait_checks stderr_checks ignored_int_checks; do
@@ -1402,16 +1410,16 @@ for interp in "${interps[@]}"; do
       [ ! -e "$leg/leak.log" ] || check "[$interp] $group reached no real gh or swift" false
       : > "$leg/finished"
       exit "$fail"
-    ) >"$leg/log" 2>&1 &
+    ) 2>&1 &
     legs+=("$!")
   done
 done
 set +m
-for ((i = 0; i < 5 * ${#interps[@]}; i++)); do
+started="${#legs[@]}"
+for ((i = 0; i < started; i++)); do
   code=0
   wait "${legs[i]}" || code=$?
   unset "legs[i]"
-  cat "$dir/leg-$i/log"
   check "signal group $i ran to its end and passed" test "$code$([ -e "$dir/leg-$i/finished" ] || echo ,cut)" = 0
 done
 interp=bash
