@@ -16,7 +16,26 @@ real_git="$(command -v git)"
 interp=bash  # runs gate.sh; the regression checks below also run it under /bin/bash (3.2 on a Mac)
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-gate-tests.XXXXXXXX")"
-trap 'rm -rf "$dir"' EXIT
+legs=()  # process ids of the check groups that run side by side, each leading a process group
+# Each group stops its gate and waits for it, and the gate waits for its fake step, which ends once the folder has
+# gone. Both are tried again, because a signal can be lost just after a fork and a step can still be writing here.
+# shellcheck disable=SC2329  # invoked through the EXIT trap
+cleanup() {
+  local pid try left
+  trap '' HUP INT TERM
+  for ((try = 0; try <= 100; try++)); do
+    left=""
+    for pid in ${legs[@]+"${legs[@]}"}; do
+      kill -0 "$pid" 2>/dev/null || continue
+      left="$left $pid"
+      [ $((try % 10)) -ne 0 ] || kill -TERM -- "-$pid" 2>/dev/null || true
+      [ "$try" -ne 100 ] || kill -KILL -- "-$pid" 2>/dev/null || true
+    done
+    if rm -rf "$dir" 2>/dev/null && [ -z "$left" ]; then break; fi
+    sleep 0.1
+  done
+}
+trap cleanup EXIT
 dir="$(cd "$dir" && pwd)"  # same spelling as gate.sh prints (TMPDIR may end in a slash)
 fakes="$dir/fakes"
 mkdir -p "$fakes/bin" "$fakes/shim" "$fakes/gitshim" "$fakes/ps" "$fakes/listing"
@@ -61,7 +80,7 @@ cat > "$fakes/hang" <<'STUB'
 hang_on() { while [ ! -e "$FAKE_DIR/let-go" ] && [ -d "$FAKE_DIR" ]; do sleep 0.05; done; }
 python3 -I -c 'import signal; print(signal.getsignal(signal.SIGINT) == signal.SIG_IGN)' > "$FAKE_DIR/int-ignored"
 if { true >&3; } 2>/dev/null; then : > "$FAKE_DIR/fd3-open"; fi
-up() { while [ ! -e "$FAKE_DIR/$1.up" ]; do sleep 0.05; done; }
+up() { while [ ! -e "$FAKE_DIR/$1.up" ] && [ -d "$FAKE_DIR" ]; do sleep 0.05; done; }
 own() { python3 -I "$FAKE_DIR/fakes/grouped.py" "$FAKE_DIR/fakes/member" "$@" & }
 if [ "${FAKE_HANG_TREE:-}" = ends ]; then
   trap 'echo TERM >> "$FAKE_DIR/told"; exit 143' TERM
@@ -1359,16 +1378,42 @@ regression_checks() {
   check "$t an --out that is a symlink to a directory holding files is refused" refused
   rm -rf "$dir/full" "$dir/fulllink"
 
-  signal_checks
-  tree_checks
-  wait_checks
-  stderr_checks
-  ignored_int_checks
 }
 interps=(bash)
 if [ -x /bin/bash ]; then interps+=(/bin/bash); fi
 echo "info regression checks run under: $(for b in "${interps[@]}"; do printf '%s (%s)  ' "$b" "$(bash_version "$b")"; done)"
 for interp in "${interps[@]}"; do regression_checks; done
+
+# The checks that signal a gate mostly wait, so each group runs at the same time as the others, in a folder of its
+# own. Job control leaves SIGINT as this test got it, where a plain background job would ignore it.
+set -m
+for interp in "${interps[@]}"; do
+  for group in signal_checks tree_checks wait_checks stderr_checks ignored_int_checks; do
+    leg="$dir/leg-${#legs[@]}"
+    mkdir "$leg"
+    ln -s "$fakes" "$leg/fakes"
+    (
+      trap - EXIT
+      # shellcheck disable=SC2046  # a list of pids
+      trap 'trap "" TERM; kill -TERM $(jobs -pr) 2>/dev/null; wait; exit 143' TERM
+      dir="$leg" fail=0
+      export BELLHOP_BUILD_SLOTS_DIR="$leg/slots"
+      "$group"
+      [ ! -e "$leg/leak.log" ] || check "[$interp] $group reached no real gh or swift" false
+      : > "$leg/finished"
+      exit "$fail"
+    ) >"$leg/log" 2>&1 &
+    legs+=("$!")
+  done
+done
+set +m
+for ((i = 0; i < 5 * ${#interps[@]}; i++)); do
+  code=0
+  wait "${legs[i]}" || code=$?
+  unset "legs[i]"
+  cat "$dir/leg-$i/log"
+  check "signal group $i ran to its end and passed" test "$code$([ -e "$dir/leg-$i/finished" ] || echo ,cut)" = 0
+done
 interp=bash
 
 # Defence in depth: with the --runs check cut out of a copy of gate.sh, "--runs 00" skips the test

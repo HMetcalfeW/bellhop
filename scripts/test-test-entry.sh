@@ -235,6 +235,10 @@ slot_released() {
     sleep 0.05
   done
 }
+slot_checks() { # MODE
+  check "$1 holds one build slot throughout" one_slot_throughout
+  check "$1 releases the slot" slot_released
+}
 
 # Cases whose result can depend on the caller's environment. The nested run at the end fills it with another
 # test.sh's variables and runs only these, so between them they must read every variable it sets.
@@ -1022,9 +1026,10 @@ check "mac keeps test-entry" grep -qx 'test-test-entry.sh' <<<"$mac_ran"
 check "mac keeps hang-guard" grep -qx 'test-hang-guard.sh' <<<"$mac_ran"
 check "mac keeps worktree" grep -qx 'test-worktree.sh' <<<"$mac_ran"
 check "mac keeps install-main" grep -qx 'test-install-main.sh' <<<"$mac_ran"
-run portable
+FAKE_SLOT_PROBE=1 run portable
 portable_ran="$(ran_stages)"
 check "portable exits 0" test "$code" -eq 0
+check "portable takes no slot" test "$(cut -d'|' -f2,3 "$dir/slot.log" | sort -u)" = "0|UNSET"
 check "portable says all stages passed" has "all stages passed"
 check "portable runs exactly the three portable stages" ran_exactly "$portable_stages"
 check "portable runs each once" test "$(stage_count)" -eq 3
@@ -1061,7 +1066,8 @@ FAKE_FAIL_STAGE=test-hook.sh run mac --skip-runner-tests
 check "a failing stage still fails a run that skips" test "$code" -eq 1
 check "a skipped stage is not named as failed" grep -qx 'FAILED: hook' <<<"$out"
 for group in all mac; do
-  run "$group"
+  FAKE_SLOT_PROBE=1 run "$group"
+  slot_checks "$group"
   check "$group without the option skips nothing" lacks "SKIPPED"
   check "$group without the option runs test-entry and hang-guard" test "$(ran_stages | grep -cxF -e "test-test-entry.sh" -e "test-hang-guard.sh")" -eq 2
 done
@@ -1081,19 +1087,17 @@ check "the stages mac and portable ran, together, are every test script on disk"
 # The hosted workflow splits `mac` into `unit` and `scripts`: a stage in neither never runs there, one in both
 # runs twice. stage_rows reads the reported names, so the Swift stage and hook build count too.
 stage_rows() { sed -n 's/^== \(.*\): [A-Z ]*[ ][(].*$/\1/p' <<<"$out"; }
-# Which runs take a slot: each one that does Swift or release work, and no other.
-for mode in all mac scripts hook unit "unit --filter Foo"; do
+# Which runs take a slot: each one that does Swift or release work, and no other. The whole-group runs above and
+# below check theirs too.
+for mode in hook "unit --filter Foo"; do
   # shellcheck disable=SC2086  # the mode is words
   FAKE_SLOT_PROBE=1 run $mode
   check "$mode exits 0 with the queue on" test "$code" -eq 0
-  check "$mode holds one build slot throughout" one_slot_throughout
-  check "$mode releases the slot" slot_released
+  slot_checks "$mode"
 done
 FAKE_SLOT_PROBE=1 FAKE_FAIL_STAGE=test-hook.sh run hook
 check "a failing run keeps exit 1 with a slot" test "$code" -eq 1
 check "a failing run releases the slot" slot_released
-FAKE_SLOT_PROBE=1 run portable
-check "portable takes no slot" test "$(cut -d'|' -f2,3 "$dir/slot.log" | sort -u)" = "0|UNSET"
 RUN_ENV=("BELLHOP_BUILD_SLOTS_DIR=$dir/unused-slots")
 for bad in bogus "unit extra" "hook --filter x"; do
   # shellcheck disable=SC2086  # the mode is words
@@ -1107,8 +1111,9 @@ check "mac runs the build-slot stage" ran test-build-slot.sh
 mac_rows="$(stage_rows)"
 split_rows=""
 for group in unit scripts; do
-  run "$group"
+  FAKE_SLOT_PROBE=1 run "$group"
   check "$group exits 0" test "$code" -eq 0
+  slot_checks "$group"
   check "$group says all stages passed" has "all stages passed"
   check "$group leaves no temp file or temp home" leftovers_none
   case "$group" in
