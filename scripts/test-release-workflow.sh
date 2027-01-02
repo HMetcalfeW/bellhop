@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 workflow=.github/workflows/release.yml
-expected_secrets='BELLHOP_DEVELOPER_ID DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD HOMEBREW_TAP_TOKEN NOTARY_API_ISSUER_ID NOTARY_API_KEY_ID NOTARY_API_KEY_P8_BASE64 SPARKLE_ED_PRIVATE_KEY'
+expected_secrets='BELLHOP_DEVELOPER_ID DEVELOPER_ID_P12_BASE64 DEVELOPER_ID_P12_PASSWORD HOMEBREW_APP_PRIVATE_KEY NOTARY_API_ISSUER_ID NOTARY_API_KEY_ID NOTARY_API_KEY_P8_BASE64 SPARKLE_ED_PRIVATE_KEY'
 
 step() {
   awk -v heading="      - name: $2" '$0 == heading {on=1; next} /^      - / {on=0} on' "$1"
@@ -31,8 +31,12 @@ check_workflow() {
   ! grep -Eq 'environment:|secrets\.' <<<"$guard_job" || problem "the guard job has an environment or a secret"
   grep -Eq '^concurrency:' "$file" || problem "no concurrency group"
   grep -Eq '^    permissions:$' "$file" || problem "job has no permissions block"
-  [ "$(grep -c 'contents: write' <<<"$release_job")" = 1 ] && ! grep -q 'contents: write' <<<"$guard_job" ||
-    problem "contents: write must be on the release job only"
+  local release_permissions
+  release_permissions="$(awk '/^    permissions:$/ {on=1; next}
+    /^    [^ ]/ {on=0} on && NF && !/^[[:space:]]*#/' <<<"$release_job")"
+  [ "$release_permissions" = '      contents: write' ] ||
+    problem "the release job must have only contents: write, without OIDC or other permissions"
+  ! grep -q 'contents: write' <<<"$guard_job" || problem "the guard job must not have contents: write"
   ! grep -Eq '^permissions:.*(write|read-all)' "$file" || problem "workflow-level permissions are not minimal"
 
   while IFS= read -r line; do
@@ -54,13 +58,15 @@ check_workflow() {
   ! grep -Fq '${{' <<<"$commands" || problem "an expression is expanded inside a run command"
   [ "$(grep -c 'persist-credentials: false' "$file")" = "$(grep -Ec '^[[:space:]-]*uses: actions/checkout@' "$file")" ] ||
     problem "a checkout keeps its credentials"
-  ! grep -Eq 'echo[^#]*\$\{?(DEVELOPER_ID_P12|NOTARY_API|HOMEBREW_TAP_TOKEN|keychain_password|header|SPARKLE_ED_PRIVATE_KEY)' <<<"$(grep -v 'add-mask' "$file")" || problem "a secret is echoed"
+  ! grep -Eq 'echo[^#]*\$\{?(DEVELOPER_ID_P12|NOTARY_API|HOMEBREW_APP_PRIVATE_KEY|HOMEBREW_TAP_TOKEN|keychain_password|header|SPARKLE_ED_PRIVATE_KEY)' <<<"$(grep -v 'add-mask' "$file")" || problem "a secret is echoed"
 
   # GitHub rejects the whole file (a failed run with no jobs) if job-level env uses the runner context.
   ! grep -Eq '^      [A-Z_]+: .*\$\{\{ *runner\.' "$file" || problem "job-level env uses the runner context, which GitHub rejects"
 
-  grep -Fq 'echo "::add-mask::$header"' "$file" || problem "the tap auth header is not masked"
-  grep -Fq 'GIT_CONFIG_VALUE_0="Authorization: Basic $header"' "$file" || problem "the tap auth header is not passed through GIT_CONFIG_VALUE_0"
+  local tap_update
+  tap_update="$(step "$file" 'Update the Homebrew tap')"
+  grep -Fq 'echo "::add-mask::$header"' <<<"$tap_update" || problem "the tap auth header is not masked"
+  grep -Fq 'GIT_CONFIG_VALUE_0="Authorization: Basic $header"' <<<"$tap_update" || problem "the tap auth header is not passed through GIT_CONFIG_VALUE_0"
   ! grep -Fq 'http.extraheader=' "$file" || problem "the tap auth header is in a git argument"
 
   grep -Fq '[[ "$TAG" =~ ^v((0|' "$file" || problem "the tag pattern is not anchored"
@@ -68,10 +74,13 @@ check_workflow() {
   grep -Fq '[ "$plist_version" = "$version" ]' "$file" || problem "the tag is not compared with the Info.plist version"
   [ "$(grep -Fc '[ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]' "$file")" -ge 2 ] || problem "the checkout commit is not checked in both jobs"
 
-  local used
+  local used tap_key_input
+  # shellcheck disable=SC2016 # Match the literal Actions expression.
+  tap_key_input='          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}'
   used="$(grep -o 'secrets\.[A-Z0-9_]*' "$file" | sed 's/^secrets\.//' | sort -u | tr '\n' ' ')"
   [ "$used" = "$(printf '%s ' $expected_secrets)" ] || problem "secrets used differ from the documented list: $used"
   while IFS= read -r line; do
+    [[ "$line" != "$tap_key_input" ]] || continue
     [[ "$line" =~ ^[[:space:]]+([A-Z0-9_]+):[[:space:]]+\$\{\{[[:space:]]+secrets\.([A-Z0-9_]+)[[:space:]]+\}\}$ && "${BASH_REMATCH[1]}" = "${BASH_REMATCH[2]}" ]] ||
       problem "secret not passed as a plain step env entry: $line"
   done < <(grep 'secrets\.' "$file")
@@ -87,9 +96,32 @@ check_workflow() {
     problem "the guard does not check that version and build advance"
 
   grep -Eq 'scripts/release\.sh "\$VERSION" "\$BUILD"' "$file" || problem "scripts/release.sh is not run with VERSION and BUILD"
-  grep -q 'scripts/update-homebrew-cask.py' "$file" || problem "the tap is not updated with update-homebrew-cask.py"
+  grep -q 'scripts/update-homebrew-cask.py' <<<"$tap_update" || problem "the tap is not updated with update-homebrew-cask.py"
 
-  local signing publication verification actual_order expected_order
+  local tap_mint expected_tap_mint tap_update_env
+  tap_mint="$(step "$file" 'Get a token for the Homebrew tap' | awk 'NF && !/^[[:space:]]*#/')"
+  # shellcheck disable=SC2016 # Match the exact pin, credential expressions, target and scope.
+  expected_tap_mint='        id: tap
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
+'"$tap_key_input"'
+          owner: HMetcalfeW
+          repositories: homebrew-bellhop
+          permission-contents: write'
+  [ "$tap_mint" = "$expected_tap_mint" ] ||
+    problem "the tap token step must use the pinned action and exact credentials, repository and permissions"
+  [ "$(grep -Fic 'HOMEBREW_APP_PRIVATE_KEY' "$file")" = 1 ] ||
+    problem "the Homebrew App private key is not confined to the token step"
+  tap_update_env="$(awk '/^        env:$/ {on=1; next}
+    /^        [^ ]/ {on=0} on && NF && !/^[[:space:]]*#/' <<<"$tap_update")"
+  # shellcheck disable=SC2016 # Match the output expression and its shell consumer.
+  [ "$tap_update_env" = '          HOMEBREW_TAP_TOKEN: ${{ steps.tap.outputs.token }}' ] &&
+    grep -Fq 'header="$(printf '\''x-access-token:%s'\'' "$HOMEBREW_TAP_TOKEN" | base64)"' <<<"$tap_update" &&
+    [ "$(tr -d '[:blank:]\047\042' < "$file" | grep -Eic 'steps(\.tap\.|\[tap\])')" = 1 ] ||
+    problem "the App token output must feed the tap auth header only"
+
+  local signing publication verification actual_order expected_order release_steps
   signing="$(step "$file" 'Sign the update and write the appcast')"
   publication="$(step "$file" 'Publish the GitHub release')"
   verification="$(step "$file" 'Check the published feed')"
@@ -116,11 +148,17 @@ check_workflow() {
     problem "the published feed is not compared byte for byte with retries"
   expected_order='Build, sign, notarize and staple
 Sign the update and write the appcast
+Get a token for the Homebrew tap
 Publish the GitHub release
 Check the published feed
 Update the Homebrew tap'
   actual_order="$(awk '/^      - name: / {print substr($0, 15)}' <<<"$release_job" | grep -Fx "$expected_order")"
-  [ "$actual_order" = "$expected_order" ] || problem "the build, signing, publication, feed check and tap steps are out of order"
+  [ "$actual_order" = "$expected_order" ] || problem "the build, signing, token, publication, feed check and tap steps are out of order"
+  release_steps="$(awk '/^      - / {print}' <<<"$release_job")"
+  [[ "$release_steps" = *'      - name: Get a token for the Homebrew tap
+      - name: Publish the GitHub release'* ]] || problem "the tap token must be minted immediately before publication"
+  ! grep -Eq '^        (if:|continue-on-error:)' <<<"$publication"$'\n'"$verification"$'\n'"$tap_update" ||
+    problem "publication, feed check and tap update must require success"
 
   local cleanup
   cleanup="$(awk '/^      - name: Remove the keychain/ {on=1; print; next} /^      - / {on=0} on' "$file")"
@@ -143,7 +181,7 @@ fi
 
 # Each mutation breaks one property, and the check has to notice.
 expect_failure() {
-  local name="$1" expression="$2"
+  local name="$1" expression="$2" expected_reason="${3-}"
   sed -E "$expression" "$workflow" > "$work/$name.yml"
   if cmp -s "$workflow" "$work/$name.yml"; then
     echo "FAIL: mutation '$name' did not change the workflow"
@@ -151,6 +189,10 @@ expect_failure() {
   fi
   if reasons="$(check_workflow "$work/$name.yml")"; then
     echo "FAIL: the checks accept a workflow with: $name"
+    exit 1
+  fi
+  if [ -n "$expected_reason" ] && ! grep -Fq -- "$expected_reason" <<<"$reasons"; then
+    printf 'FAIL: mutation %s did not report %s\n%s\n' "$name" "$expected_reason" "$reasons"
     exit 1
   fi
   echo "rejects: $name ->$(head -1 <<<"$reasons")"
@@ -163,7 +205,7 @@ expect_failure short-sha "s/(uses: actions\/checkout)@[0-9a-f]{40}/\1@3d3c42e/"
 expect_failure shell-trace "s/^          set -euo pipefail/          set -euxo pipefail/"
 expect_failure cleanup-not-always "s/^        if: always\(\)$/        if: success()/"
 expect_failure no-release-script "s/scripts\/release\.sh/scripts\/other.sh/"
-expect_failure unknown-secret "s/HOMEBREW_TAP_TOKEN/OTHER_TOKEN/g"
+expect_failure unknown-secret "s/HOMEBREW_APP_PRIVATE_KEY/OTHER_TOKEN/g"
 expect_failure inline-secret "s/^        run: scripts\/release.sh.*/        run: echo \${{ secrets.NOTARY_API_KEY_ID }}/"
 expect_failure echoed-secret 's/^          rm -f "\$p12"/          echo "\$DEVELOPER_ID_P12_PASSWORD"/'
 expect_failure broad-permissions "s/^permissions: \{\}/permissions: write-all/"
@@ -178,7 +220,7 @@ expect_failure unanchored-tag "s/=~ \\^v\\(/=~ v(/"
 expect_failure no-version-compare 's/\[ "\$plist_version" = "\$version" \]/true/'
 expect_failure no-sha-check "s/= \"\\\$GITHUB_SHA\"/= \"\\\$GITHUB_REF\"/"
 expect_failure guard-environment "s/^  guard:/  guard:\n    environment: release/"
-expect_failure guard-secret "s/^(          GH_TOKEN: .*)/\1\n          HOMEBREW_TAP_TOKEN: \\\${{ secrets.HOMEBREW_TAP_TOKEN }}/"
+expect_failure guard-secret "s/^(          GH_TOKEN: .*)/\1\n          HOMEBREW_APP_PRIVATE_KEY: \\\${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}/"
 expect_failure runner-context-in-env "s/^      NOTARY_PROFILE: .*/      NOTARY_PROFILE: \\\${{ runner.temp }}/"
 expect_failure release-without-guard "s/^    needs: guard/    needs: []/"
 expect_failure missing-newer-check 's/scripts\/check-newer-release\.sh/echo/'
@@ -193,6 +235,33 @@ expect_failure unchecked-feed 's/cmp -s/true/'
 expect_failure unretried-feed 's/for delay in /for delay until /'
 expect_failure wrong-feed 's@/latest/download/appcast.xml@/latest/download/another.xml@'
 expect_failure feed-checked-before-publication 's/^      - name: Publish the GitHub release/      - name: Check the published feed\n      - name: Publish the GitHub release/'
+
+tap_scope_reason='the tap token step must use the pinned action and exact credentials, repository and permissions'
+tap_output_reason='the App token output must feed the tap auth header only'
+expect_failure tap-app-id 's/client-id: /app-id: /' "$tap_scope_reason"
+expect_failure tap-wrong-client-id 's/vars\.HOMEBREW_APP_CLIENT_ID/vars.OTHER_APP_CLIENT_ID/' "$tap_scope_reason"
+expect_failure tap-key-missing '/^          private-key:/d' "$tap_scope_reason"
+expect_failure tap-all-repositories '/^          repositories: homebrew-bellhop$/d' "$tap_scope_reason"
+expect_failure tap-extra-scope 's/^(          permission-contents: write)$/\1\n          permission-issues: write/' "$tap_scope_reason"
+expect_failure tap-oidc-enabled 's/^(      contents: write)$/\1\n      id-token: write/' \
+  'the release job must have only contents: write'
+# shellcheck disable=SC2016 # Preserve literal Actions expressions in the mutations.
+expect_failure tap-key-in-build 's/^(          BELLHOP_NOTARY_PROFILE: .*)/\1\n          HOMEBREW_APP_PRIVATE_KEY: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}/' \
+  'the Homebrew App private key is not confined to the token step'
+expect_failure tap-token-after-publication '
+  /^      - name: Get a token for the Homebrew tap$/,/^      - name: Publish the GitHub release$/ {
+    /^      - name: Publish the GitHub release$/! { H; d; }
+  }
+  /^      - name: Check the published feed$/ { x; p; x; }' \
+  'the build, signing, token, publication, feed check and tap steps are out of order'
+expect_failure step-between-token-and-publication 's/^(          permission-contents: write)$/\1\n\n      - run: "true"/' \
+  'the tap token must be minted immediately before publication'
+expect_failure tap-pat-fallback "s/steps\.tap\.outputs\.token/steps.tap.outputs.token || secrets.HOMEBREW_TAP_TOKEN/" "$tap_output_reason"
+expect_failure tap-token-in-publication '/^      - name: Publish the GitHub release$/,/^      - name: Check the published feed$/s/github\.token/steps.tap.outputs.token/' "$tap_output_reason"
+# shellcheck disable=SC2016
+expect_failure tap-token-not-used 's/"\$HOMEBREW_TAP_TOKEN" \| base64/"\$GH_TOKEN" | base64/' "$tap_output_reason"
+expect_failure tap-ignores-feed-failure 's/^(      - name: Update the Homebrew tap)$/\1\n        if: always()/' \
+  'publication, feed check and tap update must require success'
 
 # Execute the lookup portion of the checked-in guard with a local fake gh. No live release or
 # token is needed to test the distinction between the first release and a broken latest lookup.
