@@ -82,6 +82,13 @@ swift build -c release                # must finish with zero warnings (CI fails
 - **Tests never touch the real `~/.claude`, `~/.codex`, `~/.gemini` or `~/Library/Application Support/Bellhop`.**
   Use temp homes through `BELLHOP_HOME` and `CODEX_HOME`. Setting `HOME` is not enough, because
   `homeDirectoryForCurrentUser` ignores it. `scripts/test.sh` also sets temp homes for its stages, as a backstop.
+- **Code that signals processes only runs where the signal cannot leave.** A test of a script that sends
+  signals sources `scripts/signal-box.bash` first, which runs it where the macOS kernel refuses a signal to
+  any process outside the run. Anything else that runs such a script while changing it, an experiment, a
+  fuzzer or a copy included, runs under the same rules. A script signals only whole numbers above 1. One
+  that reads pids from a `$(...)` writes its diagnostics with another program, not a builtin, because bash
+  3.2 keeps a write that failed and flushes it into a later capture. (An edited hang guard read the `1` of
+  its own message as launchd and signalled every process on the Mac.)
 - **Credentials:** never read `~/.codex/auth.json`, another app's Keychain items or OAuth tokens.
   Bellhop reads only the Keychain items it created (the relay pairing, the Smart Titles API key).
   With that key it calls only `POST /v1/messages` and `GET /v1/models`, and only while the Claude API

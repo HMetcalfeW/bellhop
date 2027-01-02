@@ -29,6 +29,8 @@ OPEN_BACKOFF="${BELLHOP_OPEN_BACKOFF:-0.5}"
 islands() {
   local exe="${1:-}" pid args
   for pid in $(pgrep -u "$UID_" -x "$PROC" 2>/dev/null || true); do
+    # Only a whole number above 1 is a target. Bash 3.2 can flush an unwritten message into this list.
+    case "$pid" in ''|*[!0-9]*|0*|1) continue ;; esac
     if args="$(ps -ww -o args= -p "$pid" 2>/dev/null)"; then
       case " $args " in *" --snapshot "*) continue ;; esac
       case "$args" in *"$exe"*) ;; *) continue ;; esac

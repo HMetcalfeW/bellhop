@@ -3,6 +3,8 @@
 # Then tests the guard that the test bundle carries (Tests/TestOrphanGuard) in small C programs. Runs no Swift
 # build. The guard's limits are in real seconds because time is what it measures.
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 cd "$(dirname "$0")/.."
 # shellcheck source=/dev/null
 . scripts/test-linked-fakes.bash
@@ -909,6 +911,64 @@ check "a hang whose diagnostics cannot be written stops the command" gone fake
 check "a hang whose diagnostics cannot be written stops its grandchild" gone grandchild
 check "a hang whose diagnostics cannot be written removes the run directory" run_dir_gone
 forget fake grandchild
+
+# An error output that takes a redirect and fails every write: bash 3.2 keeps what it could not write, and a
+# message that reached a list of pids named process 1. The recorder stops sending at the first such word.
+cat > "$dir/record-kill.bash" <<'STUB'
+kill() {
+  if [ "${1:-}" != -0 ]; then
+    local word
+    printf '%s\n' "$*" >>"$FAKE_DIR/signals"
+    for word in "${@:2}"; do
+      [ "$word" != -- ] || continue
+      case "${word#-}" in ''|*[!0-9]*|0|1) : >"$FAKE_DIR/broad" ;; esac
+    done
+    [ ! -e "$FAKE_DIR/broad" ] || return 0
+  fi
+  builtin kill "$@"
+}
+STUB
+# Ends by itself, so a guard whose signals are no longer sent fails these checks instead of hanging on them.
+cat > "$fakes/brief" <<'STUB'
+#!/bin/bash
+"$FAKE_DIR/fakes/record" fake $$
+/bin/sleep 60 &
+"$FAKE_DIR/fakes/record" grandchild $!
+exec /bin/sleep 60
+STUB
+link_fakes "$fakes/brief"
+rm -f "$dir/tmpdir" "$dir/signals" "$dir/broad"
+code=0
+BASH_ENV="$dir/record-kill.bash" BELLHOP_TEST_HANG_SECONDS=1 FAKE_DIR="$dir" /bin/bash "$GUARD" -- "$fakes/brief" >"$dir/out" 2</dev/null </dev/null || code=$?
+check "a hang with an unwritable error output exits 124" code_is 124
+check "a hang with an unwritable error output signals something" test -s "$dir/signals"
+check "a hang with an unwritable error output signals only pids above 1" test ! -e "$dir/broad"
+check "a hang with an unwritable error output stops the command" gone fake
+check "a hang with an unwritable error output stops its grandchild" gone grandchild
+forget fake grandchild
+
+# The two places a word becomes a target, run alone against a kill and a ps that only print.
+# shellcheck disable=SC2329  # invoked in command substitutions
+sent_for() { ( eval "$(sed -n '/^send() {/,/^}/p' "$GUARD")"; kill() { printf '%s' "$*"; }; send TERM "$@" ); }
+# shellcheck disable=SC2329
+found_under() {
+  ( eval "$(sed -n '/^descendants() {/,/^}/p' "$GUARD")"; ps() { printf '%s\n' "1 0" "50 1" "60 50"; }; descendants "$1" | tr '\n' ' ' )
+}
+check "only whole numbers above 1 are signalled" test "$(sent_for 0 1 -1 -0 '' FAIL: 12x 007 42 -43)" = "-TERM -- 42 -43"
+check "nothing is signalled when no word is a pid" test -z "$(sent_for 0 1 -1 FAIL: no output)"
+check "0, 1 and words are never roots of the processes to stop" test -z "$(found_under '0 1 -1 FAIL: 1x')"
+check "a pid's descendants are found" test "$(found_under 50)" = "60 "
+
+if [ "$(uname -s)" = Darwin ]; then
+  # Signal 0 sends nothing and asks the kernel the same question.
+  code=0
+  kill -0 "$PPID" 2>/dev/null || code=$?
+  check "the kernel refuses a signal that leaves this run" test "$code" -ne 0
+fi
+for boxed in test-hang-guard test-gate test-test-entry test-build-slot test-relaunch; do
+  # shellcheck disable=SC2016  # the line looked for, unexpanded
+  check "$boxed runs where its signals cannot leave the run" grep -qx '\. "$(dirname "$0")/signal-box.bash"' "scripts/$boxed.sh"
+done
 
 rm -f "$dir/sleeps" "$dir/go" "$dir/pgid"
 FAKE_EXIT=3 FAKE_SLEEP_FAIL=1 PATH="$fakes/sleepbin:$PATH" run 60 -- "$fakes/finish-late"

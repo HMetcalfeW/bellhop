@@ -61,6 +61,24 @@ run_dir=""
 sample_out=""
 sample_pid=""
 
+# Bash 3.2 keeps what a builtin failed to write and flushes it into a later $(...), where the guard reads its
+# lists of pids. So a diagnostic is written by another program, whose buffer ends with it.
+say() { /usr/bin/printf '%s\n' "$*" || true; }
+
+# Only a whole number above 1 is ever signalled, as a pid or as a group: 0 is the guard's own group, 1 is
+# launchd, whose descendants are every process, -1 is everything, and any other word means a captured list
+# holds something else.
+send() { # SIG PID|-PGID...
+  local sig="$1" target list=""
+  shift
+  for target in "$@"; do
+    case "${target#-}" in ''|*[!0-9]*|0*|1) continue ;; esac
+    list="$list $target"
+  done
+  # shellcheck disable=SC2086  # a list of pids
+  [ -z "$list" ] || kill -"$sig" -- $list 2>/dev/null || true
+}
+
 # Names with more "started" lines than "passed after" or "failed after" lines. Counted, not paired, since
 # two suites may share a test name. `Test run` and `Test case` lines are not tests.
 unfinished_from_console() {
@@ -178,7 +196,7 @@ descendants() { # ROOTS
   local listing
   listing="$(ps -axo pid=,ppid= 2>/dev/null)" || return 0
   awk -v roots="$1" '
-    BEGIN { n = split(roots, root, " "); for (i = 1; i <= n; i++) mark[root[i]] = 1 }
+    BEGIN { n = split(roots, root, " "); for (i = 1; i <= n; i++) if (root[i] ~ /^[0-9]+$/ && root[i] > 1) mark[root[i]] = 1 }
     { parent[$1] = $2; pids[++count] = $1 }
     END {
       do {
@@ -212,17 +230,17 @@ sample_stacks() {
   [ "$(uname -s 2>/dev/null)" = Darwin ] || return 0
   local tool="${BELLHOP_HANG_SAMPLE-sample}" target pid name total status=0 cut_off=0 cap=2000
   if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "sample skipped: '$tool' not found"
+    say "sample skipped: '$tool' not found"
     return 0
   fi
   target="$(sample_target)" || target=""
   if [ -z "$target" ]; then
-    echo "sample skipped: no swiftpm-testing-helper or xctest process under the command"
+    say "sample skipped: no swiftpm-testing-helper or xctest process under the command"
     return 0
   fi
   read -r pid name <<<"$target"
   if ! sample_out="$(mktemp "${TMPDIR:-/tmp}/bellhop-hang-sample.XXXXXXXX")"; then
-    echo "sample skipped: no temporary file"
+    say "sample skipped: no temporary file"
     sample_out=""
     return 0
   fi
@@ -235,20 +253,20 @@ sample_stacks() {
   done
   if kill -0 "$sample_pid" 2>/dev/null; then
     cut_off=1
-    kill -KILL "$sample_pid" 2>/dev/null || true
+    send KILL "$sample_pid"
   fi
   wait "$sample_pid" 2>/dev/null || status=$?
   sample_pid=""
   if [ "$cut_off" -eq 1 ]; then
-    echo "sample of $name (pid $pid) stopped: no result within $((sample_seconds + 10)) s"
+    say "sample of $name (pid $pid) stopped: no result within $((sample_seconds + 10)) s"
   elif [ "$status" -ne 0 ]; then
-    echo "sample of $name (pid $pid) failed (exit $status)"
+    say "sample of $name (pid $pid) failed (exit $status)"
   else
-    echo "--- sample of $name (pid $pid), $sample_seconds s: begin ---"
+    say "--- sample of $name (pid $pid), $sample_seconds s: begin ---"
     head -n "$cap" "$sample_out" || true
     total="$(wc -l <"$sample_out" | tr -d ' ')"
-    if [ "$total" -gt "$cap" ]; then echo "... and $((total - cap)) more lines not shown"; fi
-    echo "--- sample of $name (pid $pid): end ---"
+    if [ "$total" -gt "$cap" ]; then say "... and $((total - cap)) more lines not shown"; fi
+    say "--- sample of $name (pid $pid): end ---"
   fi
   rm -f "$sample_out"
   sample_out=""
@@ -274,7 +292,7 @@ stop_group() {
       [ "$pass" -ne 1 ] || targets="-$leader $seen $fresh"
       seen="$seen $fresh"
       # shellcheck disable=SC2086  # $targets is a list of pids
-      [ -z "${targets// /}" ] || kill -"$sig" -- $targets 2>/dev/null || true
+      send "$sig" $targets
       # shellcheck disable=SC2086
       all_gone $seen && return 0
       sleep 0.2 || true
@@ -290,7 +308,7 @@ stop_leftovers() {
   for sig in TERM KILL; do
     for pass in $(seq 25); do
       kill -0 -- "-$group" 2>/dev/null || return 0
-      kill -"$sig" -- "-$group" 2>/dev/null || true
+      send "$sig" "-$group"
       sleep 0.1 || true
     done
   done
@@ -348,12 +366,12 @@ sweep_run_dir() {
     pids="$(run_pids | tr '\n' ' ')"
     [ -n "$pids" ] || return 0
     # shellcheck disable=SC2086  # $pids is a list of pids
-    kill -TERM $pids 2>/dev/null || true
+    send TERM $pids
     sleep 0.2
   done
   pids="$(run_pids | tr '\n' ' ')"
   # shellcheck disable=SC2086
-  [ -z "$pids" ] || kill -KILL $pids 2>/dev/null || true
+  send KILL $pids
 }
 
 # Every way out runs this: a running command is stopped, then the run directory is swept. Errexit is off so no
@@ -365,7 +383,7 @@ cleanup() {
   trap '' HUP INT TERM
   set +e
   rm -f "$log" ${sample_out:+"$sample_out"}
-  [ -z "$sample_pid" ] || kill -KILL "$sample_pid" 2>/dev/null
+  send KILL "$sample_pid"
   if [ -n "$leader" ]; then
     if kill -0 -- "-$leader" 2>/dev/null; then
       stop_group
@@ -428,10 +446,11 @@ while kill -0 "$leader" 2>/dev/null; do
   if [ "$armed" -eq 1 ] && [ "$silent" -ge $((limit * 5)) ]; then
     # A command that ended during the last tick has not hung.
     kill -0 "$leader" 2>/dev/null || break
-    echo "FAIL: no output for $limit s" >&2 || true
+    say "FAIL: no output for $limit s" >&2 || true
     sample_stacks >&2 || true
     stop_group || true
-    report >&2 || true
+    # In a pipeline, so that what cannot be written is buffered in a subshell that ends here.
+    report | cat >&2 || true
     settled=1
     exit 124
   fi

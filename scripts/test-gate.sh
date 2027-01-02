@@ -2,6 +2,8 @@
 # Tests scripts/gate.sh with a fake swift, test command and gh: no build, no launch, never GitHub (stubs sit
 # first on PATH, so a regression cannot reach the real gh or swift).
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 # The throwaway repo's commit must not pick up the owner's signing, hooks or identity.
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
 # Runs nested inside test.sh and gate.sh, which export these; gate.sh reads some of them.

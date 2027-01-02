@@ -2,6 +2,8 @@
 # Tests scripts/relaunch.sh against fake pgrep, ps, kill and open, then against throwaway
 # processes under a made-up name. Never touches the real app.
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/relaunch.sh"
 # shellcheck source=/dev/null
@@ -40,6 +42,7 @@ case "$FAKE_MODE" in
 esac
 [ "$alive" -eq 1 ] && echo 1001
 [ -n "${FAKE_RENDER:-}" ] && echo 2002
+[ -z "${FAKE_EXTRA:-}" ] || printf '%s\n' $FAKE_EXTRA
 [ "$alive" -eq 1 ] || [ -n "${FAKE_RENDER:-}" ]
 STUB
 # ps: only `ps -ww -o args= -p PID`; prints the command line recorded for PID, or fails like ps
@@ -85,6 +88,7 @@ run() {
   echo "/work/.build/release/bellhop-fake --snapshot /work/shots" > "$dir/args.2002"
   code=0
   out="$(PATH="$fakes:$PATH" FAKE_DIR="$dir" FAKE_MODE="$mode" FAKE_OPEN_FAILS="$fails" \
+    FAKE_EXTRA="${FAKE_EXTRA:-}" \
     FAKE_RENDER="${FAKE_RENDER:-}" FAKE_KILL_FAILS="${FAKE_KILL_FAILS:-}" BELLHOP_KILL="$fakes/kill" \
     BELLHOP_UID=4242 \
     BELLHOP_PROC=bellhop-fake BELLHOP_OPEN="$fakes/open" BELLHOP_POLL=0.01 \
@@ -110,6 +114,9 @@ run exits_after_2 0 stop
 check "stop lists islands for the user and exact name" grep -qx -- '-u 4242 -x bellhop-fake' "$dir/pgrep.log"
 check "stop signals the island by pid" test "$(kills)" = "-TERM 1001"
 check "stop never kills by name" test ! -e "$dir/pkill.log"
+
+FAKE_EXTRA='0 1 -1 007 12x ignored' run exits_after_2 0 stop
+check "stop never probes or signals 0, 1, -1 or a word" test "$(kills)" = "-TERM 1001"
 
 run exits_after_3 0 stop
 check "stop waits for slow exit" test "$code" -eq 0 -a "$(polls)" -ge 4

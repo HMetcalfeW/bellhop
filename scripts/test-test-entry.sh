@@ -2,6 +2,8 @@
 # Tests scripts/test.sh with a fake swift and fake stage scripts: no build, no real suite, no real homes.
 # --caller-env runs only caller_env_cases, as its own nested run does.
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 cd "$(dirname "$0")/.."
 only_caller_env=0
 case "${1:-}" in
