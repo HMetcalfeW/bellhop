@@ -54,6 +54,7 @@ running() {
 signal_islands() {
   local pid
   for pid in $(islands); do
+    case "$pid" in ''|*[!0-9]*|0*|1) continue ;; esac
     "$KILL" "-$1" "$pid" 2>/dev/null || true
   done
 }

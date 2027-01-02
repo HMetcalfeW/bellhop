@@ -9,8 +9,14 @@ PIDS="${TMPDIR:-/tmp}/bellhop-demo.pids"
 P="$HOME/Projects"
 
 if [ "${1:-}" = "clear" ]; then
-  # shellcheck disable=SC2046 # the pid file holds one pid per line; each must be its own argument
-  [ -f "$PIDS" ] && kill $(cat "$PIDS") 2>/dev/null || true
+  if [ -f "$PIDS" ]; then
+    # Only a demo sleeper is stopped: the file may be old, and its pids someone else's by now.
+    while read -r pid; do
+      case "$pid" in ''|*[!0-9]*|0*|1) continue ;; esac
+      name="$(ps -o ucomm= -p "$pid" 2>/dev/null || true)"
+      [ "${name%% *}" != sleep ] || kill "$pid" 2>/dev/null || true
+    done < "$PIDS"
+  fi
   rm -f "$PIDS"
   for i in 1 2 3 4; do
     echo "{\"session_id\":\"demo-$i\",\"hook_event_name\":\"SessionEnd\"}" | "$HOOK"

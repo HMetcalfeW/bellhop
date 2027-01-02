@@ -3,6 +3,8 @@
 #   scripts/test-ci-changes.sh
 # BELLHOP_CI_CHANGES_SCRIPT points at another copy of the script, to prove a test fails without a rule.
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="${BELLHOP_CI_CHANGES_SCRIPT:-$ROOT/scripts/ci-changes.sh}"

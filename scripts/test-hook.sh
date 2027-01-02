@@ -2880,8 +2880,12 @@ for inherit in 0 1; do
   check "exec after listen (inherited $inherit): the hook connected and sent nothing (refused after the connect)" test "$(cat "$T/exec.conns")" = "accepted, 0 bytes received"
   check "exec after listen (inherited $inherit): the answerer never saw the request" bash -c "! grep -q s-await '$T/exec.out'"
   check "exec after listen (inherited $inherit): the parent really is the expected executable now" test "$(ps -o comm= -p $EXECPEER | sed 's|.*/||')" = "expected-app"
-  # shellcheck disable=SC2046 # exec.pids holds one pid per line; each must be its own argument
-  kill $EXECPEER $(cat "$T/exec.pids") 2>/dev/null; wait $EXECPEER 2>/dev/null; rm -f "$DSOCK"
+  # exec.pids holds one pid per line. Only a whole number above 1 is signalled.
+  for p in $EXECPEER $(cat "$T/exec.pids"); do
+    case "$p" in ''|*[!0-9]*|0*|1) continue ;; esac
+    kill "$p" 2>/dev/null
+  done
+  wait $EXECPEER 2>/dev/null; rm -f "$DSOCK"
 done
 
 echo "== await: no app, dead socket, silence"

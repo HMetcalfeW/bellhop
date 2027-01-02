@@ -19,10 +19,12 @@ mkdir -p "$fakes"
 # Fakes that outlive a failed guard must not outlive the test.
 # shellcheck disable=SC2329  # invoked through the EXIT trap
 cleanup() {
-  local f
+  local f pid
   for f in "$dir"/*.pid; do
     [ -e "$f" ] || continue
-    kill -KILL "$(cat "$f")" 2>/dev/null || true
+    pid="$(cat "$f")"
+    case "$pid" in ''|*[!0-9]*|0*|1) continue ;; esac
+    kill -KILL "$pid" 2>/dev/null || true
   done
   rm -rf "$dir"
 }
@@ -913,7 +915,9 @@ check "a hang whose diagnostics cannot be written removes the run directory" run
 forget fake grandchild
 
 # An error output that takes a redirect and fails every write: bash 3.2 keeps what it could not write, and a
-# message that reached a list of pids named process 1. The recorder stops sending at the first such word.
+# message that reached a list of pids named processes. The limit is 3 and the command prints 4099999, so a word of
+# the guard's messages or of its report shows up as a target. The recorder stops sending at the first word that
+# is no pid a test process can have (macOS restarts its pids at 100).
 cat > "$dir/record-kill.bash" <<'STUB'
 kill() {
   if [ "${1:-}" != -0 ]; then
@@ -921,7 +925,7 @@ kill() {
     printf '%s\n' "$*" >>"$FAKE_DIR/signals"
     for word in "${@:2}"; do
       [ "$word" != -- ] || continue
-      case "${word#-}" in ''|*[!0-9]*|0|1) : >"$FAKE_DIR/broad" ;; esac
+      case "${word#-}" in ''|*[!0-9]*) : >"$FAKE_DIR/broad" ;; *) [ "${word#-}" -ge 100 ] || : >"$FAKE_DIR/broad" ;; esac
     done
     [ ! -e "$FAKE_DIR/broad" ] || return 0
   fi
@@ -934,15 +938,18 @@ cat > "$fakes/brief" <<'STUB'
 "$FAKE_DIR/fakes/record" fake $$
 /bin/sleep 60 &
 "$FAKE_DIR/fakes/record" grandchild $!
+echo "armed 4099999"
 exec /bin/sleep 60
 STUB
 link_fakes "$fakes/brief"
 rm -f "$dir/tmpdir" "$dir/signals" "$dir/broad"
 code=0
-BASH_ENV="$dir/record-kill.bash" BELLHOP_TEST_HANG_SECONDS=1 FAKE_DIR="$dir" /bin/bash "$GUARD" -- "$fakes/brief" >"$dir/out" 2</dev/null </dev/null || code=$?
+BASH_ENV="$dir/record-kill.bash" BELLHOP_TEST_HANG_SECONDS=3 FAKE_DIR="$dir" /bin/bash "$GUARD" --after armed -- "$fakes/brief" \
+  >"$dir/out" 2</dev/null </dev/null || code=$?
 check "a hang with an unwritable error output exits 124" code_is 124
 check "a hang with an unwritable error output signals something" test -s "$dir/signals"
 check "a hang with an unwritable error output signals only pids above 1" test ! -e "$dir/broad"
+check "no word of the guard's messages or report is signalled" not grep -qwE '3|4099999' "$dir/signals"
 check "a hang with an unwritable error output stops the command" gone fake
 check "a hang with an unwritable error output stops its grandchild" gone grandchild
 forget fake grandchild
@@ -959,15 +966,40 @@ check "nothing is signalled when no word is a pid" test -z "$(sent_for 0 1 -1 FA
 check "0, 1 and words are never roots of the processes to stop" test -z "$(found_under '0 1 -1 FAIL: 1x')"
 check "a pid's descendants are found" test "$(found_under 50)" = "60 "
 
+# shellcheck disable=SC2329
+picked_for() { # RUN_DIR
+  ( eval "$(sed -n '/^run_pids() {/,/^}/p' "$GUARD")"
+    ancestors() { :; }; descendants() { :; }
+    ps() { printf '%s\n' "77 1 /usr/libexec/daemon" "88 1 tail -f /tmp/bellhop-run.abc123/log"; }
+    # shellcheck disable=SC2034  # read by the function under test
+    run_dir="$1"; run_pids | tr '\n' ' ' )
+}
+check "an orphan that names the run directory is swept" test "$(picked_for /tmp/bellhop-run.abc123)" = "88 "
+check "an unset or wrong run directory sweeps nothing" \
+  test -z "$(picked_for '')$(picked_for /)$(picked_for /tmp)$(picked_for /usr)"
+
+# The same rule in the other script that signals a captured list: check-banned's own tests.
+# shellcheck disable=SC2329  # the stubs are called by the function under test
+stopped_jobs() {
+  ( eval "$(sed -n '/^stop_checks() {/,/^}/p' scripts/test-check-banned.sh)"
+    alive=1
+    jobs() { [ "$1" != -p ] || printf '%s\n' 0 1 -1 passed 4099999; }
+    kill() { if [ "$1" = -0 ]; then [ "$alive" = 1 ]; return; fi; printf '%s;' "$*"; alive=0; }
+    stop_checks )
+}
+check "the check-banned tests' cleanup signals only whole numbers above 1" test "$(stopped_jobs)" = "-TERM -- -4099999;"
+
 if [ "$(uname -s)" = Darwin ]; then
   # Signal 0 sends nothing and asks the kernel the same question.
   code=0
   kill -0 "$PPID" 2>/dev/null || code=$?
   check "the kernel refuses a signal that leaves this run" test "$code" -ne 0
 fi
-for boxed in test-hang-guard test-gate test-test-entry test-build-slot test-relaunch; do
+# Every test script, but the two that start sandboxes of their own and so cannot be run inside one.
+for suite in scripts/test-*.sh; do
+  case "$suite" in scripts/test-hook.sh|scripts/test-worktree.sh) continue ;; esac
   # shellcheck disable=SC2016  # the line looked for, unexpanded
-  check "$boxed runs where its signals cannot leave the run" grep -qx '\. "$(dirname "$0")/signal-box.bash"' "scripts/$boxed.sh"
+  check "$suite runs where its signals cannot leave the run" grep -qx '\. "$(dirname "$0")/signal-box.bash"' "$suite"
 done
 
 rm -f "$dir/sleeps" "$dir/go" "$dir/pgid"

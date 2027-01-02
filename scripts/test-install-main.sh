@@ -2,6 +2,8 @@
 # Tests scripts/install-main.sh against a throwaway repo whose scripts/build.sh is a fake that only
 # logs. The real build, install, relaunch and app are never run or touched.
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/install-main.sh"
 # shellcheck source=/dev/null

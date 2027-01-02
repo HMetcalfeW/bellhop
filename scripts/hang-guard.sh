@@ -346,6 +346,8 @@ ancestors() {
 # shellcheck disable=SC2329  # reached through the EXIT trap
 run_pids() {
   local skip tree listing candidates pid ppid args
+  # An empty or wrong directory name would match every orphan on the machine.
+  case "$run_dir" in /tmp/bellhop-run.??????) ;; *) return 0 ;; esac
   listing="$(ps -axo pid=,ppid=,args= 2>/dev/null)" || return 0
   candidates="$(grep -F -f <(printf '%s\n' "$run_dir/") <<<"$listing")" || true
   [ -n "$candidates" ] || return 0

@@ -249,13 +249,16 @@ stop_step() { # STATUS
     [ -z "$step_group" ] || kill -0 -- "-$step_group" 2>/dev/null || step_group=""
     if list_step; then
       unread=0
-      while read -r pid _; do [ -z "$pid" ] || pids="$pids $pid"; done <<<"$listed"
+      while read -r pid _; do case "$pid" in ''|*[!0-9]*|0*|1) ;; *) pids="$pids $pid" ;; esac; done <<<"$listed"
       # shellcheck disable=SC2086  # a list of pids
       [ -z "$pids" ] || { more=1; kill -TERM $pids 2>/dev/null || true; }
     elif [ "$unread" -lt 50 ]; then
       # Without start times a listed pid cannot be told from a reused one, so none is signalled. The tries are
       # counted so that a ps that keeps failing cannot hold the gate.
-      while read -r pid _; do [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || pids="$pids $pid"; done <<<"$listed"
+      while read -r pid _; do
+        case "$pid" in ''|*[!0-9]*|0*|1) continue ;; esac
+        ! kill -0 "$pid" 2>/dev/null || pids="$pids $pid"
+      done <<<"$listed"
       [ -z "$pids" ] || { more=1; unread=$((unread + 1)); }
     fi
     if [ -n "$step_group" ]; then
