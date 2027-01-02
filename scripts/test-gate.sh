@@ -165,6 +165,7 @@ STUB
 # then-empty, where later listings fail or print nothing), or with another one (reused), as if the pid had
 # passed to a new process since. regrouped: the listings after the first show the bystander in the step's group.
 # ghost: the first twelve listings have a child of the step that has already ended: no process can have its pid.
+# heir: as ghost, and the later ones show the bystander, for as long as it lives, as a child of that one.
 cat > "$fakes/listing/ps" <<'STUB'
 #!/bin/bash
 case "$*" in *lstart=*) ;; *) exec /bin/ps "$@" ;; esac
@@ -181,6 +182,14 @@ case "$FAKE_PS" in
                $1 == other { $3 = step }
                { print }'
              exit 0 ;;
+  heir) other="$(cat "$FAKE_DIR/bystander.pid")"
+        /bin/ps "$@" | awk -v other="$other" -v heir="$([ "$n" -le 12 ] || echo 99999)" '
+          $1 == other && heir { $2 = heir }
+          { print }'
+        if [ "$n" -le 12 ] || kill -0 "$other" 2>/dev/null; then
+          echo "99999 $(cat "$FAKE_DIR/step.pid") 99999 Thu Jan  1 00:00:00 2026"
+        fi
+        exit 0 ;;
   ghost) /bin/ps "$@"
          [ "$n" -gt 12 ] || echo "99999 $(cat "$FAKE_DIR/step.pid") 99999 Thu Jan  1 00:00:00 2026"
          exit 0 ;;
@@ -990,21 +999,23 @@ said_lines() { grep -c 'gate.sh: still waiting for' "$dir/bg.log" || true; }
 names() { grep -Eq "still waiting for (.*, )?$(cat "$dir/$1.pid") \\([^ )]+\\).* to end; any build slot stays held until then\$" "$dir/bg.log"; }
 # What a stop that has to wait says, and what cannot cut it short.
 wait_checks() {
-  local t="[$interp]" what
+  local t="[$interp]" step what
 
-  what="$t a second signal while the gate stops a step"
-  start_step build
-  kill -TERM "$gate_pid"
-  until_true told_or_gone told || true
-  kill -HUP "$gate_pid"
-  [ "$int_ignored" = True ] || kill -INT "$gate_pid"
-  until_true said_or_gone || true
-  check "$what does not end the gate" alive "$gate_pid"
-  check "$what: the slot stays held" slot_is_held
-  check "$what: the step is not told again" test "$(lines_in told)" -eq 1
-  check "$what: a step that stays is named" names step
-  finish_step
-  check "$what does not change the exit status" test "$code" -eq 143
+  for step in build test render; do
+    what="$t a second signal while the gate stops the $step"
+    start_step "$step"
+    kill -TERM "$gate_pid"
+    until_true told_or_gone told || true
+    kill -HUP "$gate_pid"
+    [ "$int_ignored" = True ] || kill -INT "$gate_pid"
+    until_true said_or_gone || true
+    check "$what does not end the gate" alive "$gate_pid"
+    check "$what: the slot stays held" slot_is_held
+    check "$what: the step is not told again" test "$(lines_in told)" -eq 1
+    check "$what: a step that stays is named" names step
+    finish_step
+    check "$what does not change the exit status" test "$code" -eq 143
+  done
 
   what="$t a stop that leaves nothing behind"
   FAKE_HANG_TREE=ends start_step build
@@ -1022,6 +1033,16 @@ wait_checks() {
   check "$what exits 143" test "$code" -eq 143
   check "$what had time for the line" test "$(lines_in listings.log)" -gt 12
   check "$what does not name it" test "$(said_lines)" -eq 0
+
+  what="$t a process first listed after the line was due"
+  FAKE_PS=heir FAKE_PATH_PREFIX="$fakes/listing" FAKE_HANG_TREE=ends start_step build
+  start_bystander bystander
+  kill -TERM "$gate_pid"
+  until_true said_or_gone || true
+  check "$what is still named" names bystander
+  finish_step
+  check "$what: the gate exits 143" test "$code" -eq 143
+  until_true members_gone bystander || true
 
   what="$t a step's group that has emptied"
   FAKE_PS=regrouped BASH_ENV="$fakes/reused-group" FAKE_PATH_PREFIX="$fakes/listing" FAKE_HANG_TREE=own start_step build
@@ -1069,6 +1090,10 @@ stderr_checks() {
   code=0
   out="$(gate --post-status 2>&-)" || code=$?
   check "$t the gate passes with its stderr closed" test "$code" -eq 0
+  fresh
+  code=0
+  out="$(gate --runs 0 2>&-)" || code=$?
+  check "$t with its stderr closed, the gate refuses as it does with it open" refused
 }
 # A caller may start the gate with SIGINT ignored, as a shell does for a background job.
 ignored_int_checks() {

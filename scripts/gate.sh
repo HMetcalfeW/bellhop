@@ -35,8 +35,9 @@
 #
 # Test seams (scripts/test-gate.sh only): BELLHOP_GATE_SWIFT, BELLHOP_GATE_TEST and BELLHOP_GATE_GH.
 set -euo pipefail
-# With stderr closed, a file opened later would become it, and it could not be copied for a step.
-[ -e /dev/fd/2 ] || exec 2>/dev/null
+# With stderr closed, every message would fail and end the gate with the wrong status. Whether it is open is not
+# enough to ask: bash 5.3 then reads this script through fd 2.
+: >>/dev/fd/2 || exec 2>/dev/null
 
 slot_command="scripts/gate.sh${*:+ $*}"
 usage() { echo "Usage: scripts/gate.sh [--out NEW_DIR] [--runs N] [--post-status]   (NEW_DIR must not exist yet, or be empty)" >&2; exit 2; }
