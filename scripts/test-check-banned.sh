@@ -160,8 +160,8 @@ EOF
     FAIL=$((FAIL + 1)); echo "FAIL - Ctrl-C did not stop the running checks (exit $rc, left '$left')"
   fi
 
-  # The check takes its time to stop, and a second Ctrl-C comes meanwhile. It ends by itself once the folder is
-  # gone, or after about a minute, so a run that is cut off leaves no check behind.
+  # The check takes its time to stop, and a second Ctrl-C comes meanwhile. If nothing stops it, it ends once the
+  # folder is gone or after 600 pauses, a few minutes at most.
   cat >"$TMP/slow.sh" <<'EOF'
 tries=0
 pause() { [ -d "$STUCK" ] && [ $((tries += 1)) -le 600 ] || exit 1; sleep 0.1; }
@@ -182,6 +182,10 @@ EOF
   else
     FAIL=$((FAIL + 1)); echo "FAIL - a second Ctrl-C cut the cleanup short ($stopping checks told to stop, left '$left')"
   fi
+else
+  # Only one check: if the run that started this one is killed, nothing interrupts this one, and it must end soon.
+  run_check "" "$TMP/out.fake" || true
+  exit 1
 fi
 
 # The signal check (d) needs the one file that may signal, and every pinned file with its pinned lines:
