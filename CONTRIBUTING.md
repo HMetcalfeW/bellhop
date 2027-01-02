@@ -235,14 +235,18 @@ release; see [MAINTAINERS.md](MAINTAINERS.md).
    select the certificate and its private key, and export both as a `.p12` with a password.
 2. **Notary key.** In App Store Connect (Users and Access, Integrations), create a team API key with
    the Developer role. Download the `.p8` once, and note the key ID and the issuer ID.
-3. **Tap token.** Create a fine-grained personal access token limited to `HMetcalfeW/homebrew-bellhop`
-   with Contents: read and write.
+3. **Tap GitHub App.** Use the `homebrew-cartographer` GitHub App shared by Cartographer and
+   Doorman. In its installation settings, include `HMetcalfeW/homebrew-bellhop` alongside the
+   existing selected repositories and verify the App has Contents set to Read and write. Use the
+   App's Client ID and a private key. The private key can authenticate for all of the App's
+   installations. Bellhop's per-release token is limited to the Bellhop tap.
 4. **Release protections.** In Settings, enable immutable releases. In Settings, Rules, create a
    tag ruleset targeting all tags that restricts creations, updates and deletions, and blocks force
    pushes. Restrict bypass to the release maintainer. A tag push runs the workflow from the tagged
    commit. Protecting every tag matters because a release marked latest controls the feed URL.
 5. **Environment.** In the repo's Settings, Environments, create `release`. Add yourself as a
-   required reviewer and restrict deployment to tags matching `v*`.
+   required reviewer and restrict deployment to tags matching `v*`. Add the Client ID as the
+   `HOMEBREW_APP_CLIENT_ID` environment variable.
 6. **Secrets.** Add each one to the `release` environment, reading the value from a file or the
    clipboard so it never appears in a terminal history or a chat:
 
@@ -254,7 +258,7 @@ release; see [MAINTAINERS.md](MAINTAINERS.md).
    | `NOTARY_API_KEY_P8_BASE64` | the `.p8`, as `base64 -i AuthKey.p8` |
    | `NOTARY_API_KEY_ID` | the key ID |
    | `NOTARY_API_ISSUER_ID` | the issuer ID |
-   | `HOMEBREW_TAP_TOKEN` | the tap token |
+   | `HOMEBREW_APP_PRIVATE_KEY` | the GitHub App's private key in PEM format |
    | `SPARKLE_ED_PRIVATE_KEY` | the Sparkle private signing key, piped directly from Keychain below |
 
    ```sh
@@ -360,9 +364,11 @@ requires the tag's commit to be on `main`, the version to match `Info.plist`, an
 build to exceed the latest release. It stops if a release already exists for the tag or the latest
 release cannot be determined.
 A tag pushed on a branch that edits the workflow could skip that guard, so the tag ruleset (setup
-step 4) and your check before approving are what stop that. The release publishes the ZIP, its
-checksum and the signed `appcast.xml` together as the latest stable release. It checks the stable
-feed byte for byte before pushing `Casks/bellhop.rb` to the tap.
+step 4) and your check before approving are what stop that. After signing and notarization, the
+release job must obtain a short-lived GitHub App token scoped to `HMetcalfeW/homebrew-bellhop`
+with Contents write access before it can publish. It publishes the ZIP, its checksum and the
+signed `appcast.xml` together as the latest stable release. It checks the stable feed byte for byte
+before using the token to push `Casks/bellhop.rb` to the tap.
 
 ### If a run fails
 
@@ -381,6 +387,8 @@ feed byte for byte before pushing `Casks/bellhop.rb` to the tap.
 - If "Import the Developer ID certificate" fails the identity check, the runner may lack Apple's
   Developer ID G2 intermediate certificate. Export the `.p12` with the chain, or import the
   intermediate from Apple's PKI page (apple.com/certificateauthority) in that step.
+- If "Get a token for the Homebrew tap" fails, check the Client ID and PEM in the `release`
+  environment and verify the App installation and Contents permission on the tap.
 - To release by hand instead, follow the next two sections.
 
 If the private Sparkle key and its backups are lost, create a new key, merge its public half, set

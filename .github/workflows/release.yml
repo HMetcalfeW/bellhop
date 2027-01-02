@@ -113,6 +113,7 @@ jobs:
     # Notarization usually takes minutes but can queue for much longer.
     timeout-minutes: 90
     permissions:
+      # No id-token permission, so missing App credentials fail before publication.
       contents: write
     env:
       NOTARY_PROFILE: bellhop-release
@@ -198,6 +199,17 @@ jobs:
             env -u SPARKLE_ED_PRIVATE_KEY \
               scripts/sign-update.sh "build/releases/Bellhop-$VERSION-$BUILD.zip" "$RUNNER_TEMP/appcast.xml"
 
+      # Check the tap credentials and scope before publication, after the long notary wait.
+      - name: Get a token for the Homebrew tap
+        id: tap
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
+          owner: HMetcalfeW
+          repositories: homebrew-bellhop
+          permission-contents: write
+
       - name: Publish the GitHub release
         shell: bash
         env:
@@ -240,7 +252,7 @@ jobs:
       - name: Update the Homebrew tap
         shell: bash
         env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_TOKEN: ${{ steps.tap.outputs.token }}
         run: |
           set -euo pipefail
           header="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64)"
