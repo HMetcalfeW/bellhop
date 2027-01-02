@@ -121,6 +121,31 @@ patch="$(find "$wts/_removed-patches" -name 'dirty-*.patch' | head -n 1)"
 check "the patch holds the local change" grep -q '^+changed' "$patch"
 check "the base commit is recorded" test -s "${patch%.patch}.base"
 
+# The owner's own diff settings must not decide what a patch holds.
+printf '#!/bin/sh\necho useless\n' >"$dir/ext-diff"
+printf '#!/bin/sh\ntr a-z A-Z <"$1"\n' >"$dir/upper"
+chmod +x "$dir/ext-diff" "$dir/upper"
+mkdir -p "$dir/proj/.git/info"
+for setting in "diff.external $dir/ext-diff" "diff.up.textconv $dir/upper" "color.ui always" "color.diff always" \
+  "diff.noprefix true" "diff.srcPrefix x/y/" "diff.dstPrefix x/y/" "diff.context 0"; do
+  key="${setting%% *}"
+  git -C "$dir/proj" config "$key" "${setting#* }"
+  echo 'a.txt diff=up' >"$dir/proj/.git/info/attributes"
+  wt new "$key" "feat/$key"
+  echo changed >>"$wts/$key/a.txt"
+  git -C "$wts/$key" add a.txt
+  wt role "$key" copy
+  check "with $key set, a role still gets the staged change" grep -qx changed "$wts/$key-copy/a.txt"
+  wt clean "$key" --save-dirty --apply
+  patch="$(find "$wts/_removed-patches" -name "$key-*.patch" | head -n 1)"
+  check "with $key set, the patch still holds the local change" grep -q '^+changed' "$patch"
+  # The copy has the change, so a patch that can be taken back out of it can be applied.
+  check "with $key set, the patch can be applied" git -C "$wts/$key-copy" apply --check -R "$patch"
+  git -C "$dir/proj" worktree remove --force "$wts/$key-copy"
+  git -C "$dir/proj" config --unset "$key"
+  rm "$dir/proj/.git/info/attributes"
+done
+
 wt new untracked feat/untracked
 echo x > "$wts/untracked/new.txt"
 wt clean untracked --apply
@@ -297,6 +322,273 @@ kill "$sym_pid" 2>/dev/null || true
 wait "$sym_pid" 2>/dev/null || true
 wt_sym clean symbusy --apply
 check "symlinked worktree is cleaned once the process exits" test "$code" -eq 0 -a ! -e "$wts/symbusy"
+
+# list and the clean dry run remove nothing, so one lsof snapshot serves every worktree. --apply looks
+# again before each removal. The fake reports BUSY_CWD as a cwd, only once BUSY_ONCE_GONE is absent.
+mkdir -p "$dir/fake-lsof-script"
+cat > "$dir/fake-lsof-script/lsof" <<'STUB'
+#!/bin/bash
+[ -z "${LSOF_LOG:-}" ] || echo run >>"$LSOF_LOG"
+printf 'p1\nfcwd\nn/\n'
+if [ -n "${BUSY_CWD:-}" ] && [ ! -e "${BUSY_ONCE_GONE:-/nonexistent}" ]; then
+  printf 'p2\nfcwd\nn%s\n' "$BUSY_CWD"
+fi
+STUB
+chmod +x "$dir/fake-lsof-script/lsof"
+lsof_log="$dir/lsof.log"
+# wt_lsof ARGS... : wt with the scripted lsof, counting its runs.
+wt_lsof() {
+  rm -f "$lsof_log"
+  LSOF_LOG="$lsof_log" PATH="$dir/fake-lsof-script:$PATH" wt "$@"
+}
+# shellcheck disable=SC2329  # invoked through check
+lsof_runs() { [ "$(grep -c run "$lsof_log")" -eq "$1" ]; }
+# shellcheck disable=SC2329
+row_has() { grep -q " $2" <<<"$(grep -E "/$1 " <<<"$out")"; }
+# shellcheck disable=SC2329
+count_is() { [ "$(grep -c -- "$1" <<<"$out")" -eq "$2" ]; }
+# shellcheck disable=SC2329
+every_row_has() { local n; n="$(grep -c . <<<"$out")"; [ "$n" -ge 5 ] && count_is "$1" "$n"; }
+
+for n in act act-two act-three gone-first stays; do wt new "$n" "feat/$n"; done
+
+wt_lsof list
+check "list runs lsof exactly once for several worktrees" lsof_runs 1
+check "an idle list marks nothing ACTIVE" lacks " ACTIVE"
+BUSY_CWD="$wts/act" wt_lsof list
+check "ACTIVE is on the busy row" row_has act ACTIVE
+check "a busy worktree does not mark one whose name it prefixes" count_is " ACTIVE" 1
+BUSY_CWD="$wts/act-two/sub/dir" wt_lsof list
+check "a cwd below a worktree marks it ACTIVE" row_has act-two ACTIVE
+check "a worktree whose name is a prefix of the busy one stays idle" count_is " ACTIVE" 1
+
+PATH="$dir/fake-lsof-fail:$PATH" wt list
+check "a failing lsof marks every row lsof-err" every_row_has " lsof-err"
+check "a failing lsof marks no row ACTIVE" lacks " ACTIVE"
+PATH="$dir/fake-lsof-empty:$PATH" wt list
+check "an empty lsof marks every row lsof-err" every_row_has " lsof-err"
+check "an empty lsof marks no row ACTIVE" lacks " ACTIVE"
+mkdir -p "$dir/fake-lsof-partial"
+printf '#!/bin/bash\nprintf "p1\\nfcwd\\nn/\\n"\nexit 1\n' > "$dir/fake-lsof-partial/lsof"
+chmod +x "$dir/fake-lsof-partial/lsof"
+PATH="$dir/fake-lsof-partial:$PATH" wt list
+check "a failing lsof that printed cwds still marks every row lsof-err" every_row_has " lsof-err"
+
+listed="$(git -C "$dir/proj" worktree list --porcelain | sed -n 's/^worktree //p' | grep -vxF "$dir/proj")"
+wt_lsof list
+check "list keeps git's worktree order" test "$(awk '{print $1}' <<<"$out")" = "$listed"
+
+# The git commands of a row run inside its worktree, so the snapshot comes before all of them.
+mkdir -p "$dir/fake-order"
+printf '#!/bin/bash\necho lsof >>"$ORDER_LOG"\nprintf "p1\\nfcwd\\nn/\\n"\n' >"$dir/fake-order/lsof"
+printf '#!/bin/bash\n[ "${1:-}" != -C ] || [ "$2" = "%s" ] || echo row >>"$ORDER_LOG"\nexec "%s" "$@"\n' "$dir/proj" "$real_git" >"$dir/fake-order/git"
+chmod +x "$dir/fake-order/lsof" "$dir/fake-order/git"
+ORDER_LOG="$dir/order.log" PATH="$dir/fake-order:$PATH" wt list
+check "list takes its snapshot before any row" test "$(head -n 1 "$dir/order.log")" = lsof
+check "the rows' git commands were logged" grep -qx row "$dir/order.log"
+
+wt_lsof clean act act-two act-three
+check "a multi-name dry run succeeds" test "$code" -eq 0
+check "a dry run verifies every name" count_is "^Verified " 3
+check "a multi-name dry run runs lsof exactly once" lsof_runs 1
+BUSY_CWD="$wts/act-two" wt_lsof clean act act-two act-three
+check "a dry run refuses the busy name" has "A process is running in $wts/act-two"
+check "a dry run refuses only the busy name" has "1 of 3 not cleaned"
+PATH="$dir/fake-lsof-fail:$PATH" wt clean act act-two
+check "a dry run fails closed on every name when lsof fails" count_is "lsof failed" 2
+PATH="$dir/fake-lsof-empty:$PATH" wt clean act act-two
+check "a dry run fails closed on every name when lsof prints no cwds" count_is "lsof failed" 2
+
+BUSY_CWD="$wts/stays" BUSY_ONCE_GONE="$wts/gone-first" wt_lsof clean gone-first stays --apply
+check "apply removes the earlier, idle worktree" absent "$wts/gone-first"
+check "apply refuses one that became active after an earlier name was checked" \
+  has "A process is running in $wts/stays"
+check "the newly active worktree is kept" exists "$wts/stays"
+check "apply runs lsof again for each name" lsof_runs 2
+
+wt new pruned feat/pruned
+rm -rf "$wts/pruned"
+wt_lsof list
+check "a worktree whose directory is gone is listed as prunable" \
+  grep -qxF "$(printf '%-60s prunable' "$wts/pruned")" <<<"$out"
+check "no other row is listed as prunable" count_is " prunable" 1
+git -C "$dir/proj" worktree prune
+
+# A row that cannot be read fails the list, and never borrows another checkout's data. The main checkout, where
+# wt runs, is on main and dirty: what `git -C ""` would report.
+target="$wts/act"
+echo x >"$dir/proj/stray.txt"
+# target_row_lacks TEXT...: no line of target's row holds any TEXT.
+# shellcheck disable=SC2329  # invoked through check
+target_row_lacks() {
+  local row text
+  row="$(grep "^$target " <<<"$out" || true)"
+  for text in "$@"; do case "$row" in *"$text"*) return 1 ;; esac; done
+}
+# shellcheck disable=SC2329
+other_rows_listed() { grep -q "^$wts/stays .*feat/stays" <<<"$out"; }
+main_sha="$(git -C "$dir/proj" rev-parse --short HEAD)"
+
+# Fails BROKEN_SUB, with BROKEN_STATUS, when run in BROKEN_DIR.
+mkdir -p "$dir/fake-git-broken"
+cat >"$dir/fake-git-broken/git" <<STUB
+#!/bin/bash
+if [ "\${2:-}" = "\$BROKEN_DIR" ]; then
+  case " \$* " in *" \$BROKEN_SUB "*) exit "\${BROKEN_STATUS:-128}" ;; esac
+fi
+exec "$real_git" "\$@"
+STUB
+chmod +x "$dir/fake-git-broken/git"
+# break_git DIR SUB: list with that git command failing there.
+break_git() { BROKEN_DIR="$1" BROKEN_SUB="$2" PATH="$dir/fake-git-broken:$PATH" wt_lsof list; }
+for sub in "rev-parse --path-format=absolute --git-common-dir" status "rev-parse --short" symbolic-ref "rev-parse --verify --quiet HEAD"; do
+  break_git "$target" "$sub"
+  check "a failing git $sub fails the list" test "$code" -ne 0
+  check "a failing git $sub names the worktree" has "Could not read all of $target"
+  check "a failing git $sub still lists the other rows" other_rows_listed
+done
+break_git "$dir/proj" merge-tree
+check "a failing git merge-tree fails the list" test "$code" -ne 0
+check "a failing git merge-tree marks no row landed" lacks " landed"
+break_git "$dir/proj" 'rev-parse --verify --quiet origin/main^{tree}'
+check "an unreadable origin/main tree fails the list" test "$code" -ne 0
+check "an unreadable origin/main tree marks no row landed" lacks " landed"
+
+# BASH_ENV puts a pwd in the script's shell that fails, or says nothing, inside the target.
+printf 'pwd() { case "$PWD" in "%s") return "$PWD_STATUS" ;; esac; builtin pwd "$@"; }\n' "$target" >"$dir/pwd-env.sh"
+for status in 1 0; do
+  PWD_STATUS="$status" BASH_ENV="$dir/pwd-env.sh" wt_lsof list
+  check "a pwd that returns $status with no path fails the list" test "$code" -ne 0
+  check "a pwd that returns $status names the worktree" has "Could not resolve path: $target"
+  rows="$(cd "$dir/proj" && PWD_STATUS="$status" BASH_ENV="$dir/pwd-env.sh" "$SCRIPT" list 2>/dev/null)" || true
+  check "a pwd that returns $status still gives the worktree a row on stdout" \
+    grep -qxF "$(printf '%-60s %s %-32s%s' "$target" "" "(detached)" " lsof-err")" <<<"$rows"
+  check "a pwd that returns $status shows no other checkout's data" target_row_lacks "$main_sha" " main " dirty
+  check "a pwd that returns $status still lists the other rows" other_rows_listed
+done
+rm "$dir/proj/stray.txt"
+
+# A worktree that lost its .git is listed bare and the list goes on, even inside another checkout.
+git -C "$dir/proj" worktree add -q -b feat/nested "$dir/proj/nested" origin/main
+rm "$dir/proj/nested/.git" "$wts/act-three/.git"
+wt_lsof list
+check "a broken worktree does not fail the list" test "$code" -eq 0
+check "a broken worktree gets a bare row" \
+  grep -qxF "$(printf '%-60s %s %-32s%s' "$wts/act-three" "" "(detached)" "")" <<<"$out"
+check "a broken worktree inside a checkout does not show that checkout's data" \
+  grep -qxF "$(printf '%-60s %s %-32s%s' "$dir/proj/nested" "" "(detached)" "")" <<<"$out"
+mkdir "$dir/proj/nested/.git"
+git init -q "$wts/act-three"
+wt_lsof list
+check "an empty .git folder does not show the outer checkout's data" \
+  grep -qxF "$(printf '%-60s %s %-32s%s' "$dir/proj/nested" "" "(detached)" "")" <<<"$out"
+check "a clone in a worktree's place is not shown as that worktree" \
+  grep -qxF "$(printf '%-60s %s %-32s%s' "$wts/act-three" "" "(detached)" "")" <<<"$out"
+# The second clone is beside .git in the main checkout.
+for clone in "$dir/other-clone" "$dir/proj/mirror.git"; do
+  rm -rf "$wts/act-three"
+  git clone -q --bare "$dir/proj" "$clone"
+  git -C "$clone" worktree add -q -b feat/foreign "$wts/act-three"
+  wt_lsof list
+  check "a worktree of $(basename "$clone") in a worktree's place is not shown as that worktree" \
+    grep -qxF "$(printf '%-60s %s %-32s%s' "$wts/act-three" "" "(detached)" "")" <<<"$out"
+done
+rm -rf "$dir/proj/nested" "$wts/act-three" "$dir/other-clone" "$dir/proj/mirror.git"
+git -C "$dir/proj" worktree prune
+
+GIT_DIR="$dir/proj/.git/worktrees/act" wt_lsof list
+check "a git hook's GIT_DIR does not change the other rows" other_rows_listed
+wt_lsof list
+plain="$out"
+for var in "GIT_INDEX_FILE=$dir/no-index" "GIT_WORK_TREE=$dir/proj"; do
+  export "${var?}"
+  wt_lsof list
+  check "a git hook's ${var%%=*} does not change the list" test "$out" = "$plain"
+  wt clean act-two
+  check "a git hook's ${var%%=*} does not change what clean says" has "Verified $wts/act-two"
+  unset "${var%%=*}"
+done
+if [ "$dir/PROJ" -ef "$dir/proj" ]; then
+  gitfile="$(cat "$target/.git")"
+  echo "gitdir: $dir/PROJ/.git/worktrees/act" >"$target/.git"
+  wt_lsof list
+  check "a worktree that spells the checkout in another case keeps its row" row_has act feat/act
+  code=0
+  out="$(cd "$target" && "$SCRIPT" list 2>&1)" || code=$?
+  check "a list from that worktree has its row" row_has act feat/act
+  check "a list from that worktree has no row for the main checkout" bash -c '! grep -i "^$2 " <<<"$1" >/dev/null' _ "$out" "$dir/proj"
+  code=0
+  out="$(cd "$target" && "$SCRIPT" clean "$dir/proj" 2>&1)" || code=$?
+  check "a clean from that worktree refuses the main checkout" has "Never cleaned: $dir/proj"
+  printf '%s\n' "$gitfile" >"$target/.git"
+fi
+
+# A conflict, no common history and no commit yet are answers, not failures.
+git -C "$wts/act" checkout -q --orphan feat/unborn
+wt_lsof list
+check "a worktree with no commit yet does not fail the list" test "$code" -eq 0
+check "a worktree with no commit yet is not landed" target_row_lacks landed
+git -C "$wts/act" commit -q -m unrelated
+echo theirs >"$wts/act-two/clash.txt"
+git -C "$wts/act-two" add clash.txt
+git -C "$wts/act-two" commit -q -m theirs
+push_main clash.txt ours
+wt_lsof list
+check "unrelated and conflicting histories do not fail the list" test "$code" -eq 0
+check "an unrelated history is not landed" target_row_lacks landed
+check "a conflicting history is not landed" \
+  bash -c '! grep -E "/act-two .*landed" <<<"$1" >/dev/null' _ "$out"
+
+# Idle is only what awk says. A silent awk, whatever its status, is not idle.
+wt new mute feat/mute
+for status in 0 1; do
+  mkdir -p "$dir/fake-awk-mute-$status"
+  printf '#!/bin/bash\n[ -z "${TARGET_PATH:-}" ] || exit %s\nexec /usr/bin/awk "$@"\n' "$status" >"$dir/fake-awk-mute-$status/awk"
+  chmod +x "$dir/fake-awk-mute-$status/awk"
+  PATH="$dir/fake-awk-mute-$status:$PATH" wt clean mute --apply
+  check "clean refuses when awk says nothing and exits $status" has "Could not check active processes"
+  check "the worktree is kept when awk says nothing and exits $status" exists "$wts/mute"
+  PATH="$dir/fake-awk-mute-$status:$PATH" wt list
+  check "list does not call it idle when awk exits $status" \
+    bash -c 'grep -E "/mute .*lsof-err" <<<"$1" >/dev/null' _ "$out"
+done
+
+# bash 3.2 keeps here-strings in files, in a system folder whatever TMPDIR says. The sandbox refuses those files.
+no_heredocs='(version 1)(allow default)(deny file-write* (regex #"/sh-thd-[0-9]+$"))'
+# A sandbox cannot start another one, so these cases are skipped inside one, but never on the hosted runner.
+# Status 71 is that refusal; a broken profile has another one and must fail the cases.
+boxed=0
+sandbox-exec -p "$no_heredocs" /usr/bin/true 2>/dev/null || boxed=$?
+if [ "${GITHUB_ACTIONS:-}" != true ] && [ "$boxed" -eq 71 ]; then
+  echo "SKIP the cases with no temporary files: sandbox-exec is refused here"
+else
+  no_tmp() { # ARGS...: worktree.sh under /bin/bash with no temporary files to be had.
+    code=0
+    out="$(cd "$dir/proj" && TMPDIR="$dir/ro-tmp" sandbox-exec -p "$no_heredocs" /bin/bash "$SCRIPT" "$@" 2>&1)" ||
+      code=$?
+  }
+  mkdir "$dir/ro-tmp"
+  chmod 555 "$dir/ro-tmp"
+  out="$(sandbox-exec -p "$no_heredocs" /bin/bash -c 'cat <<<x' 2>&1)" || true
+  check "the sandbox breaks a bash 3.2 here-string" has "cannot create temp file"
+  (cd "$wts/mute" && exec sleep 120) &
+  mute_pid=$!
+  bg_pids+=("$mute_pid")
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    grep -qx "n$wts/mute" <<<"$(lsof -nP -d cwd -Fn 2>/dev/null)" && break
+    sleep 0.2
+  done
+  no_tmp clean mute --apply
+  check "with no temporary files, a live process makes clean refuse" has "A process is running in $wts/mute"
+  check "with no temporary files, the busy tree is kept" exists "$wts/mute"
+  no_tmp list
+  check "with no temporary files, list marks the busy tree ACTIVE" \
+    bash -c 'grep -E "/mute .*ACTIVE" <<<"$1" >/dev/null' _ "$out"
+  kill "$mute_pid" 2>/dev/null || true
+  wait "$mute_pid" 2>/dev/null || true
+  no_tmp clean mute --apply
+  check "with no temporary files, an idle worktree is still removed" test "$code" -eq 0 -a ! -e "$wts/mute"
+fi
 
 wt bogus
 check "an unknown subcommand is a usage error" test "$code" -eq 2
