@@ -118,7 +118,9 @@ jobs:
       - name: Cache SwiftPM downloads
         # Only SwiftPM's download cache, out of HOME because test.sh runs under a throwaway one. It holds no build
         # products (.build is cached on its own, below) and SwiftPM checks binary artifacts against Sparkle's
-        # checksums. The key changes with Swift, Xcode and the pins, with no restore-keys fallback.
+        # checksums. The key changes with Swift, Xcode and the pins, with no restore-keys fallback. A pull request
+        # downloads afresh, as a restore reads its own ref's entry before main's and unpacks it unchecked.
+        if: github.event_name != 'pull_request'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/swiftpm-cache
@@ -134,53 +136,96 @@ jobs:
           PREFIX: swift-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('Package.swift', 'Package.resolved', '**/.gitattributes') }}-
         run: |
           echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
-      - name: Restore compiled output
-        # Only pull requests restore and only main's runs save, so main always builds from nothing and stays the
-        # check on reused output. A pull request's copy of this file can be edited to save under its own ref, which
-        # main and other pull requests never read and the next step refuses.
-        # The commit ends the key, so restore-keys takes the newest output saved with this toolchain and these pins.
-        id: restore-build
+      - name: Look up compiled output
+        # An archive can write outside the path it is restored to, so who saved an entry is checked before any of it
+        # is downloaded. Only pull requests restore and only main's runs save, so main always builds from nothing and
+        # stays the check on reused output. The commit ends the key, so restore-keys takes the newest output saved
+        # with this toolchain and these pins.
+        id: lookup-build
         if: github.event_name == 'pull_request' && matrix.group == 'unit'
         continue-on-error: true
-        timeout-minutes: 5
+        timeout-minutes: 2
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build
           key: ${{ steps.build-key.outputs.prefix }}${{ github.sha }}
           restore-keys: ${{ steps.build-key.outputs.prefix }}
+          lookup-only: true
+      - name: Check who saved compiled output
+        # A restore reads the pull request's own ref and its base before main, so the name is passed on only if main
+        # holds it and neither of those has an entry it would match. Asking ref by ref leaves other pull requests'
+        # entries out of the answers.
+        id: check-build
+        if: github.event_name == 'pull_request' && matrix.group == 'unit'
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          FOUND_KEY: ${{ steps.lookup-build.outputs.cache-matched-key }}
+          # Only to list the caches, which the job's `contents: read` allows.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$FOUND_KEY" ]; then
+            reason="no entry was found"
+          elif [[ ! "$FOUND_KEY" =~ ^swift-build-[A-Za-z0-9-]+$ ]]; then
+            reason="the entry found has an unexpected name"
+          elif ! python3 -I - <<'PY'
+          import json, os, subprocess
+
+          name, main = os.environ["FOUND_KEY"], "refs/heads/main"
+
+          def entries(ref, *query):
+              command = ["gh", "api", "--method", "GET", "repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions/caches",
+                         "-f", "per_page=100", "-f", "ref=" + ref, *query]
+              answer = json.loads(subprocess.run(command, check=True, stdout=subprocess.PIPE).stdout)
+              found, total = answer["actions_caches"], answer["total_count"]
+              if type(found) is not list or type(total) is not int or total > len(found):
+                  raise SystemExit("build reuse: the list of entries on " + ref + " is unreadable or cut short")
+              return found
+
+          for ref in (os.environ["GITHUB_REF"], "refs/heads/" + os.environ["GITHUB_BASE_REF"]):
+              # Listed without a key and compared without case, so no spelling a restore might match is left out.
+              if ref != main and any(entry["key"].lower().startswith(name.lower()) for entry in entries(ref)):
+                  raise SystemExit("build reuse: " + ref + " has an entry that the name matches")
+          # With the key, so that main's many entries do not cut this one off the list.
+          if not any(entry["key"] == name and entry["ref"] == main for entry in entries(main, "-f", "key=" + name)):
+              raise SystemExit("build reuse: main holds no entry of that name")
+          PY
+          then
+            reason="it was not shown that main's entry is the one a restore would take"
+          else
+            echo "name=$FOUND_KEY" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "build reuse: not restoring, as $reason"
+      - name: Restore compiled output
+        # No restore-keys: the name that was checked, or nothing.
+        id: restore-build
+        if: github.event_name == 'pull_request' && matrix.group == 'unit' && steps.check-build.outputs.name != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build
+          key: ${{ steps.check-build.outputs.name }}
       - name: Reuse compiled output
         # A checkout stamps every file with the present, which SwiftPM reads as a change. A file whose blob is the
-        # one main built gets main's time back; any other keeps its own, so it is rebuilt. The restore reads the pull
-        # request's own ref before main's, so the output is used only if GitHub says main alone saved that name.
+        # one main built gets main's time back; any other keeps its own, so it is rebuilt. A restore also matches a
+        # longer name, so the output is used only under the checked one.
         id: reuse-build
         if: github.event_name == 'pull_request' && matrix.group == 'unit'
-        # A lookup that hangs ends here, and the job fails rather than build on what was restored.
+        # A step that hangs ends here, and the job fails rather than build on what was restored.
         timeout-minutes: 5
         shell: bash
         env:
           # Empty unless the whole archive was restored: a download or unpack that broke off leaves part of one.
           MATCHED_KEY: ${{ steps.restore-build.outputs.cache-matched-key }}
-          # Only to list the caches, which the job's `contents: read` allows.
-          GH_TOKEN: ${{ github.token }}
+          CHECKED_KEY: ${{ steps.check-build.outputs.name }}
         run: |
           if [ -z "$MATCHED_KEY" ]; then
             reason="nothing was restored"
-          elif [[ ! "$MATCHED_KEY" =~ ^swift-build-[A-Za-z0-9-]+$ ]]; then
-            reason="the restored entry has an unexpected name"
-          elif ! listed="$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100&key=$MATCHED_KEY")"; then
-            reason="GitHub did not say who saved the restored entry"
-          elif ! python3 -I -c '
-          import json, sys
-
-          listed = json.load(sys.stdin)
-          entries = listed["actions_caches"]
-          if not entries or listed["total_count"] > len(entries):
-              sys.exit("build reuse: the list of entries with that name is empty or cut short")
-          refs = {entry["ref"] for entry in entries}
-          if refs != {"refs/heads/main"}:
-              sys.exit("build reuse: entries with that name were saved by " + ", ".join(sorted(refs)))
-          ' <<<"$listed"; then
-            reason="the restored entry was not shown to be saved by main alone"
+          elif [ "$MATCHED_KEY" != "$CHECKED_KEY" ]; then
+            reason="the restored entry is not the one that was checked"
           elif python3 -I - <<'PY'
           import json, os, re, subprocess
 

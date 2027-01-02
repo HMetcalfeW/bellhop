@@ -813,8 +813,8 @@ check "one part's failure does not cancel the others" grep -qx '      fail-fast:
 check "each job takes its name from the matrix" grep -qxF '    name: ${{ matrix.name }}' <<<"$parts_job"
 # Moving compiled output is all whose failure the job may overlook, as a miss only costs time.
 ignoring="$(awk '/^      - / { step = $0 } /continue-on-error:/ { print step }' <<<"$parts_job")"
-check "only the restore and save of compiled output may fail without failing the job" \
-  test "$ignoring" = $'      - name: Restore compiled output\n      - name: Save compiled output'
+check "only the moving of compiled output, its lookup and its check included, may fail without failing the job" \
+  test "$ignoring" = $'      - name: Look up compiled output\n      - name: Check who saved compiled output\n      - name: Restore compiled output\n      - name: Save compiled output'
 for group in $matrix_groups; do
   check "scripts/test.sh accepts the group '$group'" \
     grep -Eq "^case \"\\\$what\" in ([a-z]+\\|)*$group(\\|[a-z]+)*\\) ;;" "$ROOT/scripts/test.sh"
@@ -1125,6 +1125,8 @@ check "a clean release build passes and its log is printed" \
   bash -c '[ "$1" = 0 ] && [ "$2" = 0 ] && grep -qx "Build complete!" "$3"' _ "$start_rc" "$judge_rc" "$rel/judge.out"
 check "the release build has its own scratch path, not .build, and its own download cache" \
   test "$(cat "$rel/swift.args")" = "build -c release --cache-path $rel/release-cache --scratch-path $rel/release-scratch"
+check "with no download cache restored, the release build starts and copies none" \
+  test ! -e "$rel/swiftpm-cache" -a ! -e "$rel/release-cache"
 rel="$TMP/release-warning"
 release_case "$rel" "a.swift:1:1: warning: unused" 0
 check "a release build with a warning fails" \
@@ -1163,6 +1165,13 @@ check "a build killed before writing its exit code fails, saying so, with its lo
 # uses that directory and the release build a copy of it.
 cache_block="$(step_block "$MACOS" "Cache SwiftPM downloads")"
 check "the SwiftPM cache step exists" test -n "$cache_block"
+cache_if="$(step_if "$cache_block")"
+for event in pull_request push schedule workflow_dispatch; do
+  want=1
+  [ "$event" != pull_request ] || want=0
+  check "the SwiftPM downloads are cached on every event but a pull request, asked of $event" \
+    test "$(gha_if "$cache_if" 0 0 "github.event_name=$event")" = "$want"
+done
 check "the cache action is pinned by a full commit SHA" \
   grep -Eq '^        uses: actions/cache@[0-9a-f]{40}( |$)' <<<"$cache_block"
 cache_path="$(sed -n 's/^          path: //p' <<<"$cache_block")"
@@ -1217,7 +1226,7 @@ job_covers_steps() {
   [ -z "$(grep '^        timeout-minutes:' <<<"$1" | grep -Evx '        timeout-minutes: ([0-9]+|\$\{\{ matrix\.minutes \}\})')" ] || return 1
   for group in unit scripts; do
     case "$group" in
-      unit) listed=("Restore compiled output" "Reuse compiled output" "Save compiled output") ;;
+      unit) listed=("Look up compiled output" "Check who saved compiled output" "Restore compiled output" "Reuse compiled output" "Save compiled output") ;;
       scripts) listed=("Release build has no warnings") ;;
     esac
     minutes="$(awk -v g="- group: $group" 'index($0, g) { f = 1 } f && /^            minutes: / { print $2; exit }' <<<"$1")"
@@ -1233,7 +1242,8 @@ job_covers_steps() {
 check "the job's limit covers its step limits" job_covers_steps "$parts_job"
 check_not "a 50 minute part would not fit in the job's limit" \
   job_covers_steps "$(sed 's/^            minutes: 30$/            minutes: 50/' <<<"$parts_job")"
-for limited in "Release build has no warnings" "Restore compiled output" "Reuse compiled output" "Save compiled output"; do
+for limited in "Release build has no warnings" "Look up compiled output" "Check who saved compiled output" \
+  "Restore compiled output" "Reuse compiled output" "Save compiled output"; do
   longer="$(awk -v want="- name: $limited" 'index($0, want) { f = 1 } f && /^        timeout-minutes: / { $0 = "        timeout-minutes: 30"; f = 0 } { print }' <<<"$parts_job")"
   check_not "the limit of '$limited' is counted in the job's" job_covers_steps "$longer"
 done
@@ -1374,18 +1384,24 @@ check_not "no expression is left in an artifact name" grep -Fq '${{' <<<"$artifa
 # ---- The compiled output that main saves for pull requests ----
 reuse_sha="$(sed -n 's/^        uses: actions\/cache@\([0-9a-f]\{40\}\).*/\1/p' <<<"$(step_block "$MACOS" "Cache SwiftPM downloads")")"
 name_block="$(step_block "$MACOS" "Name compiled output")"
+lookup_block="$(step_block "$MACOS" "Look up compiled output")"
+check_block="$(step_block "$MACOS" "Check who saved compiled output")"
 restore_block="$(step_block "$MACOS" "Restore compiled output")"
 reuse_block="$(step_block "$MACOS" "Reuse compiled output")"
 record_block="$(step_block "$MACOS" "Record file times")"
 save_block="$(step_block "$MACOS" "Save compiled output")"
-check "compiled output is restored with the SwiftPM cache's pinned release of actions/cache" \
+check "compiled output is looked up with the SwiftPM cache's pinned release of actions/cache" \
+  grep -qxF "        uses: actions/cache/restore@$reuse_sha # v6.1.0" <<<"$lookup_block"
+check "and restored with the same release" \
   grep -qxF "        uses: actions/cache/restore@$reuse_sha # v6.1.0" <<<"$restore_block"
 check "compiled output is saved with the same release" \
   grep -qxF "        uses: actions/cache/save@$reuse_sha # v6.1.0" <<<"$save_block"
+check "the lookup only looks" grep -qxF '          lookup-only: true' <<<"$lookup_block"
+check "what is looked up is .build, as an entry is versioned by its path" grep -qxF '          path: .build' <<<"$lookup_block"
 check "what is restored is .build" grep -qxF '          path: .build' <<<"$restore_block"
 check "what is saved is .build" grep -qxF '          path: .build' <<<"$save_block"
-restore_key="$(sed -n 's/^          key: //p' <<<"$restore_block")"
-restore_prefix="$(sed -n 's/^          restore-keys: //p' <<<"$restore_block")"
+lookup_key="$(sed -n 's/^          key: //p' <<<"$lookup_block")"
+lookup_prefix="$(sed -n 's/^          restore-keys: //p' <<<"$lookup_block")"
 want_prefix='swift-build-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('\''Package.swift'\'', '\''Package.resolved'\'', '\''**/.gitattributes'\'') }}-'
 check "the key's prefix holds the OS, arch, toolchain, package pins and .gitattributes files" \
   grep -qxF "          PREFIX: $want_prefix" <<<"$name_block"
@@ -1396,25 +1412,36 @@ extract_run "$MACOS" "Name compiled output" > "$TMP/name.sh"
 : > "$TMP/name-output"
 PREFIX=swift-build-v1-a- GITHUB_OUTPUT="$TMP/name-output" /bin/bash --noprofile --norc -eo pipefail "$TMP/name.sh" || true
 check "the naming step hands on the prefix" test "$(cat "$TMP/name-output")" = prefix=swift-build-v1-a-
-check "the restore key is that prefix" test "$restore_prefix" = '${{ steps.build-key.outputs.prefix }}'
-check "the key is that prefix and the commit" test "$restore_key" = '${{ steps.build-key.outputs.prefix }}${{ github.sha }}'
-check "output is saved under the key it is looked for" test "$(sed -n 's/^          key: //p' <<<"$save_block")" = "$restore_key"
+check "the lookup's restore key is that prefix" test "$lookup_prefix" = '${{ steps.build-key.outputs.prefix }}'
+check "the lookup's key is that prefix and the commit" test "$lookup_key" = '${{ steps.build-key.outputs.prefix }}${{ github.sha }}'
+check "output is saved under the key it is looked for" test "$(sed -n 's/^          key: //p' <<<"$save_block")" = "$lookup_key"
+check "what is restored is the checked name" \
+  grep -qxF '          key: ${{ steps.check-build.outputs.name }}' <<<"$restore_block"
+check_not "and nothing else by prefix" grep -Eq '^ +restore-keys:' <<<"$restore_block"
+check "the lookup has a 2 minute limit" grep -qx '        timeout-minutes: 2' <<<"$lookup_block"
+check "the check has a 2 minute limit" grep -qx '        timeout-minutes: 2' <<<"$check_block"
 check "the restore of compiled output has a 5 minute limit" grep -qx '        timeout-minutes: 5' <<<"$restore_block"
 check "the save of compiled output has a 5 minute limit" grep -qx '        timeout-minutes: 5' <<<"$save_block"
 check "the reuse step has a 5 minute limit" grep -qx '        timeout-minutes: 5' <<<"$reuse_block"
-check "the reuse step lists the caches with the workflow's token" \
-  grep -qxF '          GH_TOKEN: ${{ github.token }}' <<<"$reuse_block"
+check "the check lists the caches with the workflow's token" \
+  grep -qxF '          GH_TOKEN: ${{ github.token }}' <<<"$check_block"
 check "no other step of the macOS jobs gets a token" test "$(grep -c 'github\.token' <<<"$parts_job")" -eq 1
 check "the reuse step has the id that 'Run tests' reads" grep -qxF '        id: reuse-build' <<<"$reuse_block"
+check "the lookup step has the id that is read" grep -qxF '        id: lookup-build' <<<"$lookup_block"
+check "the check reads which entry was found" \
+  grep -qxF '          FOUND_KEY: ${{ steps.lookup-build.outputs.cache-matched-key }}' <<<"$check_block"
+check "the check step has the id that is read" grep -qxF '        id: check-build' <<<"$check_block"
 check "the reuse step reads which entry was restored" \
   grep -qxF '          MATCHED_KEY: ${{ steps.restore-build.outputs.cache-matched-key }}' <<<"$reuse_block"
+check "the reuse step reads which name was checked" \
+  grep -qxF '          CHECKED_KEY: ${{ steps.check-build.outputs.name }}' <<<"$reuse_block"
 check "the restore step has the id that is read" grep -qxF '        id: restore-build' <<<"$restore_block"
 check "'Run tests' has the id that the record step reads" grep -qxF '        id: tests' <<<"$(step_block "$MACOS" "Run tests")"
 check "the record step has the id that the save step reads" grep -qxF '        id: record-build' <<<"$record_block"
 step_line() { grep -n -m1 -e "$1" <<<"$parts_job" | cut -d: -f1; }
-step_order="$(for s in 'uses: actions/checkout@' 'name: Name compiled output' 'name: Restore compiled output' 'name: Reuse compiled output' 'name: Run tests' 'name: Record file times' 'name: Save compiled output'; do step_line "$s"; done)"
-check "checkout, name, restore, reuse, tests, record and save run in that order" \
-  bash -c '[ "$(grep -c . <<<"$1")" -eq 7 ] && [ "$(sort -n <<<"$1")" = "$1" ]' _ "$step_order"
+step_order="$(for s in 'uses: actions/checkout@' 'name: Name compiled output' 'name: Look up compiled output' 'name: Check who saved compiled output' 'name: Restore compiled output' 'name: Reuse compiled output' 'name: Run tests' 'name: Record file times' 'name: Save compiled output'; do step_line "$s"; done)"
+check "checkout, name, lookup, check, restore, reuse, tests, record and save run in that order" \
+  bash -c '[ "$(grep -c . <<<"$1")" -eq 9 ] && [ "$(sort -n <<<"$1")" = "$1" ]' _ "$step_order"
 name_if="$(step_if "$name_block")"
 for group in unit scripts; do
   want=0
@@ -1423,6 +1450,8 @@ for group in unit scripts; do
     test "$(gha_if "$name_if" 0 0 "matrix.group=$group")" = "$want"
 done
 
+lookup_if="$(step_if "$lookup_block")"
+check_if="$(step_if "$check_block")"
 restore_if="$(step_if "$restore_block")"
 reuse_if="$(step_if "$reuse_block")"
 record_if="$(step_if "$record_block")"
@@ -1435,10 +1464,12 @@ for event in pull_request push schedule workflow_dispatch; do
       read -r cancelled failed runs <<<"$state"
       want=0
       [ "$event" = pull_request ] && [ "$group" = unit ] && want="$runs"
-      for expr in "$restore_if" "$reuse_if"; do
-        got="$(gha_if "$expr" "$cancelled" "$failed" "github.event_name=$event" "matrix.group=$group" 2>&1)" || got=error
+      for expr in "$lookup_if" "$check_if" "$restore_if" "$reuse_if"; do
+        got="$(gha_if "$expr" "$cancelled" "$failed" "github.event_name=$event" "matrix.group=$group" steps.check-build.outputs.name=k 2>&1)" || got=error
         [ "$got" = "$want" ] || restore_wrong="$restore_wrong $event/$group/$cancelled$failed=$got"
       done
+      got="$(gha_if "$restore_if" "$cancelled" "$failed" "github.event_name=$event" "matrix.group=$group" steps.check-build.outputs.name= 2>&1)" || got=error
+      [ "$got" = 0 ] || restore_wrong="$restore_wrong $event/$group/$cancelled$failed/no-name=$got"
     done
     for ref in refs/heads/main refs/heads/other refs/pull/7/merge; do
       for outcome in success failure cancelled skipped; do
@@ -1459,9 +1490,219 @@ for event in pull_request push schedule workflow_dispatch; do
     done
   done
 done
-if [ -z "$restore_wrong" ]; then ok "only the Swift tests of a pull request restore compiled output, so a run that saves never does"; else bad "restore conditions are wrong for:$restore_wrong"; fi
+if [ -z "$restore_wrong" ]; then ok "only the Swift tests of a pull request look up, check and restore compiled output, and restore only a checked name"; else bad "restore conditions are wrong for:$restore_wrong"; fi
 if [ -z "$record_wrong" ]; then ok "times are recorded only after passing Swift tests of a push or nightly run on main"; else bad "record condition is wrong for:$record_wrong"; fi
 if [ -z "$save_wrong" ]; then ok "output is saved only where its times were recorded, so a pull request never saves"; else bad "save condition is wrong for:$save_wrong"; fi
+
+# A restore can write anywhere, so on a pull request each actions/cache step of the parts job is skipped, only looks,
+# or follows the check and takes its key from it.
+cat > "$TMP/cache-steps.py" <<'PY'
+import re
+import subprocess
+import sys
+
+gha_if, job = sys.argv[1], sys.stdin.read()
+
+
+def field(step, name):
+    found = re.search(r"(?m)^(?:      - |        |          )%s: (.*)$" % name, step)
+    return found.group(1) if found else None
+
+
+def runs(condition, group, name):
+    if condition is None:
+        return True
+    condition = re.sub(r"^\$\{\{ (.*) \}\}$", r"\1", condition)
+    pairs = ["github.event_name=pull_request", "matrix.group=" + group,
+             "steps.check-build.outputs.name=" + name, "steps.record-build.outputs.ready="]
+    answer = subprocess.run([sys.executable, "-I", gha_if, condition, "0", "0", *pairs], check=True, capture_output=True)
+    return answer.stdout.strip() == b"1"
+
+
+checked, seen, wrong = False, 0, []
+for step in re.split(r"(?m)^(?=      - )", job)[1:]:
+    checked = checked or field(step, "id") == "check-build"
+    if not (field(step, "uses") or "").startswith("actions/cache"):
+        continue
+    seen += 1
+    for group in ("unit", "scripts"):
+        if not runs(field(step, "if"), group, "k") or field(step, "lookup-only") == "true":
+            continue
+        if not (checked and field(step, "key") == "${{ steps.check-build.outputs.name }}"
+                and field(step, "restore-keys") is None and not runs(field(step, "if"), group, "")):
+            wrong.append(field(step, "name") or field(step, "uses"))
+if wrong or not seen:
+    sys.exit("unchecked cache steps: " + ", ".join(wrong))
+PY
+cache_steps_guarded() { python3 -I "$TMP/cache-steps.py" "$TMP/gha-if.py" <<<"$1"; }
+check "on a pull request no cache step of the parts job unpacks anything unchecked" cache_steps_guarded "$parts_job"
+# in_step NAME SED: the parts job with SED applied to the lines of that one step.
+in_step() {
+  awk -v want="      - name: $1" '$0 == want { f = 1; print; next } f && /^      - / { f = 0 } { print (f ? "@" : "") $0 }' \
+    <<<"$parts_job" | sed -e "/^@/ { s/^@//; $2; }"
+}
+check_not "a SwiftPM cache step with no condition is caught" cache_steps_guarded \
+  "$(in_step "Cache SwiftPM downloads" '/^        if: /d')"
+check_not "a SwiftPM cache step that runs on a pull request is caught" cache_steps_guarded \
+  "$(in_step "Cache SwiftPM downloads" "s/!= 'pull_request'/!= 'push'/")"
+check_not "a lookup that downloads is caught" cache_steps_guarded \
+  "$(in_step "Look up compiled output" '/lookup-only/d')"
+check_not "a restore whose key is not the checked name is caught" cache_steps_guarded \
+  "$(in_step "Restore compiled output" 's/^          key: .*/          key: ${{ steps.build-key.outputs.prefix }}/')"
+check_not "a restore with restore-keys is caught" cache_steps_guarded \
+  "$(in_step "Restore compiled output" 's/^          path: .build$/&\'$'\n''          restore-keys: swift-build-/')"
+check_not "a restore that runs with no checked name is caught" cache_steps_guarded \
+  "$(in_step "Restore compiled output" "s/ && steps.check-build.outputs.name != ''//")"
+check_not "a restore with no check ahead of it is caught" cache_steps_guarded \
+  "$(in_step "Check who saved compiled output" '/^        id: check-build$/d')"
+check_not "a further cache step is caught" cache_steps_guarded \
+  "$parts_job"$'\n''      - uses: actions/cache@0000000000000000000000000000000000000000'
+
+# The check, run for real against a fake of the cache list: $CHECK/entries holds "ref key" lines, which it
+# filters by ref and by key prefix and cuts at a page, as the API does.
+extract_run "$MACOS" "Check who saved compiled output" > "$TMP/check.sh"
+check "the check script was extracted" test -s "$TMP/check.sh"
+check "the check script has valid bash syntax" /bin/bash -n "$TMP/check.sh"
+check_not "the check script has no \${{ }} expression in it" grep -Fq '${{' "$TMP/check.sh"
+CHECK="$TMP/check"
+mkdir -p "$CHECK/gh-bin"
+cat > "$CHECK/gh-bin/gh" <<'SH'
+#!/usr/bin/env bash
+echo "$GH_TOKEN $*" >> "$FAKE_GH_LOG"
+exec python3 -I "$FAKE_GH_PY" "$@"
+SH
+chmod +x "$CHECK/gh-bin/gh"
+# A query for FAKE_BAD_REF gets FAKE_ANSWER and FAKE_ANSWER_EXIT instead.
+cat > "$CHECK/gh.py" <<'PY'
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+if args[:4] != ["api", "--method", "GET", "repos/o/r/actions/caches"] or set(args[4::2]) != {"-f"}:
+    sys.exit("fake gh: unexpected call")
+query = dict(field.split("=", 1) for field in args[5::2])
+if query["ref"] == os.environ["FAKE_BAD_REF"]:
+    sys.stdout.write(os.environ["FAKE_ANSWER"])
+    sys.exit(int(os.environ["FAKE_ANSWER_EXIT"]))
+with open(os.environ["FAKE_ENTRIES"], encoding="utf-8") as listed:
+    entries = [dict(zip(("ref", "key"), line.split())) for line in listed]
+found = [e for e in entries if e["ref"] == query["ref"] and e["key"].startswith(query.get("key", ""))]
+print(json.dumps({"total_count": len(found), "actions_caches": found[: int(query["per_page"])]}))
+PY
+main_ref=refs/heads/main
+pr_ref=refs/pull/7/merge
+other_ref=refs/pull/8/merge
+key=swift-build-v1-macOS-ARM64-0123abcd--4567ef
+bad_ref=none answer='' answer_exit=0 base=main
+cache_holds() { printf '%s\n' "$@" > "$CHECK/entries"; }
+# many COUNT REF KEY: that many entries.
+many() { local i; for ((i = 0; i < $1; i++)); do echo "$2 $3"; done; }
+# run_check FOUND_KEY: check_rc, $CHECK/output, $CHECK/log and $CHECK/gh.log hold the step's result.
+run_check() {
+  check_rc=0
+  : > "$CHECK/gh.log"
+  : > "$CHECK/output"
+  PATH="$CHECK/gh-bin:$PATH" FAKE_GH_LOG="$CHECK/gh.log" FAKE_GH_PY="$CHECK/gh.py" FAKE_ENTRIES="$CHECK/entries" \
+    FAKE_BAD_REF="$bad_ref" FAKE_ANSWER="$answer" FAKE_ANSWER_EXIT="$answer_exit" GH_TOKEN=tok GITHUB_REPOSITORY=o/r \
+    GITHUB_REF="$pr_ref" GITHUB_BASE_REF="$base" GITHUB_OUTPUT="$CHECK/output" FOUND_KEY="$1" \
+    /bin/bash --noprofile --norc -eo pipefail "$TMP/check.sh" >"$CHECK/log" 2>&1 || check_rc=$?
+}
+# passes_on DESCRIPTION: the step hands on the name.
+passes_on() {
+  run_check "$key"
+  if [ "$check_rc" = 0 ] && [ "$(cat "$CHECK/output")" = "name=$key" ]; then
+    ok "$1: the name is handed on"
+  else
+    bad "$1 (exit $check_rc, output '$(cat "$CHECK/output")', log: $(cat "$CHECK/log"))"
+  fi
+}
+# holds_back DESCRIPTION SAYS [FOUND_KEY]: the step passes, hands on nothing and says why.
+holds_back() {
+  run_check "${3-$key}"
+  if [ "$check_rc" = 0 ] && [ ! -s "$CHECK/output" ] && grep -q '^build reuse: not restoring, as ' "$CHECK/log" \
+     && grep -qF -e "$2" "$CHECK/log"; then
+    ok "$1: no name is handed on"
+  else
+    bad "$1 (exit $check_rc, output '$(cat "$CHECK/output")', log: $(cat "$CHECK/log"))"
+  fi
+}
+unshown="it was not shown that main's entry is the one a restore would take"
+
+cache_holds "$main_ref $key"
+passes_on "an entry that only main holds"
+check "it asks the run's own ref for all its entries, then main for that name" test "$(cat "$CHECK/gh.log")" = \
+  "tok api --method GET repos/o/r/actions/caches -f per_page=100 -f ref=$pr_ref
+tok api --method GET repos/o/r/actions/caches -f per_page=100 -f ref=$main_ref -f key=$key"
+cache_holds "$main_ref $key" "$main_ref $key"
+passes_on "two entries that main saved"
+cache_holds "$other_ref $key" "$main_ref $key"
+passes_on "another pull request's entry of the same name"
+{ many 150 "$other_ref" "$key"; echo "$main_ref $key"; many 150 "$main_ref" swiftpm-other; } > "$CHECK/entries"
+passes_on "a flood of another pull request's entries, and many other entries on main"
+cache_holds "$pr_ref swiftpm-macOS-ARM64-1" "$main_ref $key"
+passes_on "an unrelated entry on the run's own ref"
+
+cache_holds "$main_ref $key"
+holds_back "a lookup that found nothing" "no entry was found" ""
+check "and GitHub is not asked about it" test ! -s "$CHECK/gh.log"
+cache_holds "$pr_ref $key"
+holds_back "an entry only the run's own ref holds" "$pr_ref has an entry"
+cache_holds "$pr_ref $key" "$main_ref $key"
+holds_back "an entry on both the run's own ref and main" "$pr_ref has an entry"
+cache_holds "$pr_ref ${key}0" "$main_ref $key"
+holds_back "a longer name on the run's own ref, which a restore would match" "$pr_ref has an entry"
+cache_holds "$pr_ref ${key/macOS/MACOS}" "$main_ref $key"
+holds_back "a name on the run's own ref that differs only in case" "$pr_ref has an entry"
+cache_holds "$other_ref $key"
+holds_back "an entry only another pull request holds" "main holds no entry"
+cache_holds "$main_ref ${key}0"
+holds_back "only a longer name on main" "main holds no entry"
+{ many 101 "$pr_ref" swiftpm-other; echo "$main_ref $key"; } > "$CHECK/entries"
+holds_back "a cut-short list for the run's own ref" "unreadable or cut short"
+many 101 "$main_ref" "$key" > "$CHECK/entries"
+holds_back "a cut-short list for main" "unreadable or cut short"
+
+base=release/1.x
+cache_holds "$main_ref $key"
+passes_on "a base other than main that holds no such entry"
+check "and that base is asked too" grep -qxF \
+  "tok api --method GET repos/o/r/actions/caches -f per_page=100 -f ref=refs/heads/release/1.x" "$CHECK/gh.log"
+cache_holds "refs/heads/release/1.x $key" "$main_ref $key"
+holds_back "an entry on a base other than main" "refs/heads/release/1.x has an entry"
+base=main
+
+cache_holds "$main_ref $key"
+for ref in "$pr_ref" refs/heads/release "$main_ref"; do
+  bad_ref="$ref"
+  [ "$ref" != refs/heads/release ] || base=release
+  answer='{"total_count":0,"actions_caches":[]}' answer_exit=1
+  holds_back "a gh that fails for $ref, whatever it printed" "$unshown"
+  answer_exit=0
+  for answer in '' 'not json' '[]' '{}' 'null' '{"total_count":0}' '{"actions_caches":[]}' \
+    '{"total_count":0,"actions_caches":{}}' '{"total_count":"0","actions_caches":[]}' '{"total_count":1,"actions_caches":[]}' \
+    '{"total_count":1,"actions_caches":[{}]}' '{"total_count":1,"actions_caches":[{"key":null}]}' \
+    '{"total_count":0,"actions_caches":[]}<html>'; do
+    holds_back "an odd answer for $ref '$answer'" "$unshown"
+  done
+  base=main
+done
+bad_ref="$main_ref"
+for answer in '{"total_count":0,"actions_caches":[]}' "{\"total_count\":1,\"actions_caches\":[{\"key\":\"$key\"}]}" \
+  "{\"total_count\":1,\"actions_caches\":[{\"key\":\"$key\",\"ref\":\"$pr_ref\"}]}"; do
+  holds_back "an answer for main that does not show main holds it '$answer'" "$unshown"
+done
+bad_ref=none answer=''
+mkdir -p "$CHECK/no-python"
+printf '#!/bin/sh\nexit 127\n' > "$CHECK/no-python/python3"
+chmod +x "$CHECK/no-python/python3"
+PATH="$CHECK/no-python:$PATH" holds_back "a python3 that does not run" "$unshown"
+# A name with any other character is neither asked about nor handed on.
+for odd in 'swift-build-v1-a&ref=refs/heads/main' 'swift-build-v1-a b' 'swift-build-v1-a%26' 'swift-build-v1-a#' \
+  'swift-build-v1-a?b' $'swift-build-v1-a\nname=b' 'swift-build-v1-a/b' 'swift-build-' 'other-swift-build-v1-a'; do
+  holds_back "an entry named '${odd//$'\n'/ newline }'" "the entry found has an unexpected name" "$odd"
+  check "and GitHub is never asked about it: ${odd//$'\n'/ newline }" test ! -s "$CHECK/gh.log"
+done
 
 # The two scripts, run for real on throwaway repos.
 extract_run "$MACOS" "Record file times" > "$TMP/record.sh"
@@ -1472,43 +1713,19 @@ for script in record reuse; do
   check_not "the $script script has no \${{ }} expression in it" grep -Fq '${{' "$TMP/$script.sh"
 done
 REUSE="$TMP/reuse"
-mkdir -p "$REUSE"
+mkdir -p "$REUSE/rt"
 # BSD and GNU stat and touch disagree about nanoseconds, so times are read and set through Python.
 mtime() { python3 -I -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; }
 set_mtime() { python3 -I -c 'import os, sys; os.utime(sys.argv[2], ns=(int(sys.argv[1]),) * 2)' "$1" "$2"; }
-# run_record DIR, run_reuse DIR MATCHED_KEY: reuse_rc and $REUSE/log hold the step's result.
+# run_record DIR, run_reuse DIR MATCHED_KEY [CHECKED_KEY]: reuse_rc and $REUSE/log hold the step's result.
 run_record() {
   reuse_rc=0
   : > "$REUSE/github-output"
   (cd "$1" && GITHUB_OUTPUT="$REUSE/github-output" /bin/bash --noprofile --norc -eo pipefail "$TMP/record.sh") >"$REUSE/log" 2>&1 || reuse_rc=$?
 }
-# The reuse step's gh is a fake: it prints $caches, exits $caches_exit and records each call.
-mkdir -p "$REUSE/gh-bin" "$REUSE/rt"
-cat > "$REUSE/gh-bin/gh" <<'SH'
-#!/usr/bin/env bash
-echo "$GH_TOKEN $*" >> "$FAKE_GH_LOG"
-printf '%s' "$FAKE_CACHES"
-exit "$FAKE_CACHES_EXIT"
-SH
-chmod +x "$REUSE/gh-bin/gh"
-# cache_list TOTAL REF...: the cache API's answer, with one entry for each REF.
-cache_list() {
-  local total="$1" sep="" ref
-  shift
-  printf '{"total_count":%s,"actions_caches":[' "$total"
-  for ref in "$@"; do printf '%s{"ref":"%s","key":"k"}' "$sep" "$ref"; sep=","; done
-  printf ']}'
-}
-main_ref=refs/heads/main
-pr_ref=refs/pull/7/merge
-caches="$(cache_list 1 "$main_ref")"
-caches_exit=0
-key=swift-build-v1-macOS-ARM64-0123abcd--4567ef
 run_reuse() {
   reuse_rc=0
-  : > "$REUSE/gh.log"
-  (cd "$1" && PATH="$REUSE/gh-bin:$PATH" FAKE_GH_LOG="$REUSE/gh.log" FAKE_CACHES="$caches" FAKE_CACHES_EXIT="$caches_exit" \
-    GH_TOKEN=tok GITHUB_REPOSITORY=o/r RUNNER_TEMP="$REUSE/rt" MATCHED_KEY="$2" \
+  (cd "$1" && RUNNER_TEMP="$REUSE/rt" MATCHED_KEY="$2" CHECKED_KEY="${3-$2}" \
     /bin/bash --noprofile --norc -eo pipefail "$TMP/reuse.sh") >"$REUSE/log" 2>&1 || reuse_rc=$?
 }
 
@@ -1599,8 +1816,6 @@ else
   bad "reuse step: exit $reuse_rc, log: $(cat "$REUSE/log")"
 fi
 check "the restored output is kept" test -f "$pr_dir/.build/main.o"
-check "it asks once who saved the restored entry, by its name" \
-  test "$(cat "$REUSE/gh.log")" = "tok api repos/o/r/actions/caches?per_page=100&key=$key"
 i=0
 for f in "${same[@]}"; do
   check "an unchanged file gets its recorded time back to the nanosecond: ${f//$'\n'/ newline }" \
@@ -1622,9 +1837,9 @@ run_reuse "$pr_dir" "$key"
 check "a symlink listed in the manifest is passed over" \
   test "$reuse_rc $(mtime "$REUSE/outside")" = '0 1600000000000000001'
 
-# from_nothing DESCRIPTION REASON [MATCHED_KEY]: runs the step on $pr_dir as the caller left it.
+# from_nothing DESCRIPTION REASON [MATCHED_KEY [CHECKED_KEY]]: runs the step on $pr_dir as the caller left it.
 from_nothing() {
-  run_reuse "$pr_dir" "${3-$key}"
+  run_reuse "$pr_dir" "${3-$key}" "${4-$key}"
   if [ "$reuse_rc" = 0 ] && [ ! -e "$pr_dir/.build" ] && grep -qxF "build reuse: none, $2; building from nothing" "$REUSE/log"; then
     ok "$1: .build is removed and the step passes"
   else
@@ -1634,7 +1849,6 @@ from_nothing() {
 unusable="what was restored cannot be used"
 fresh_pr
 from_nothing "a restore that matched nothing or broke off, with part of .build there" "nothing was restored" ""
-check "and GitHub is not asked about it" test ! -s "$REUSE/gh.log"
 check "and no file time is touched then" test "$(mtime "$pr_dir/Sources/unchanged.swift")" = "$checkout_ns"
 fresh_pr; rm -rf "$pr_dir/.build"
 from_nothing "no .build at all" "$unusable"
@@ -1661,53 +1875,14 @@ fresh_pr
 mkdir -p "$REUSE/no-python"
 printf '#!/bin/sh\nexit 127\n' > "$REUSE/no-python/python3"
 chmod +x "$REUSE/no-python/python3"
-unproven="the restored entry was not shown to be saved by main alone"
-PATH="$REUSE/no-python:$PATH" from_nothing "a python3 that does not run" "$unproven"
+PATH="$REUSE/no-python:$PATH" from_nothing "a python3 that does not run" "$unusable"
 
-# Only output that main alone saved is used.
-fresh_pr
-caches="$(cache_list 2 "$main_ref" "$main_ref")"
-run_reuse "$pr_dir" "$key"
-check "two entries that main saved are accepted" \
-  test "$reuse_rc $(mtime "$pr_dir/Sources/unchanged.swift")" = "0 ${recorded[0]}"
-# refused DESCRIPTION REASON SAYS: as from_nothing, with no file time touched and SAYS in the log.
-refused() {
+# Only the entry that was checked is used.
+unchecked="the restored entry is not the one that was checked"
+for other in "${key}0" "${key%?}" "${key/macOS/MACOS}" other ''; do
   fresh_pr
-  from_nothing "$1" "$2"
-  check "and no file time is touched, and the log says why: $1" \
-    bash -c '[ "$1" = "$2" ] && grep -qF -e "$3" "$4"' _ "$(mtime "$pr_dir/Sources/unchanged.swift")" "$checkout_ns" "$3" "$REUSE/log"
-}
-caches="$(cache_list 1 "$pr_ref")"
-refused "an entry the pull request's own ref saved" "$unproven" "saved by $pr_ref"
-caches="$(cache_list 2 "$pr_ref" "$main_ref")"
-refused "the pull request's ref and then main's" "$unproven" "saved by $main_ref, $pr_ref"
-caches="$(cache_list 2 "$main_ref" "$pr_ref")"
-refused "main's ref and then the pull request's" "$unproven" "saved by $main_ref, $pr_ref"
-for ref in refs/heads/main2 refs/heads/Main main ''; do
-  caches="$(cache_list 1 "$ref")"
-  refused "an entry saved by the ref '$ref'" "$unproven" "saved by $ref"
-done
-caches="$(cache_list 0)"
-refused "an empty list" "$unproven" "empty or cut short"
-caches="$(cache_list 2 "$main_ref")"
-refused "a list that is cut short" "$unproven" "empty or cut short"
-caches="$(cache_list 1 "$main_ref")" caches_exit=1
-refused "an API call that fails, whatever it printed" "GitHub did not say who saved the restored entry" "building from nothing"
-caches_exit=0
-entry="{\"ref\":\"$main_ref\"}"
-for caches in '' 'not json' '[]' '{}' 'null' '{"total_count":1}' "{\"actions_caches\":[$entry]}" \
-  "{\"total_count\":\"1\",\"actions_caches\":[$entry]}" '{"total_count":1,"actions_caches":[{}]}' \
-  '{"total_count":1,"actions_caches":{"ref":"refs/heads/main"}}' '{"total_count":1,"actions_caches":["refs/heads/main"]}' \
-  '{"total_count":1,"actions_caches":[{"ref":null}]}' "$(cache_list 1 "$main_ref")<html>"; do
-  refused "an odd answer '$caches'" "$unproven" "building from nothing"
-done
-caches="$(cache_list 1 "$main_ref")"
-# A name with any other character never reaches a URL.
-for odd in 'swift-build-v1-a&ref=refs/heads/main' 'swift-build-v1-a b' 'swift-build-v1-a%26' 'swift-build-v1-a#' \
-  'swift-build-v1-a?b' $'swift-build-v1-a\nb' 'swift-build-v1-a/b' 'swift-build-' 'other-swift-build-v1-a'; do
-  fresh_pr
-  from_nothing "an entry named '${odd//$'\n'/ newline }'" "the restored entry has an unexpected name" "$odd"
-  check "and GitHub is never asked about it: ${odd//$'\n'/ newline }" test ! -s "$REUSE/gh.log"
+  from_nothing "a restored name other than the checked one: checked '$other'" "$unchecked" "$key" "$other"
+  check "and no file time is touched: checked '$other'" test "$(mtime "$pr_dir/Sources/unchanged.swift")" = "$checkout_ns"
 done
 
 # A .build that cannot be removed is moved away, and where that fails too the step fails the job.
