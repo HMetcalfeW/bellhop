@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   ackMac,
+  answerStore,
   deriveAll,
   drawRequest,
   drawShow,
@@ -667,10 +668,22 @@ const pending = () => {
 const NOW = 1_796_000_000_000;
 const APPLIED = new Map([["A", "applied"]]);
 
+// A Storage over a Map, which a test can share between pages or read back.
+function fakeStorage(entries = new Map()) {
+  return {
+    entries,
+    get length() { return entries.size; },
+    key: (i) => [...entries.keys()][i] ?? null,
+    getItem: (key) => entries.get(key) ?? null,
+    setItem: (key, value) => { entries.set(key, String(value)); },
+    removeItem: (key) => { entries.delete(key); },
+  };
+}
+
 // The shared elements, a clock the test moves, and `open`, which shows a request the way the page
 // does: each screen retires the one before it. Sends and ack reads stay pending until the test
 // settles them.
-function requestPage() {
+function requestPage({ storage = fakeStorage(), answers } = {}) {
   const elements = new Map();
   const $ = (id) => {
     if (!elements.has(id)) elements.set(id, { textContent: "", hidden: false, disabled: true });
@@ -682,6 +695,8 @@ function requestPage() {
   const later = (fn, ms) => timers.push({ at: now + ms, fn });
   const page = {
     $,
+    storage,
+    answers: answers ?? answerStore(() => storage, () => now),
     // How far the clock moves each time the screen reads it.
     creep: 0,
     sends: [],
@@ -703,7 +718,7 @@ function requestPage() {
     // Moves the clock without running timers, as when a phone has put the page to sleep.
     jump: (ms) => { now += ms; },
     // The scroll position stays across requests, as it does on the shared element.
-    open(rid, { lifetime = 60, scrollHeight = 300 } = {}) {
+    open(rid, { lifetime = 60, scrollHeight = 300, pid = PID } = {}) {
       const mine = ++shown;
       Object.assign($("req-show"), { clientHeight: 100, scrollHeight });
       showRequestScreen({ rid, exp: NOW / 1000 + lifetime }, $, {
@@ -726,6 +741,8 @@ function requestPage() {
           return read;
         },
         frame: (fn) => fn(),
+        pid,
+        answers: page.answers,
       });
     },
     scroll(top) {
@@ -886,17 +903,420 @@ test("request screen: expiry in the middle of a redraw does not split the button
   assert.deepEqual([page.$("approve").disabled, page.$("deny").disabled], [true, true]);
 });
 
-test("request screen: a failed send says so and can be retried", async () => {
+const ANSWERS = [
+  { d: "allow", name: "Approve", same: "approve", other: "deny" },
+  { d: "deny", name: "Deny", same: "deny", other: "approve" },
+];
+const couldNotSend = (name) => `Could not send. Tap ${name} to try again. To change your answer, use your Mac.`;
+const youTapped = (name) => `You tapped ${name}. You can send it again. To change your answer, use your Mac.`;
+const disabled = (page, ...ids) => ids.map((id) => page.$(id).disabled);
+const MAY_NOT_HAVE_ARRIVED = "This request has expired. Your answer may not have reached your Mac.";
+
+// Sends `answer` for A and has the send fail.
+async function failedSend(page, { same }) {
+  page.open("A");
+  await page.ready();
+  page.tap(same);
+  page.sends.at(-1).reject(new Error("offline"));
+  await settle();
+}
+
+for (const answer of ANSWERS) {
+  const { d, name, same, other } = answer;
+
+  test(`request screen: after a failed ${d}, only ${d} can be sent again, and its ack shows`, async () => {
+    const page = requestPage();
+    await failedSend(page, answer);
+    assert.equal(page.$("req-result").textContent, couldNotSend(name));
+    assert.deepEqual(disabled(page, same, other), [false, true]);
+    page.tap(other);
+    assert.deepEqual(page.sends.map((s) => s.d), [d]);
+    assert.equal(page.$("req-result").textContent, couldNotSend(name));
+    assert.deepEqual(disabled(page, same, other), [false, true]);
+    page.tap(same);
+    assert.deepEqual(page.sends.map((s) => s.d), [d, d]);
+    page.sends[1].resolve();
+    await settle();
+    await page.advance(2000);
+    page.reads[0].resolve(APPLIED);
+    await settle();
+    assert.equal(page.$("req-result").textContent, "Applied on your Mac");
+  });
+
+  test(`request screen: a reopened ${d} that runs out no longer offers to send it`, async () => {
+    const page = requestPage();
+    await failedSend(page, answer);
+    page.open("A");
+    assert.equal(page.$("req-result").textContent, youTapped(name));
+    await page.advance(57_000);
+    assert.equal(page.$("req-result").textContent, youTapped(name));
+    await page.advance(3000);
+    assert.equal(page.$("req-result").textContent, MAY_NOT_HAVE_ARRIVED);
+    assert.deepEqual(disabled(page, same, other), [true, true]);
+  });
+
+  test(`request screen: a failed ${d} that then runs out no longer offers to send it`, async () => {
+    const page = requestPage();
+    await failedSend(page, answer);
+    assert.equal(page.$("req-result").textContent, couldNotSend(name));
+    await page.advance(60_000);
+    assert.equal(page.$("req-result").textContent, MAY_NOT_HAVE_ARRIVED);
+    assert.deepEqual(disabled(page, same, other), [true, true]);
+  });
+
+  test(`request screen: ${d} failing after expiry does not offer to send it`, async () => {
+    // The countdown saw the request run out, or the phone slept through it.
+    for (const pass of ["advance", "jump"]) {
+      const page = requestPage();
+      page.open("A");
+      await page.ready();
+      page.tap(same);
+      await page[pass](60_000);
+      assert.equal(page.$("req-result").textContent, "Sending...", pass);
+      page.sends[0].reject(new Error("offline"));
+      await settle();
+      assert.equal(page.$("req-result").textContent, MAY_NOT_HAVE_ARRIVED, pass);
+      assert.deepEqual(disabled(page, same, other), [true, true], pass);
+    }
+  });
+
+  test(`request screen: reopening keeps to ${d} after a failure, no confirmation, a closed page or a reload`, async () => {
+    const ends = {
+      "a failed send": async (page) => {
+        page.sends[0].reject(new Error("offline"));
+        await settle();
+      },
+      "no confirmation": async (page) => {
+        page.sends[0].resolve();
+        await settle();
+        for (let i = 0; i < 3; i++) {
+          await page.advance(2000);
+          page.reads[i].resolve(new Map());
+          await settle();
+        }
+        assert.equal(page.$("req-result").textContent, "No confirmation from your Mac");
+      },
+      "a send that never returned": async () => {},
+    };
+    for (const [how, end] of Object.entries(ends)) {
+      for (const reload of [false, true]) {
+        const label = `${how}, reload ${reload}`;
+        const first = requestPage();
+        first.open("A");
+        await first.ready();
+        first.tap(same);
+        await end(first);
+        first.leave();
+        // A reload is a new page with a new store over the same storage.
+        const page = reload ? requestPage({ storage: first.storage }) : first;
+        const before = page.sends.length;
+        page.open("A");
+        assert.equal(page.$("req-result").textContent, youTapped(name), label);
+        assert.equal(page.$(other).disabled, true, label);
+        await page.ready();
+        assert.deepEqual(disabled(page, same, other), [false, true], label);
+        page.tap(other);
+        assert.equal(page.sends.length, before, label);
+        page.tap(same);
+        assert.deepEqual(page.sends.slice(before).map((s) => s.d), [d], label);
+      }
+    }
+  });
+
+  test(`request screen: ${d} started in another tab holds in this one`, async () => {
+    const storage = fakeStorage();
+    const here = requestPage({ storage });
+    const there = requestPage({ storage });
+    here.open("A");
+    await here.ready();
+    there.open("A");
+    await there.ready();
+    there.tap(same);
+    // Nothing has redrawn this tab: the tap itself is what finds the other answer.
+    assert.equal(here.$(other).disabled, false);
+    here.tap(other);
+    assert.deepEqual(here.sends, []);
+    assert.equal(here.$("req-result").textContent, youTapped(name));
+    assert.deepEqual(disabled(here, same, other), [false, true]);
+  });
+
+  test(`request screen: the countdown's redraw shows ${d} started in another tab`, async () => {
+    const storage = fakeStorage();
+    const here = requestPage({ storage });
+    here.open("A");
+    await here.ready();
+    const there = requestPage({ storage });
+    there.open("A");
+    await there.ready();
+    there.tap(same);
+    await here.advance(1000);
+    assert.equal(here.$("req-result").textContent, youTapped(name));
+    assert.deepEqual(disabled(here, same, other), [false, true]);
+  });
+
+  test(`request screen: ${d} is recorded before its send starts, with no request text or key`, async () => {
+    const page = requestPage();
+    page.open("A");
+    await page.ready();
+    assert.equal(page.storage.entries.size, 0);
+    page.tap(same);
+    assert.deepEqual([...page.storage.entries], [
+      [`bellhop-answer:${PID}:A`, JSON.stringify({ d, exp: NOW / 1000 + 60 })],
+    ]);
+  });
+}
+
+test("request screen: a recorded answer does not touch another request or another Mac's", async () => {
+  const page = requestPage();
+  await failedSend(page, ANSWERS[1]);
+  for (const [rid, pid] of [["B", PID], ["A", "0000000000000000"]]) {
+    page.open(rid, { pid });
+    assert.equal(page.$("req-result").textContent, "", `${pid} ${rid}`);
+    await page.ready();
+    assert.deepEqual(disabled(page, "approve", "deny"), [false, false], `${pid} ${rid}`);
+  }
+  page.tap("approve");
+  assert.deepEqual(page.sends.map((s) => s.d), ["deny", "allow"]);
+});
+
+test("request screen: a recorded allow still needs the text read and the wait", async () => {
+  const page = requestPage();
+  await failedSend(page, ANSWERS[0]);
+  page.open("A");
+  await page.advance(1500);
+  page.tap("approve");
+  assert.equal(page.$("approve").disabled, true);
+  page.open("A");
+  page.scrollToEnd();
+  await page.advance(1499);
+  page.tap("approve");
+  assert.equal(page.sends.length, 1);
+  await page.advance(1);
+  page.tap("approve");
+  assert.deepEqual(page.sends.map((s) => s.d), ["allow", "allow"]);
+});
+
+test("request screen: a recorded answer on an expired request sends nothing", async () => {
+  for (const { same, other, ...answer } of ANSWERS) {
+    const page = requestPage();
+    await failedSend(page, { same, ...answer });
+    page.jump(60_000);
+    page.tap(same);
+    page.tap(other);
+    assert.equal(page.sends.length, 1);
+    assert.equal(page.$("req-result").textContent, MAY_NOT_HAVE_ARRIVED);
+    assert.deepEqual(disabled(page, same, other), [true, true]);
+    page.open("A", { lifetime: 0 });
+    page.tap(same);
+    assert.equal(page.sends.length, 1);
+    // Nothing offers to send what can no longer be sent.
+    assert.equal(page.$("req-result").textContent, "");
+  }
+});
+
+test("request screen: expiry replaces no line that does not offer to send again", async () => {
+  const sent = async (page) => {
+    page.sends[0].resolve();
+    await settle();
+  };
+  const acked = (result) => async (page) => {
+    await sent(page);
+    await page.advance(2000);
+    page.reads[0].resolve(new Map([["A", result]]));
+    await settle();
+  };
+  const cases = {
+    "Sending...": async () => {},
+    "Sent. Waiting for your Mac...": sent,
+    "Applied on your Mac": acked("applied"),
+    "Too late: answered or expired": acked("late"),
+    "Your Mac rejected the reply": acked("rejected"),
+    "No confirmation from your Mac": async (page) => {
+      await sent(page);
+      for (let i = 0; i < 3; i++) {
+        await page.advance(2000);
+        page.reads[i].resolve(new Map());
+        await settle();
+      }
+    },
+  };
+  for (const [line, reach] of Object.entries(cases)) {
+    const page = requestPage();
+    // A failed send first, so that the line offered to send again before this one replaced it.
+    await failedSend(page, ANSWERS[0]);
+    page.sends.length = 0;
+    page.tap("approve");
+    await reach(page);
+    assert.equal(page.$("req-result").textContent, line);
+    await page.advance(60_000);
+    assert.equal(page.$("req-countdown").textContent, "Expired", line);
+    assert.equal(page.$("req-result").textContent, line);
+  }
+});
+
+test("request screen: a retired screen's expired answer writes nothing on the next one", async () => {
   const page = requestPage();
   page.open("A");
   await page.ready();
   page.tap("approve");
+  page.open("B", { lifetime: 600 });
+  page.jump(60_000);
   page.sends[0].reject(new Error("offline"));
   await settle();
-  assert.equal(page.$("req-result").textContent, "Could not send. Try again.");
-  assert.deepEqual([page.$("approve").disabled, page.$("deny").disabled], [false, false]);
+  await page.advance(1000);
+  assert.equal(page.$("req-result").textContent, "");
+});
+
+test("request screen: storage that fails or is missing still holds the rule in this page", async () => {
+  const refuse = () => { throw new Error("denied"); };
+  const broken = {
+    "getItem throws": () => ({ ...fakeStorage(), getItem: refuse }),
+    "setItem throws": () => ({ ...fakeStorage(), setItem: refuse }),
+    "every call throws": () => ({
+      get length() { return refuse(); },
+      key: refuse, getItem: refuse, setItem: refuse, removeItem: refuse,
+    }),
+    "no storage": () => undefined,
+    "reaching for storage throws": refuse,
+  };
+  for (const [name, make] of Object.entries(broken)) {
+    const storage = () => make();
+    const page = requestPage({ answers: answerStore(storage, () => NOW) });
+    await failedSend(page, ANSWERS[0]);
+    assert.equal(page.$("req-result").textContent, couldNotSend("Approve"), name);
+    page.open("A");
+    assert.equal(page.$("req-result").textContent, youTapped("Approve"), name);
+    page.tap("deny");
+    assert.equal(page.sends.length, 1, name);
+    await page.ready();
+    page.tap("approve");
+    assert.deepEqual(page.sends.map((s) => s.d), ["allow", "allow"], name);
+  }
+});
+
+test("answerStore: malformed stored values are ignored", async () => {
+  const values = [
+    "", "nonsense", "{", "null", "5", '"allow"', "[]", "{}", '{"d":"ALLOW"}', '{"d":true}', '{"d":["allow"]}',
+  ];
+  for (const value of values) {
+    const page = requestPage();
+    page.storage.setItem(`bellhop-answer:${PID}:A`, value);
+    assert.equal(page.answers.get(PID, "A"), null, value);
+    page.open("A");
+    assert.equal(page.$("req-result").textContent, "", value);
+    await page.ready();
+    assert.deepEqual(disabled(page, "approve", "deny"), [false, false], value);
+    page.tap("deny");
+    assert.equal(page.answers.get(PID, "A"), "deny", value);
+  }
+});
+
+test("answerStore: the first answer wins, and a read answer outlasts storage", () => {
+  const storage = fakeStorage();
+  const exp = NOW / 1000 + 60;
+  const first = answerStore(() => storage, () => NOW);
+  first.set(PID, "A", "allow", exp);
+  first.set(PID, "A", "deny", exp);
+  assert.equal(first.get(PID, "A"), "allow");
+  const second = answerStore(() => storage, () => NOW);
+  second.set(PID, "A", "deny", exp);
+  assert.equal(second.get(PID, "A"), "allow");
+  storage.entries.clear();
+  assert.equal(second.get(PID, "A"), "allow");
+});
+
+test("answerStore: creating a store drops old stored answers and keeps the rest", () => {
+  const day = 86_400;
+  const at = NOW / 1000;
+  const entry = (exp) => JSON.stringify({ d: "allow", exp });
+  const storage = fakeStorage(new Map([
+    [`bellhop-answer:${PID}:old`, entry(at - day - 1)],
+    ["bellhop-answer:0000000000000000:old", entry(at - day - 1)],
+    [`bellhop-answer:${PID}:kept`, entry(at - day)],
+    ["unrelated", entry(0)],
+  ]));
+  answerStore(() => storage, () => NOW);
+  assert.deepEqual([...storage.entries.keys()], [`bellhop-answer:${PID}:kept`, "unrelated"]);
+});
+
+test("answerStore: storage that throws while a store is created does not stop it", () => {
+  const refuse = () => { throw new Error("denied"); };
+  const old = () => fakeStorage(new Map([[`bellhop-answer:${PID}:old`, JSON.stringify({ d: "allow", exp: 0 })]]));
+  const stores = {
+    "reaching for storage throws": refuse,
+    "no storage": () => undefined,
+    "length throws": () => Object.defineProperty(old(), "length", { get: refuse }),
+    "key throws": () => ({ ...old(), key: refuse }),
+    "getItem throws": () => ({ ...old(), getItem: refuse }),
+    "removeItem throws": () => ({ ...old(), removeItem: refuse }),
+  };
+  for (const [name, storage] of Object.entries(stores)) {
+    let answers;
+    assert.doesNotThrow(() => { answers = answerStore(storage, () => NOW); }, name);
+    answers.set(PID, "A", "deny", NOW / 1000 + 60);
+    assert.equal(answers.get(PID, "A"), "deny", name);
+  }
+});
+
+test("answerStore: recording drops old stored answers that this page never read", () => {
+  const day = 86_400;
+  const at = NOW / 1000;
+  const storage = fakeStorage();
+  const answers = answerStore(() => storage, () => NOW);
+  // Written once this store exists, as by another tab.
+  storage.setItem(`bellhop-answer:${PID}:old`, JSON.stringify({ d: "allow", exp: at - day - 1 }));
+  storage.setItem(`bellhop-answer:${PID}:kept`, JSON.stringify({ d: "deny", exp: at - day }));
+  answers.set(PID, "new", "allow", at + 60);
+  assert.deepEqual([...storage.entries.keys()], [`bellhop-answer:${PID}:kept`, `bellhop-answer:${PID}:new`]);
+});
+
+// A Storage that counts more entries than it can name, as when another tab removes one midway.
+function shrunkStorage() {
+  const storage = fakeStorage();
+  Object.defineProperty(storage, "length", { get: () => storage.entries.size + 1 });
+  return storage;
+}
+
+test("answerStore: a key storage cannot name does not stop pruning or recording", () => {
+  const storage = shrunkStorage();
+  storage.setItem(`bellhop-answer:${PID}:stale`, JSON.stringify({ d: "allow", exp: NOW / 1000 - 86_401 }));
+  const answers = answerStore(() => storage, () => NOW);
+  assert.equal(storage.entries.size, 0);
+  answers.set(PID, "old", "allow", NOW / 1000 - 86_401);
+  answers.set(PID, "A", "deny", NOW / 1000 + 60);
+  assert.deepEqual([...storage.entries.keys()], [`bellhop-answer:${PID}:A`]);
+});
+
+test("request screen: a key storage cannot name does not stop the send", async () => {
+  const page = requestPage({ storage: shrunkStorage() });
+  page.open("A");
+  await page.ready();
   page.tap("approve");
-  assert.deepEqual(page.sends.map((s) => s.d), ["allow", "allow"]);
+  assert.deepEqual(page.sends.map((s) => s.d), ["allow"]);
+  assert.equal(page.$("req-result").textContent, "Sending...");
+});
+
+test("answerStore: recording drops entries more than a day past their exp", () => {
+  const day = 86_400;
+  const at = NOW / 1000;
+  for (const storage of [fakeStorage(), undefined]) {
+    let now = NOW - 2 * day * 1000;
+    const answers = answerStore(() => storage, () => now);
+    storage?.setItem("unrelated", JSON.stringify({ d: "allow", exp: 0 }));
+    answers.set(PID, "old", "allow", at - day - 1);
+    answers.set(PID, "kept", "deny", at - day);
+    now = NOW;
+    answers.set(PID, "new", "allow", at + 60);
+    assert.deepEqual(
+      ["old", "kept", "new"].map((rid) => answers.get(PID, rid)),
+      [null, "deny", "allow"],
+    );
+    if (storage) {
+      assert.deepEqual([...storage.entries.keys()], [
+        "unrelated", `bellhop-answer:${PID}:kept`, `bellhop-answer:${PID}:new`,
+      ]);
+    }
+  }
 });
 
 test("request screen: the Mac's answer shows on the current screen", async () => {
@@ -1127,7 +1547,7 @@ let boots = 0;
 
 // Stand-ins for the browser, so `boot` runs as the page runs it. The test can hold relay and store
 // reads, and `idle` returns once the page has nothing left to do but wait for the test.
-async function standInPage(t, { hash = "", hold = false, second = false } = {}) {
+async function standInPage(t, { hash = "", hold = false, second = false, storage = fakeStorage() } = {}) {
   let busy = 0;
   for (const name of ["decrypt", "digest", "sign", "verify"]) {
     const real = globalThis.crypto.subtle[name].bind(globalThis.crypto.subtle);
@@ -1177,6 +1597,8 @@ async function standInPage(t, { hash = "", hold = false, second = false } = {}) 
     otherTopic,
     holdRelay: hold,
     holdStore: false,
+    storage,
+    forgotten: [],
     reads: [],
     stores: [],
     posts: [],
@@ -1218,7 +1640,12 @@ async function standInPage(t, { hash = "", hold = false, second = false } = {}) 
               const done = () => tx.oncomplete();
               if (page.holdStore) page.stores.push(done);
               else queueMicrotask(done);
-              return { result: other ? [pairing, other] : [pairing] };
+              return { result: [pairing, other].filter((p) => p && !page.forgotten.includes(p.pid)) };
+            },
+            delete(pid) {
+              page.forgotten.push(pid);
+              queueMicrotask(() => tx.oncomplete());
+              return {};
             },
           }),
         };
@@ -1227,6 +1654,8 @@ async function standInPage(t, { hash = "", hold = false, second = false } = {}) 
         return request;
       },
     },
+    localStorage: storage,
+    confirm: () => true,
     top: globalThis.self,
     addEventListener: (type, listener) => { listeners[type] = listener; },
     requestAnimationFrame: (fn) => fn(),
@@ -1457,4 +1886,96 @@ test("page: a second Mac's request is answered as that Mac, from its row or its 
   await page.idle();
   await page.tick(2000);
   assert.equal($("req-result").textContent, "Applied on your Mac");
+});
+
+test("page: an answer is recorded under the Mac whose request it answers", async (t) => {
+  const storage = fakeStorage();
+  const page = await standInPage(t, { storage, second: true });
+  assert.notEqual(page.other.pid, PID);
+  await page.open(2);
+  assert.deepEqual(page.request(), [false, "E", true, false]);
+  page.$("deny").onclick();
+  await page.idle();
+  assert.deepEqual([...storage.entries.keys()], [`bellhop-answer:${page.other.pid}:E`]);
+});
+
+test("page: a failed answer is the only one offered, also after a reload and after its Mac is forgotten", async (t) => {
+  const storage = fakeStorage();
+  const key = `bellhop-answer:${PID}:A`;
+  const elsewhere = "bellhop-answer:0000000000000000:A";
+  storage.setItem(elsewhere, JSON.stringify({ d: "deny", exp: Math.floor(Date.now() / 1000) + 600 }));
+  const short = (page) => Object.assign(page.$("req-show"), { clientHeight: 100, scrollHeight: 100 });
+  // Another tab's store, made before anything is answered, so it has read no record.
+  const there = requestPage({ storage });
+
+  await t.test("the first load", async (t) => {
+    const page = await standInPage(t, { storage });
+    const { $ } = page;
+    short(page);
+    await page.open(0);
+    await page.tick(1500);
+    $("approve").onclick();
+    await page.idle();
+    page.posts[0].reject(new Error("offline"));
+    await page.idle();
+    assert.equal($("req-result").textContent, couldNotSend("Approve"));
+    assert.deepEqual(disabled(page, "approve", "deny"), [false, true]);
+    assert.deepEqual(Object.keys(JSON.parse(storage.getItem(key))), ["d", "exp"]);
+
+    $("req-back").onclick();
+    await page.idle();
+    await page.open(0);
+    assert.equal($("req-result").textContent, youTapped("Approve"));
+    $("deny").onclick();
+    await page.idle();
+    assert.equal(page.posts.length, 1);
+  });
+
+  await t.test("a reload", async (t) => {
+    const page = await standInPage(t, { storage, hash: "#r=A" });
+    const { $ } = page;
+    assert.equal($("req-result").textContent, youTapped("Approve"));
+    assert.deepEqual(disabled(page, "approve", "deny"), [true, true]);
+    $("deny").onclick();
+    await page.idle();
+    assert.equal(page.posts.length, 0);
+    short(page);
+    $("req-back").onclick();
+    await page.idle();
+    await page.open(0);
+    await page.tick(1500);
+    $("approve").onclick();
+    await page.idle();
+    assert.deepEqual(page.posts.map((p) => p.body.d), ["allow"]);
+
+    $("req-back").onclick();
+    await page.idle();
+    $("forget-list").children[0].onclick();
+    await page.idle();
+    assert.deepEqual(page.forgotten, [PID]);
+    assert.deepEqual([...storage.entries.keys()], [elsewhere, key]);
+  });
+
+  there.open("A");
+  await there.ready();
+  assert.equal(there.$("req-result").textContent, youTapped("Approve"));
+  there.tap("deny");
+  assert.equal(there.sends.length, 0);
+});
+
+test("page: with storage that refuses, the page still holds the answer across its own screens", async (t) => {
+  const refuse = () => { throw new Error("denied"); };
+  const storage = { get length() { return refuse(); }, key: refuse, getItem: refuse, setItem: refuse, removeItem: refuse };
+  const page = await standInPage(t, { storage });
+  const { $ } = page;
+  await page.open(0);
+  $("deny").onclick();
+  await page.idle();
+  page.posts[0].reject(new Error("offline"));
+  await page.idle();
+  $("req-back").onclick();
+  await page.idle();
+  await page.open(0);
+  assert.equal($("req-result").textContent, youTapped("Deny"));
+  assert.equal($("approve").disabled, true);
 });
