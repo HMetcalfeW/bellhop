@@ -1,5 +1,6 @@
 import BellhopSupport
 import Foundation
+import os
 
 /// Where a session is, from the human's point of view.
 enum Phase: String, CaseIterable {
@@ -203,12 +204,61 @@ struct AgentSession: Identifiable, Equatable {
 
     struct SuspendedAttention {
         fileprivate var shadow: AgentSession
+        fileprivate let liveWaitAtEnd: AttentionSound.Episode?
 
-        mutating func observe(_ name: String, _ event: [String: Any], at ts: Date) {
+        var continuesLiveWait: Bool {
+            guard let liveWaitAtEnd else { return false }
+            return shadow.attentionEpisode.value === liveWaitAtEnd
+        }
+
+        fileprivate mutating func updateSoundWaits(opening: Bool) {
+            if shadow.agent == "claude" {
+                shadow.updatePromotedWorkerSounds(eligible: { _ in shadow.liveHumanAttentionSoundIDs },
+                                                  opening: opening)
+            }
+            // A replay-only wait still holds the row in attention, but cannot carry a live chime.
+            if continuesLiveWait, shadow.liveHumanAttentionSoundIDs.isEmpty {
+                shadow.attentionEpisode.value = AttentionSound.Episode()
+            }
+        }
+
+        mutating func suppressSound(forAnswered request: PendingAttention<Attention>) {
+            // A local answer is no hook receipt. A late start can still recover the prompt.
+            guard shadow.toolRequests.suppressPermissionSound(matching: request) else { return }
+            updateSoundWaits(opening: false)
+        }
+
+        mutating func reconcileSound(with replacement: AgentSession) {
+            if shadow.toolRequests.suppressSounds(where: { request in
+                replacement.attentionWasCleared(request) || replacement.notificationSoundWasCleared(request)
+            }) {
+                updateSoundWaits(opening: false)
+            }
+        }
+
+        func containsAttentionSound(_ sound: AttentionSound, in episode: AttentionSound.Episode,
+                                    restrictedTo allowed: Set<UUID>?, given replacement: AgentSession?) -> Bool {
+            guard shadow.attentionEpisode.value === episode else { return false }
+            return shadow.pendingAttention.contains { request in
+                let matching = allowed?.contains(request.briefIdentity)
+                    ?? (request.briefIdentity == sound.requestID || request.openedLive)
+                guard !request.soundSuppressed, matching else {
+                    return false
+                }
+                guard let replacement else { return true }
+                return replacement.canRecoverAttention(request)
+                    && !replacement.notificationSoundWasCleared(request)
+            }
+        }
+
+        mutating func observe(_ name: String, _ event: [String: Any], at ts: Date, openedLive: Bool,
+                              openingAttention: Bool) {
             if ts < shadow.updatedAt {
-                _ = shadow.applyOvertakenAttention(name, event, at: ts)
+                let applied = shadow.applyOvertakenAttention(name, event, at: ts, openedLive: openedLive)
+                updateSoundWaits(opening: openingAttention && applied == .applied)
             } else {
-                shadow.apply(name, event, at: ts)
+                shadow.apply(name, event, at: ts, openedLive: openedLive)
+                updateSoundWaits(opening: openingAttention)
             }
         }
     }
@@ -242,7 +292,17 @@ struct AgentSession: Identifiable, Equatable {
     var env: [String: String] = [:]
     var routeEvidence: TerminalRouteEvidence?
     /// Outstanding requests take priority, then the main thread and running subagents.
-    var phase: Phase = .idle
+    var phase: Phase = .idle {
+        didSet {
+            if phase != oldValue { attentionEpisode.value = phase == .attention ? AttentionSound.Episode() : nil }
+        }
+    }
+    // Audio dispatch uses this token. It does not affect equality of session snapshots.
+    private struct AttentionEpisode: Equatable {
+        var value: AttentionSound.Episode?
+        static func == (lhs: Self, rhs: Self) -> Bool { true }
+    }
+    private var attentionEpisode = AttentionEpisode()
     /// What the main thread's own events say, before subagents are taken into account.
     private(set) var basePhase: Phase = .idle
     /// Foreground `Agent`/`Task` calls the main thread has started and not yet seen finish.
@@ -290,6 +350,187 @@ struct AgentSession: Identifiable, Equatable {
             pendingAttention = newValue.map { [PendingAttention(agentID: nil, attention: $0)] } ?? []
         }
     }
+    struct AttentionSound {
+        final class WorkerWait: Sendable {
+            private struct State: Sendable {
+                var carried: Set<UUID>
+                var eligible: Set<UUID>
+            }
+
+            private let state: OSAllocatedUnfairLock<State>
+            let humanOnly: Bool
+            let workerPermissionOnly: Bool
+            private let requiresSurvivor: Bool
+
+            init(carried: Set<UUID>, eligible: Set<UUID>, humanOnly: Bool = false,
+                 workerPermissionOnly: Bool = false, requiresSurvivor: Bool = true) {
+                state = OSAllocatedUnfairLock(initialState: State(carried: carried, eligible: eligible))
+                self.humanOnly = humanOnly
+                self.workerPermissionOnly = workerPermissionOnly
+                self.requiresSurvivor = requiresSurvivor
+            }
+
+            var requests: Set<UUID> { state.withLock { $0.carried } }
+
+            func update(eligible: Set<UUID>, opening: Bool, remapping: [UUID: UUID] = [:]) -> Bool {
+                state.withLock {
+                    for (old, rebuilt) in remapping {
+                        if $0.carried.remove(old) != nil { $0.carried.insert(rebuilt) }
+                        if $0.eligible.remove(old) != nil { $0.eligible.insert(rebuilt) }
+                    }
+                    let wasCarrying = !$0.carried.isEmpty
+                    $0.carried.formIntersection(eligible)
+                    if opening, !$0.carried.isEmpty || !requiresSurvivor && wasCarrying {
+                        $0.carried.formUnion(eligible.subtracting($0.eligible))
+                    }
+                    $0.eligible = eligible
+                    return !$0.carried.isEmpty
+                }
+            }
+        }
+
+        final class Episode: Sendable {
+            typealias Host = (id: String, episode: Episode, wait: WorkerWait?)
+
+            private struct WeakWait: Sendable {
+                weak var value: WorkerWait?
+            }
+
+            private struct State: Sendable {
+                var host: Host?
+                var promotedWaits: [WeakWait] = []
+            }
+
+            private let state = OSAllocatedUnfairLock(initialState: State())
+            var host: Host? { state.withLock { $0.host } }
+
+            func forward(to host: Host) -> [WorkerWait]? {
+                state.withLock {
+                    guard $0.host == nil else { return nil }
+                    $0.host = host
+                    let waits = $0.promotedWaits.compactMap(\.value)
+                    $0.promotedWaits.removeAll()
+                    return waits
+                }
+            }
+
+            func track(_ waits: [WorkerWait]) {
+                guard !waits.isEmpty else { return }
+                state.withLock {
+                    $0.promotedWaits.removeAll { $0.value == nil }
+                    $0.promotedWaits.append(contentsOf: waits.map { WeakWait(value: $0) })
+                }
+            }
+
+            func updateWorkerWaits(eligible: (Bool) -> Set<UUID>, opening: Bool,
+                                   workerPermissions: () -> Set<UUID> = { [] },
+                                   remapping: () -> [UUID: UUID] = { [:] }) {
+                // The store supplies synchronous lookups on its actor.
+                state.withLockUnchecked {
+                    $0.promotedWaits.removeAll { $0.value == nil }
+                    guard !$0.promotedWaits.isEmpty else { return }
+                    let live = $0.promotedWaits.contains { $0.value?.humanOnly == false } ? eligible(false) : []
+                    let human = $0.promotedWaits.contains { $0.value?.humanOnly == true } ? eligible(true) : []
+                    let permissions = $0.promotedWaits.contains { $0.value?.workerPermissionOnly == true }
+                        ? workerPermissions() : []
+                    let ids = remapping()
+                    $0.promotedWaits.removeAll {
+                        guard let wait = $0.value else { return true }
+                        let eligible = wait.workerPermissionOnly ? permissions : (wait.humanOnly ? human : live)
+                        return !wait.update(eligible: eligible, opening: opening, remapping: ids)
+                    }
+                }
+            }
+        }
+
+        let episode: Episode
+        let requestID: UUID
+        let wait: WorkerWait?
+        let hostedWorker: String?
+
+        init(episode: Episode, requestID: UUID, wait: WorkerWait? = nil, hostedWorker: String? = nil) {
+            self.episode = episode
+            self.requestID = requestID
+            self.wait = wait
+            self.hostedWorker = hostedWorker
+        }
+    }
+
+    func receiveAttentionSound(from source: AttentionSound.Episode, requests: Set<UUID>?,
+                               remapping: [UUID: UUID] = [:], eligible: (Bool) -> Set<UUID>) {
+        guard let episode = attentionEpisode.value, source !== episode else { return }
+        let live = eligible(false)
+        let wait = requests.map { AttentionSound.WorkerWait(carried: $0, eligible: live) }
+        guard let inherited = source.forward(to: (id, episode, wait)) else { return }
+        // Inherited waits keep their own restrictions and adopt the new host's eligibility baseline.
+        let human = inherited.contains(where: \.humanOnly) ? eligible(true) : []
+        var tracked = inherited.filter {
+            !$0.workerPermissionOnly &&
+                $0.update(eligible: $0.humanOnly ? human : live, opening: false, remapping: remapping)
+        }
+        if let wait { tracked.append(wait) }
+        episode.track(tracked)
+    }
+
+    func updatePromotedWorkerSounds(eligible: (Bool) -> Set<UUID>, opening: Bool,
+                                    workerPermissions: () -> Set<UUID> = { [] }) {
+        attentionEpisode.value?.updateWorkerWaits(eligible: eligible, opening: opening,
+                                                  workerPermissions: workerPermissions)
+    }
+
+    var attentionSound: AttentionSound? {
+        guard let episode = attentionEpisode.value else { return nil }
+        if let request = pendingAttention.last(where: { !$0.soundSuppressed }) {
+            return AttentionSound(episode: episode, requestID: request.briefIdentity)
+        }
+        return codexSubagentRequest.map {
+            AttentionSound(episode: episode, requestID: $0.briefIdentity)
+        }
+    }
+
+    func liveHumanAttentionSound(eligible: Set<UUID>) -> AttentionSound? {
+        // An older plan from a worker can still be open behind that worker's latest permission.
+        let latest = trackedBriefRequests.filter { eligible.contains($0.id) }.max { $0.at < $1.at }?.id
+        guard let episode = attentionEpisode.value, let id = latest ?? eligible.first else { return nil }
+        let wait = AttentionSound.WorkerWait(carried: eligible, eligible: eligible, humanOnly: true,
+                                             requiresSurvivor: false)
+        episode.track([wait])
+        return AttentionSound(episode: episode, requestID: id, wait: wait)
+    }
+
+    var attentionSoundClaims: [UUID: UUID] {
+        pendingAttention.reduce(into: [:]) { $0[$1.briefIdentity] = $1.soundClaim }
+    }
+
+    mutating func queueAttentionSound(_ id: UUID, claim: UUID) -> Bool {
+        guard let index = pendingAttention.firstIndex(where: { $0.briefIdentity == id && $0.soundClaim == nil }) else {
+            return false
+        }
+        pendingAttention[index].soundClaim = claim
+        return true
+    }
+
+    func hasPendingAttentionSound(_ id: UUID?, allowLive: Bool,
+                                  since start: Date = .distantPast, after end: Date? = nil) -> Bool {
+        pendingAttention.contains { request in
+            !request.soundSuppressed && (request.briefIdentity == id || (allowLive && request.openedLive))
+                && request.at >= start && (end.map { request.at > $0 } ?? true)
+        }
+    }
+
+    func liveAttentionSoundIDs(since start: Date, after end: Date, humanOnly: Bool = false) -> Set<UUID> {
+        Set(pendingAttention.lazy.filter {
+            $0.openedLive && !$0.soundSuppressed && $0.at >= start && $0.at > end
+                && (!humanOnly || !$0.attention.isPermission)
+        }.map(\.briefIdentity))
+    }
+
+    var liveHumanAttentionSoundIDs: Set<UUID> {
+        Set(pendingAttention.lazy.filter {
+            $0.openedLive && !$0.soundSuppressed && !(isCodexSession && $0.agentID != nil && $0.attention.isPermission)
+        }.map(\.briefIdentity))
+    }
+
     /// The subagent that raised `attention`, nil when the main thread did.
     var attentionFrom: String? {
         if let pending = pendingAttention.last { return pending.agentID }
@@ -474,7 +715,7 @@ struct AgentSession: Identifiable, Equatable {
     private var workerReviewEscalatedAt: Date?
     private(set) var failedAt: Date?
     /// The failure replayed from before the spool was first read, and the one last announced.
-    private(set) var replayedFailedAt: Date?
+    private var replayedFailedAt: Date?
     private(set) var announcedFailedAt: Date?
     private var failureAlertSince: Date?
     /// While the failure is taken for a repeat, when the one it repeats happened.
@@ -720,8 +961,8 @@ extension AgentSession {
         }
     }
 
-    mutating func apply(_ name: String, _ ev: [String: Any], at ts: Date) {
-        reduce(name, ev, at: ts)
+    mutating func apply(_ name: String, _ ev: [String: Any], at ts: Date, openedLive: Bool = false) {
+        reduce(name, ev, at: ts, openedLive: openedLive)
         settle(at: ts)
     }
 
@@ -734,7 +975,7 @@ extension AgentSession {
     /// fallback when the subagent has nothing of its own. Nothing else changes, and no tool receipt
     /// is recorded, so the real `PostToolUse` is applied as usual. A question or a plan is never dropped.
     mutating func dropAnsweredPermission(from agentID: String?, transcriptPath: String?, tool name: String,
-                                         at ts: Date) -> Bool {
+                                         at ts: Date) -> PendingAttention<Attention>? {
         var event: [String: Any] = [:]
         event["agent_id"] = agentID
         event["transcript_path"] = transcriptPath
@@ -746,20 +987,21 @@ extension AgentSession {
             }
         }
         guard let index = oldest(of: owner, named: true) ?? (owner == nil ? nil : oldest(of: nil, named: false))
-        else { return false }
-        pendingAttention.remove(at: index)
+        else { return nil }
+        let request = pendingAttention.remove(at: index)
         settle(at: ts)
-        return true
+        return request
     }
 
     /// Tool hooks from independent agents may arrive in a different order from their timestamps.
     /// Apply their request changes without moving the session's metadata or phase clock backward.
-    mutating func applyOvertakenAttention(_ name: String, _ ev: [String: Any], at ts: Date) -> OvertakenEvent {
+    mutating func applyOvertakenAttention(_ name: String, _ ev: [String: Any], at ts: Date,
+                                         openedLive: Bool = false) -> OvertakenEvent {
         let before = (pendingAttention, subagents, basePhase, lastSessionStartAt)
         let agentID = effectiveAgentID(name, ev)
         switch name {
         case "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure":
-            guard applyToolAttention(name, ev, from: agentID, at: ts) else { return .ignored }
+            guard applyToolAttention(name, ev, from: agentID, at: ts, openedLive: openedLive) else { return .ignored }
             if name != "PostToolUse" && name != "PostToolUseFailure",
                pendingAttention.contains(where: { $0.agentID == agentID && $0.at == ts }) {
                 if let agentID {
@@ -850,19 +1092,24 @@ extension AgentSession {
         shadow.toolRequests.resetAttention(at: end)
         shadow.subagents.removeAll { $0.lastSeenAt <= end }
         shadow.settle(at: updatedAt)
-        return SuspendedAttention(shadow: shadow)
+        let liveWaitAtEnd = liveHumanAttentionSoundIDs.isEmpty ? nil : attentionEpisode.value
+        var suspended = SuspendedAttention(shadow: shadow, liveWaitAtEnd: liveWaitAtEnd)
+        suspended.updateSoundWaits(opening: false)
+        return suspended
+    }
+
+    mutating func trackNotificationSoundClears(_ enabled: Bool) {
+        toolRequests.trackNotificationSoundClears(enabled)
     }
 
     mutating func restoreAttention(_ suspended: SuspendedAttention, after start: Date) -> Bool {
+        defer { trackNotificationSoundClears(false) }
         let shadow = suspended.shadow
+        let wasWaiting = phase == .attention
         var recovered: [PendingAttention<Attention>] = []
-        for request in shadow.pendingAttention where request.at > start && request.at > resetTime(for: request.agentID) {
-            if let tool = request.tool {
-                guard !toolRequests.wasFinished(tool, from: request.agentID, after: request.at),
-                      toolRequests.matchingRequest(tool, from: request.agentID, through: .distantFuture) == nil else { continue }
-            }
-            guard !pendingAttention.contains(request) else { continue }
-            toolRequests.addRequest(request)
+        for request in shadow.pendingAttention where request.at > start && canRecoverAttention(request) {
+            let suppressSound = notificationSoundWasCleared(request)
+            toolRequests.addRecoveredRequest(request, suppressSound: suppressSound)
             recovered.append(request)
         }
         guard let latest = recovered.last else { return false }
@@ -878,7 +1125,38 @@ extension AgentSession {
         updatedAt = max(updatedAt, latest.at)
         if basePhase == .idle { basePhase = .working }
         settle(at: updatedAt)
+        if phase == .attention, let source = shadow.attentionEpisode.value {
+            if !wasWaiting {
+                attentionEpisode = shadow.attentionEpisode
+            } else if agent == "claude" {
+                receiveAttentionSound(from: source, requests: nil, eligible: { _ in liveHumanAttentionSoundIDs })
+            }
+        }
         return true
+    }
+
+    private func canRecoverAttention(_ request: PendingAttention<Attention>) -> Bool {
+        guard !attentionWasCleared(request) else { return false }
+        if let tool = request.tool,
+           toolRequests.matchingRequest(tool, from: request.agentID, through: .distantFuture) != nil {
+            return false
+        }
+        return !pendingAttention.contains(request)
+    }
+
+    private func attentionWasCleared(_ request: PendingAttention<Attention>) -> Bool {
+        if request.at <= resetTime(for: request.agentID) { return true }
+        guard let tool = request.tool else { return false }
+        return toolRequests.wasFinished(tool, from: request.agentID, after: request.at)
+    }
+
+    private func notificationSoundWasCleared(_ request: PendingAttention<Attention>) -> Bool {
+        if toolRequests.notificationSoundWasCleared(request) { return true }
+        guard request.tool == nil, request.attention.kind == .input else { return false }
+        // A later input dialog from the same origin replaces the notice.
+        return pendingAttention.contains {
+            $0.tool == nil && $0.attention.kind == .input && $0.agentID == request.agentID && $0.at > request.at
+        }
     }
 
     /// A detached Codex worker's request on its own row. It keeps the request's real time, so the open
@@ -908,7 +1186,8 @@ extension AgentSession {
     }
 
     /// Applies the path-only worker fallback without moving the verified host's own clock or metadata.
-    mutating func applyLegacyCodexWorker(_ name: String, _ event: [String: Any], at ts: Date) -> Bool? {
+    mutating func applyLegacyCodexWorker(_ name: String, _ event: [String: Any], at ts: Date,
+                                         openedLive: Bool) -> Bool? {
         guard let thread = codexWorkerThread(event) else { return nil }
         let terminal = name == "SessionEnd" || name == "Stop" || name == "StopFailure" || name == "Interrupt"
         if terminal, !seenWorkerThreads.contains(thread) { return nil }
@@ -917,13 +1196,13 @@ extension AgentSession {
 
         let lastWorkerEvent = subagents.first { $0.id == thread }?.lastSeenAt ?? .distantPast
         if ts < max(updatedAt, lastWorkerEvent) {
-            return applyOvertakenAttention(name, event, at: ts) == .applied
+            return applyOvertakenAttention(name, event, at: ts, openedLive: openedLive) == .applied
         }
         let hostUpdate = updatedAt
         var workerEvent = event
         workerEvent["cwd"] = nil
         workerEvent["model"] = nil
-        apply(name, workerEvent, at: ts)
+        apply(name, workerEvent, at: ts, openedLive: openedLive)
         updatedAt = hostUpdate
         return true
     }
@@ -946,7 +1225,7 @@ extension AgentSession {
         toolRequests.restoreWorker(requests, after: cutoff) { _, attention in attention }
     }
 
-    private mutating func reduce(_ name: String, _ ev: [String: Any], at ts: Date) {
+    private mutating func reduce(_ name: String, _ ev: [String: Any], at ts: Date, openedLive: Bool) {
         updatedAt = ts
         if let c = ev["cwd"] as? String, !c.isEmpty { cwd = c }
         if let m = ev["model"] as? String, !m.isEmpty { model = m }
@@ -993,7 +1272,7 @@ extension AgentSession {
 
         case "PreToolUse":
             let blocking = Self.blockingAttention(toolName, input)
-            _ = applyToolAttention(name, ev, from: agentID, at: ts)
+            _ = applyToolAttention(name, ev, from: agentID, at: ts, openedLive: openedLive)
             if agentID == nil, ["Agent", "Task"].contains(toolName) {
                 notePendingSubagent(input)
                 noteAgentCall(ev, input)
@@ -1015,10 +1294,10 @@ extension AgentSession {
             } else {
                 basePhase = .working
             }
-            _ = applyToolAttention(name, ev, from: agentID, at: ts)
+            _ = applyToolAttention(name, ev, from: agentID, at: ts, openedLive: openedLive)
 
         case "PostToolUse", "PostToolUseFailure":
-            _ = applyToolAttention(name, ev, from: agentID, at: ts)
+            _ = applyToolAttention(name, ev, from: agentID, at: ts, openedLive: openedLive)
             if let agentID {
                 subagentTool(agentID, ev, toolName, input, at: ts)
             } else {
@@ -1049,13 +1328,13 @@ extension AgentSession {
                 if !pendingAttention.contains(where: { agentID == nil || $0.agentID == agentID }) {
                     raiseNotification(Attention(kind: .permission,
                                                 title: message.isEmpty ? "Needs your permission" : message),
-                                      from: agentID, event: ev, at: ts)
+                                      from: agentID, event: ev, at: ts, openedLive: openedLive)
                 }
             case "elicitation_dialog":
                 raiseNotification(Attention(kind: .input,
                                             title: message.isEmpty ? "Waiting for your input" : message,
                                             fullText: message.isEmpty ? nil : message),
-                                  from: agentID, event: ev, at: ts)
+                                  from: agentID, event: ev, at: ts, openedLive: openedLive)
             case "idle_prompt":
                 if agentID == nil, basePhase == .working,
                    !pendingAttention.contains(where: { $0.agentID == nil }) {
@@ -1217,7 +1496,7 @@ extension AgentSession {
 
     /// Codex workers track tool requests with the same matching and ordering as session hooks.
     mutating func applyWorkerAttention(_ name: String, _ event: [String: Any], at ts: Date,
-                                       saved: CodexWorkerAttention?, after cutoff: Date) -> Bool {
+                                       saved: CodexWorkerAttention?, after cutoff: Date, openedLive: Bool) -> Bool {
         let before = pendingAttention
         if let saved {
             let latestTool = name == "PermissionRequest" || name == "PreToolUse"
@@ -1236,7 +1515,7 @@ extension AgentSession {
         }
         switch name {
         case "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure":
-            _ = applyToolAttention(name, event, from: nil, at: ts, isWorkerState: true)
+            _ = applyToolAttention(name, event, from: nil, at: ts, isWorkerState: true, openedLive: openedLive)
         case "UserPromptSubmit":
             clearRequests(from: nil, at: ts)
         default:
@@ -1280,7 +1559,8 @@ extension AgentSession {
     }
 
     private mutating func applyToolAttention(_ name: String, _ event: [String: Any],
-                                             from agentID: String?, at ts: Date, isWorkerState: Bool = false) -> Bool {
+                                             from agentID: String?, at ts: Date, isWorkerState: Bool = false,
+                                             openedLive: Bool) -> Bool {
         let tool = AttentionTool(event, isRequest: name == "PermissionRequest",
                                  codexWorker: isWorkerState || isCodexWorker(agentID, event))
         let input = event["tool_input"] as? [String: Any] ?? [:]
@@ -1293,14 +1573,15 @@ extension AgentSession {
         let permissionCwd = name == "PermissionRequest" && attention?.kind == .permission ? event["cwd"] as? String : nil
         return toolRequests.apply(name, tool: tool, attention: attention, from: agentID,
                                   thread: isWorkerState ? CodexWorkerAttention.legacyThread(in: event) : codexThread(event),
-                                  permissionCwd: permissionCwd, at: ts)
+                                  permissionCwd: permissionCwd, at: ts, openedLive: openedLive)
     }
 
     private static func permissionAttention(_ tool: String, _ input: [String: Any]?) -> Attention {
         Attention(kind: .permission, title: "Allow \(toolLabel(tool))?", detail: input.map { summarize(tool, $0) })
     }
 
-    private mutating func raiseNotification(_ a: Attention, from agentID: String?, event: [String: Any], at ts: Date) {
+    private mutating func raiseNotification(_ a: Attention, from agentID: String?, event: [String: Any],
+                                           at ts: Date, openedLive: Bool) {
         let existing = pendingAttention.last {
             $0.agentID == agentID && $0.tool == nil && $0.attention.kind == a.kind && $0.at == ts
         }
@@ -1311,7 +1592,8 @@ extension AgentSession {
             basePhase = .working
         }
         toolRequests.addRequest(PendingAttention(agentID: agentID, attention: a, at: ts,
-                                                briefIdentity: existing?.briefIdentity))
+                                                briefIdentity: existing?.briefIdentity,
+                                                openedLive: existing?.openedLive ?? openedLive))
     }
 
     /// The thread a Codex event came from: its transcript path. Nil for Claude (its parallel tool calls

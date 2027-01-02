@@ -88,6 +88,11 @@ package struct AttentionTool: Hashable, Codable {
 package struct PendingAttention<Content: ToolAttentionContent>: Equatable {
     // Tool metadata can be filled in after a request opens.
     package private(set) var briefIdentity = UUID()
+    // Sound admission needs to tell an open live wait from a replayed one.
+    package private(set) var openedLive = false
+    // Prompts sharing a queued chime carry the primary request's ID.
+    package var soundClaim: UUID? = nil
+    package fileprivate(set) var soundSuppressed = false
     package let agentID: String?
     package var tool: AttentionTool?
     package var attention: Content
@@ -99,10 +104,15 @@ package struct PendingAttention<Content: ToolAttentionContent>: Equatable {
     package var permissionCwd: String?
     // A repeated escalation stays hidden until a start proves it can belong to a separate call.
     var repeatedAt: Date?
+    fileprivate var repeatedOpenedLive = false
 
     package init(agentID: String?, tool: AttentionTool? = nil, attention: Content, at: Date = .distantPast,
                  possibleToolIDs: Set<String>? = nil, thread: String? = nil, permissionCwd: String? = nil,
-                 briefIdentity: UUID? = nil, repeatedAt: Date? = nil) {
+                 briefIdentity: UUID? = nil, repeatedAt: Date? = nil, openedLive: Bool = false,
+                 repeatedOpenedLive: Bool = false, soundClaim: UUID? = nil) {
+        self.openedLive = openedLive
+        self.soundClaim = soundClaim
+        self.repeatedOpenedLive = repeatedOpenedLive
         if let briefIdentity { self.briefIdentity = briefIdentity }
         self.agentID = agentID
         self.tool = tool
@@ -112,6 +122,12 @@ package struct PendingAttention<Content: ToolAttentionContent>: Equatable {
         self.thread = thread
         self.permissionCwd = permissionCwd
         self.repeatedAt = repeatedAt
+    }
+
+    fileprivate mutating func noteRepeat(at time: Date, openedLive: Bool) {
+        guard time >= repeatedAt ?? .distantPast else { return }
+        repeatedOpenedLive = openedLive || (repeatedAt == time && repeatedOpenedLive)
+        repeatedAt = time
     }
 
     package static func == (lhs: Self, rhs: Self) -> Bool {
@@ -145,11 +161,47 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
     // Keep only the latest start per thread and origin. Older worker snapshots have no proof.
     private var threadStarts: [String: [AttentionToolEvent]]?
 
+    private enum NotificationClear: Hashable {
+        case allFrom(String?), permissionFrom(String?), mainPermission
+
+        func clears(_ request: PendingAttention<Content>, at ts: Date) -> Bool {
+            guard request.tool == nil else { return false }
+            switch self {
+            case .allFrom(let origin):
+                return request.agentID == origin && request.at <= ts
+            case .permissionFrom(let origin):
+                return request.agentID == origin && request.attention.isPermission && request.at <= ts
+            case .mainPermission:
+                return request.agentID == nil && request.attention.isPermission && request.at < ts
+            }
+        }
+    }
+
+    private struct NotificationSoundEvidence: Equatable {
+        // Only a replacement row needs evidence about notices it has not adopted yet.
+        var cutoffs: [NotificationClear: Date]?
+        static func == (lhs: Self, rhs: Self) -> Bool { true }
+    }
+    private var notificationSoundEvidence = NotificationSoundEvidence()
+
     package init() {}
+
+    package mutating func trackNotificationSoundClears(_ enabled: Bool) {
+        if !enabled {
+            notificationSoundEvidence.cutoffs = nil
+        } else if notificationSoundEvidence.cutoffs == nil {
+            notificationSoundEvidence.cutoffs = [:]
+        }
+    }
+
+    package func notificationSoundWasCleared(_ request: PendingAttention<Content>) -> Bool {
+        guard request.tool == nil, let cutoffs = notificationSoundEvidence.cutoffs else { return false }
+        return cutoffs.contains { rule, time in rule.clears(request, at: time) }
+    }
 
     package mutating func apply(_ name: String, tool: AttentionTool, attention: Content?,
                                 from agentID: String?, thread: String? = nil, permissionCwd: String? = nil,
-                                at ts: Date) -> Bool {
+                                at ts: Date, openedLive: Bool = false) -> Bool {
         // Hooks can share a timestamp. Within a tie, apply state changes in delivery order.
         guard ts >= resetTime(for: agentID) else { return false }
         if name == "PreToolUse", let thread {
@@ -164,14 +216,15 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
             guard !wasFinished(tool, from: agentID, after: ts) else { return false }
             noteToolStart(tool, from: agentID, at: ts)
             clearNotificationAttention(from: agentID, at: ts)
-            if let attention { raise(attention, for: tool, from: agentID, thread: thread, at: ts) }
+            if let attention { raise(attention, for: tool, from: agentID, thread: thread, at: ts, openedLive: openedLive) }
         } else if let attention {
             if tool.id == nil, attention.isPermission {
                 noteAnonymousPermission(attention, for: tool, from: agentID, thread: thread,
-                                        permissionCwd: permissionCwd, at: ts)
+                                        permissionCwd: permissionCwd, at: ts, openedLive: openedLive)
             } else {
                 guard !wasFinished(tool, from: agentID, after: ts) else { return false }
-                raise(attention, for: tool, from: agentID, thread: thread, permissionCwd: permissionCwd, at: ts)
+                raise(attention, for: tool, from: agentID, thread: thread, permissionCwd: permissionCwd,
+                      at: ts, openedLive: openedLive)
             }
             if let thread, let start = threadStarts?[thread]?.first(where: { $0.agentID == agentID }) {
                 clearAnsweredRequests(movedOnBy: start.tool, from: agentID, thread: thread, at: start.at)
@@ -213,14 +266,16 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
             let repeatedAt = pending[index].repeatedAt else { return }
         let request = pending[index]
         pending[index].repeatedAt = nil
+        pending[index].repeatedOpenedLive = false
         guard !pending.contains(where: { $0.agentID == agentID && $0.tool == signature && $0.at == repeatedAt })
         else { return }
         noteAnonymousPermission(request.attention, for: signature, from: agentID, thread: request.thread,
-                                permissionCwd: request.permissionCwd, at: repeatedAt)
+                                permissionCwd: request.permissionCwd, at: repeatedAt,
+                                openedLive: request.repeatedOpenedLive)
     }
 
     private mutating func noteAnonymousPermission(_ a: Content, for tool: AttentionTool, from agentID: String?,
-                                                 thread: String?, permissionCwd: String?, at ts: Date) {
+                                                 thread: String?, permissionCwd: String?, at ts: Date, openedLive: Bool) {
         let candidates = active.compactMap { active -> (id: String, startedAt: Date)? in
             guard active.agentID == agentID, active.at <= ts, !tool.name.isEmpty,
                   let id = active.tool.id, tool.matchesInput(of: active.tool) else { return nil }
@@ -228,7 +283,8 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         }
         if candidates.isEmpty {
             if !wasFinished(tool, from: agentID, after: ts) {
-                raise(a, for: tool, from: agentID, thread: thread, permissionCwd: permissionCwd, at: ts)
+                raise(a, for: tool, from: agentID, thread: thread, permissionCwd: permissionCwd,
+                      at: ts, openedLive: openedLive)
             }
             return
         }
@@ -246,13 +302,13 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
                 $0.agentID == agentID && $0.tool == tool && $0.at < ts && $0.thread == thread
                     && $0.permissionCwd == permissionCwd
                }) {
-                pending[index].repeatedAt = max(pending[index].repeatedAt ?? ts, ts)
+                pending[index].noteRepeat(at: ts, openedLive: openedLive)
             }
             return
         }
         removePermissionNotification(from: agentID, at: ts)
         addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts, possibleToolIDs: possibleIDs,
-                                    thread: thread, permissionCwd: permissionCwd))
+                                    thread: thread, permissionCwd: permissionCwd, openedLive: openedLive))
     }
 
     package mutating func addRequest(_ request: PendingAttention<Content>) {
@@ -260,10 +316,35 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
         pending.insert(request, at: index)
     }
 
-    private mutating func removePermissionNotification(from agentID: String?, at ts: Date) {
-        pending.removeAll {
-            $0.agentID == agentID && $0.at <= ts && $0.tool == nil && $0.attention.isPermission
+    package mutating func addRecoveredRequest(_ request: PendingAttention<Content>, suppressSound: Bool) {
+        var recovered = request
+        if suppressSound { recovered.soundSuppressed = true }
+        addRequest(recovered)
+    }
+
+    package mutating func suppressPermissionSound(matching request: PendingAttention<Content>) -> Bool {
+        // Two reducers may have handled the same hook and assigned it different request IDs.
+        guard let index = pending.firstIndex(where: {
+            $0.attention.isPermission && ($0.briefIdentity == request.briefIdentity ||
+                ($0.agentID == request.agentID && $0.at == request.at && $0.tool == request.tool))
+        }) else { return false }
+        pending[index].soundSuppressed = true
+        return true
+    }
+
+    package mutating func suppressSounds(where wasCleared: (PendingAttention<Content>) -> Bool) -> Bool {
+        var changed = false
+        for index in pending.indices {
+            let request = pending[index]
+            guard !request.soundSuppressed, wasCleared(request) else { continue }
+            pending[index].soundSuppressed = true
+            changed = true
         }
+        return changed
+    }
+
+    private mutating func removePermissionNotification(from agentID: String?, at ts: Date) {
+        clearNotifications(.permissionFrom(agentID), at: ts)
     }
 
     package func matchingRequest(_ tool: AttentionTool, from agentID: String?, through ts: Date,
@@ -285,7 +366,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
     }
 
     private mutating func raise(_ a: Content, for tool: AttentionTool, from agentID: String?,
-                                thread: String?, permissionCwd: String? = nil, at ts: Date) {
+                                thread: String?, permissionCwd: String? = nil, at ts: Date, openedLive: Bool) {
         removePermissionNotification(from: agentID, at: ts)
         if let index = matchingRequest(tool, from: agentID, through: .distantFuture) {
             if tool.id != nil { pending[index].tool?.id = tool.id }
@@ -297,7 +378,7 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
                $0.agentID == agentID && $0.tool.map { tool.matchesInput(of: $0) } == true
            }) { return }
         addRequest(PendingAttention(agentID: agentID, tool: tool, attention: a, at: ts,
-                                    thread: thread, permissionCwd: permissionCwd))
+                                    thread: thread, permissionCwd: permissionCwd, openedLive: openedLive))
     }
 
     package mutating func finishRequest(_ eventTool: AttentionTool, from agentID: String?, at ts: Date,
@@ -366,13 +447,20 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
     }
 
     private mutating func clearNotificationAttention(from agentID: String?, at ts: Date) {
-        pending.removeAll { $0.agentID == agentID && $0.at <= ts && $0.tool == nil }
+        clearNotifications(.allFrom(agentID), at: ts)
     }
 
     /// Claude's permission notification can omit the subagent ID. Later tool activity clears it
     /// even when it came from a different agent.
     private mutating func clearMainPermissionNotification(at ts: Date) {
-        pending.removeAll { $0.agentID == nil && $0.tool == nil && $0.attention.isPermission && $0.at < ts }
+        clearNotifications(.mainPermission, at: ts)
+    }
+
+    private mutating func clearNotifications(_ rule: NotificationClear, at ts: Date) {
+        if let cutoffs = notificationSoundEvidence.cutoffs {
+            notificationSoundEvidence.cutoffs?[rule] = max(ts, cutoffs[rule] ?? ts)
+        }
+        pending.removeAll { rule.clears($0, at: ts) }
     }
 
     /// A later start on the same Codex thread proves it moved past its prior permission, even with the same
@@ -452,7 +540,8 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
             PendingAttention(agentID: nil, tool: request.tool, attention: request.attention, at: request.at,
                              possibleToolIDs: request.possibleToolIDs, thread: request.thread == agentID ? thread : nil,
                              permissionCwd: request.permissionCwd, briefIdentity: request.briefIdentity,
-                             repeatedAt: request.repeatedAt)
+                             repeatedAt: request.repeatedAt, openedLive: request.openedLive,
+                             repeatedOpenedLive: request.repeatedOpenedLive, soundClaim: request.soundClaim)
         }
         func takeEvents(_ events: [AttentionToolEvent]) -> [AttentionToolEvent] {
             events.filter { $0.agentID == agentID }.map {
@@ -495,8 +584,9 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
                 let existing = unmatched.remove(at: index)
                 if let index = pending.firstIndex(of: existing) {
                     if attention.hasDetail, !existing.attention.hasDetail { pending[index].attention = attention }
+                    pending[index].soundClaim = existing.soundClaim ?? request.soundClaim
                     if let repeatedAt = request.repeatedAt {
-                        pending[index].repeatedAt = max(pending[index].repeatedAt ?? repeatedAt, repeatedAt)
+                        pending[index].noteRepeat(at: repeatedAt, openedLive: request.repeatedOpenedLive)
                     }
                 }
                 continue
@@ -507,7 +597,9 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
             addRequest(PendingAttention(agentID: nil, tool: tool, attention: attention, at: request.at,
                                         possibleToolIDs: request.possibleToolIDs, thread: request.thread,
                                         permissionCwd: request.permissionCwd,
-                                        briefIdentity: request.briefIdentity, repeatedAt: request.repeatedAt))
+                                        briefIdentity: request.briefIdentity, repeatedAt: request.repeatedAt,
+                                        openedLive: request.openedLive, repeatedOpenedLive: request.repeatedOpenedLive,
+                                        soundClaim: request.soundClaim))
         }
     }
 
@@ -540,4 +632,8 @@ package struct ToolAttentionRequests<Content: ToolAttentionContent>: Equatable {
     }
 }
 
-extension ToolAttentionRequests: Codable where Content: Codable {}
+extension ToolAttentionRequests: Codable where Content: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case pending, active, finished, resetAt, resetByOrigin, threadStarts
+    }
+}

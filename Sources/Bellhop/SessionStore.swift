@@ -53,9 +53,16 @@ final class SessionStore {
     /// Called after a live event moves a session to a new phase, or gives one that stays in Failed a failure to
     /// announce, which is passed as coming from `.working`.
     @ObservationIgnored var onTransition: ((AgentSession, Phase) -> Void)?
+    /// A transition uncovered on another row by a worker's hook, for the Mac only.
+    @ObservationIgnored var onLocalTransition: ((AgentSession, Phase) -> Void)?
+    /// A live worker event ended another row's wait for phone notifications.
+    @ObservationIgnored var onIndirectWorkerAttentionEnded: ((String) -> Void)?
     /// A live Mac alert while the phase stays `.attention`: a pending worker review gives way to a prompt or a
     /// failure, a failure over worker permissions gives way to a prompt, or a question over such a failure goes.
     @ObservationIgnored var onWorkerReviewEscalation: ((AgentSession) -> Void)?
+    /// A live Mac sound when a replayed wait already holds the row in attention.
+    @ObservationIgnored var onLiveAttentionSound: ((AgentSession, AgentSession.AttentionSound) -> Void)?
+    @ObservationIgnored private var queuedAttentionWaits: [UUID: AgentSession.AttentionSound.WorkerWait] = [:]
     /// Called at the end of a live event (never during replay) with the session as it now stands and the
     /// hook event's name. Smart text is the only user.
     @ObservationIgnored var onLiveEvent: ((AgentSession, _ hookEvent: String) -> Void)?
@@ -103,6 +110,8 @@ final class SessionStore {
     @ObservationIgnored private var timer: Timer?
     /// Replayed from the spool and not yet confirmed by a live event.
     @ObservationIgnored private var restored: Set<String> = []
+    /// Rows that have used spool history, even if a live hook opened or later confirmed them.
+    @ObservationIgnored private var replayedRows: Set<String> = []
     /// When the spool was first read: what is older was there before Bellhop was watching, which no
     /// session's own times can tell.
     @ObservationIgnored private var watchingSince: Date?
@@ -283,12 +292,319 @@ final class SessionStore {
         QuestionIndex(sessions: ordered, context: sessionContext(for:))
     }
 
+    func prepareAttentionSound(_ proposed: AgentSession.AttentionSound?, in session: AgentSession,
+                               allowReplacement: Bool)
+        -> AgentSession.AttentionSound? {
+        // A replayed Claude request can keep the row in attention across gaps between live waits.
+        let tracksLiveWait = allowReplacement && session.agent == "claude"
+        guard let sound = proposed ?? (tracksLiveWait ? liveHumanAttentionSound(for: session) : session.attentionSound)
+        else { return nil }
+        let humanOnly = sound.wait?.humanOnly == true
+        let live = liveAttentionSoundIDs(in: session, humanOnly: humanOnly)
+        let alternatives = allowReplacement ? session.trackedBriefRequests
+            .filter { $0.id != sound.requestID && live.contains($0.id) }
+            .sorted { $0.at > $1.at }.map(\.id) : []
+        let ranked = [sound.requestID] + alternatives
+        let candidates = allowReplacement ? ranked + Array(live.subtracting(ranked)) : ranked
+        for requestID in candidates where live.contains(requestID) {
+            let worker = attentionSoundWorker(requestID, in: session)
+            guard queueAttentionSound(requestID, in: session, worker: worker, claim: requestID) else { continue }
+            var wait = sound.wait
+            if session.agent == "codex", wait == nil {
+                // A replayed request can keep this row in attention after its last live request clears.
+                let carried = allowReplacement ? live : liveWorkerPermissionSoundIDs(in: session)
+                let initialWait = AgentSession.AttentionSound.WorkerWait(
+                    carried: carried, eligible: carried, workerPermissionOnly: !allowReplacement,
+                    requiresSurvivor: !allowReplacement)
+                sound.episode.track([initialWait])
+                wait = initialWait
+            }
+            if allowReplacement, session.agent == "codex" {
+                // A chime covers the live human prompts sharing this wait.
+                for prompt in liveAttentionSoundIDs(in: session, humanOnly: true) where prompt != requestID {
+                    let owner = attentionSoundWorker(prompt, in: session)
+                    _ = queueAttentionSound(prompt, in: session, worker: owner, claim: requestID)
+                }
+                queuedAttentionWaits[requestID] = wait
+            }
+            return .init(episode: sound.episode, requestID: requestID, wait: wait, hostedWorker: worker)
+        }
+        return nil
+    }
+
+    private func attentionSoundWorker(_ request: UUID, in session: AgentSession) -> String? {
+        session.waitingSubagentIDs.first {
+            liveWorkerAttentionSoundIDs($0, root: session.id).contains(request)
+        }
+    }
+
+    private func queueAttentionSound(_ request: UUID, in session: AgentSession, worker: String?, claim: UUID) -> Bool {
+        if let worker { return codexSubagents.queueAttentionSound(request, for: worker, claim: claim) }
+        if codexProvisionalWorkers[session.id]?.detached == true {
+            return codexProvisionalWorkers[session.id]?.worker.queueAttentionSound(request, for: session.id,
+                                                                                  claim: claim) == true
+        }
+        return session.agent != "codex" || sessions[session.id]?.queueAttentionSound(request, claim: claim) == true
+    }
+
+    private func attentionSoundClaim(in session: AgentSession, among requests: Set<UUID>) -> UUID? {
+        guard !requests.isEmpty else { return nil }
+        func matching(_ claims: [UUID: UUID]) -> UUID? {
+            claims.first(where: { requests.contains($0.key) })?.value
+        }
+        if let claim = matching(session.attentionSoundClaims) { return claim }
+        if let provisional = codexProvisionalWorkers[session.id], provisional.detached,
+           let claim = matching(provisional.worker.attentionSoundClaims(for: session.id)) { return claim }
+        return session.waitingSubagentIDs.lazy.compactMap { matching(self.codexSubagents.attentionSoundClaims(for: $0)) }.first
+    }
+
+    func soundMomentForQueuedFailureRepeat(_ sound: AgentSession.AttentionSound, in sessionID: String,
+                                           since alertSince: Date) -> SoundMoment? {
+        if let row = sessions[sessionID], row.attentionSound?.episode === sound.episode {
+            let moment: SoundMoment? = if row.isFailedBehindWorkerPermission, row.hasKnownFailure,
+                                          row.peekAlertSince == alertSince {
+                .error
+            } else if row.hasOnlyCodexWorkerPermissions {
+                .attention
+            } else {
+                nil
+            }
+            if let moment {
+                let carried = sound.wait?.requests ?? [sound.requestID]
+                var pending = false
+                for worker in row.permissionOnlyCodexWorkerIDs {
+                    for request in liveWorkerAttentionSoundIDs(worker, root: sessionID) where carried.contains(request) {
+                        _ = codexSubagents.queueAttentionSound(request, for: worker, claim: sound.requestID)
+                        pending = true
+                    }
+                }
+                if pending { return moment }
+            }
+        }
+        return movedWorkerPermissionSoundMoment(sound, from: sessionID)
+    }
+
+    func soundMomentForQueuedAttention(_ sound: AgentSession.AttentionSound, in sessionID: String) -> SoundMoment? {
+        queuedAttentionWaits[sound.requestID] = nil
+        if isAttentionSoundPending(sound, in: sessionID) { return .attention }
+        return movedWorkerPermissionSoundMoment(sound, from: sessionID)
+    }
+
+    private func movedWorkerPermissionSoundMoment(_ sound: AgentSession.AttentionSound, from sessionID: String)
+        -> SoundMoment? {
+        // The permission keeps its claim when the worker moves to a different host.
+        let roots = codexRoots
+        if let worker = sound.hostedWorker, let host = codexSubagents.root(for: worker, among: roots),
+           host != sessionID, let row = sessions[host], row.permissionOnlyCodexWorkerIDs.contains(worker),
+           codexSubagents.attentionSoundClaims(for: worker)[sound.requestID] == sound.requestID {
+            if row.hasOnlyCodexWorkerPermissions,
+               liveWorkerAttentionSoundIDs(worker, root: host).contains(sound.requestID) { return .attention }
+            if row.isFailedBehindWorkerPermission, row.hasKnownFailure, let failure = row.failedAt,
+               liveWorkerAttentionSoundIDs(worker, root: host, after: failure).contains(sound.requestID) { return .error }
+        }
+        // Promotion can rebuild the request ID while leaving the original chime's claim intact.
+        guard sound.wait?.humanOnly != true, sound.episode.host != nil else { return nil }
+        for (worker, requests) in codexSubagents.requestsClaimedByAttentionSound(sound.requestID) {
+            guard let host = codexSubagents.root(for: worker, among: roots), host != sessionID,
+                  let row = sessions[host], row.permissionOnlyCodexWorkerIDs.contains(worker),
+                  row.isFailedBehindWorkerPermission, row.hasKnownFailure, let failure = row.failedAt
+            else { continue }
+            let live = liveWorkerAttentionSoundIDs(worker, root: host, after: failure)
+            if !live.isDisjoint(with: requests) { return .error }
+        }
+        return nil
+    }
+
+    private func isAttentionSoundPending(_ sound: AgentSession.AttentionSound, in sessionID: String) -> Bool {
+        var target = (id: sessionID, episode: sound.episode)
+        var allowed = sound.wait?.requests
+        // Promotion removes the source row, so an alert can follow successive hosts.
+        while let host = target.episode.host {
+            if let wait = host.wait {
+                let requests = wait.requests
+                allowed = allowed?.intersection(requests) ?? requests
+            }
+            target = (host.id, host.episode)
+        }
+        if let provisional = codexProvisionalWorkers[target.id], let held = provisional.heldAttentionSound,
+           held.episode === target.episode {
+            let live = survivingAttentionSoundRequests(held, root: target.id, after: provisional.ancestryCutoff)
+            if live.values.contains(where: { !(allowed?.intersection($0) ?? $0).isEmpty }) { return true }
+        }
+        let session = sessions[target.id]
+        let promotedWait = sound.wait?.humanOnly != true && target.episode !== sound.episode
+        if promotedWait, let session, session.phaseForDisplay == .attention,
+           session.attentionSound?.episode === target.episode {
+            let pending = (allowed ?? liveAttentionSoundIDs(in: session)).contains { request in
+                // The other row's chime may have played already or lost its request in the move.
+                let competingWait = attentionSoundClaim(in: session, among: [request]).flatMap { queuedAttentionWaits[$0] }
+                return competingWait?.requests.contains(request) != true
+                    && hasAttentionSound(request, in: session, allowLive: false)
+            }
+            if pending {
+                carryWorkerPermissionSoundClaim(sound.requestID, in: session, allowed: allowed)
+                return true
+            }
+        } else if !promotedWait, let session, session.phaseForDisplay == .attention {
+            let current = session.attentionSound
+            let sameEpisode = current?.episode === sound.episode
+            let pending: Bool
+            if let allowed {
+                pending = hasCarriedAttentionSound(allowed, in: session, claim: sound.requestID)
+            } else if let current {
+                // The original request can survive a reordered lifecycle. A replacement must stay in the same wait.
+                pending = current.requestID == sound.requestID ||
+                    hasAttentionSound(sound.requestID, in: session, allowLive: sameEpisode)
+            } else {
+                pending = false
+            }
+            if pending {
+                if sameEpisode { carryWorkerPermissionSoundClaim(sound.requestID, in: session, allowed: allowed) }
+                return true
+            }
+        }
+        // A worker's claim follows its live request, even back to a row whose wait ended during the move.
+        let roots = codexRoots
+        for (worker, requests) in codexSubagents.requestsClaimedByAttentionSound(sound.requestID) {
+            guard let host = codexSubagents.root(for: worker, among: roots),
+                  let row = sessions[host], row.phaseForDisplay == .attention, row.waitingSubagentIDs.contains(worker)
+            else { continue }
+            let live = liveWorkerAttentionSoundIDs(worker, root: host, humanOnly: sound.wait?.humanOnly == true)
+            if !live.isDisjoint(with: requests) { return true }
+        }
+        if sound.wait?.workerPermissionOnly != true, roots.contains(where: { host in
+            guard host != target.id, let row = sessions[host], row.phaseForDisplay == .attention else { return false }
+            let live = row.liveHumanAttentionSoundIDs
+            return row.attentionSoundClaims.contains { live.contains($0.key) && $0.value == sound.requestID }
+        }) {
+            return true
+        }
+        // Replay can rebuild the row before a late start recovers its suspended requests.
+        guard !promotedWait, let ended = endedSessions[target.id], clock() < ended.suspendedUntil else { return false }
+        return ended.suspended?.containsAttentionSound(sound, in: target.episode, restrictedTo: allowed,
+                                                       given: session) == true
+    }
+
+    private func carryWorkerPermissionSoundClaim(_ claim: UUID, in session: AgentSession, allowed: Set<UUID>?) {
+        // The workers still waiting on this chime carry its claim to any later host.
+        if session.hasOnlyPermissionAttention, let detached = codexProvisionalWorkers[session.id], detached.detached {
+            let live = detached.liveAttentionSoundIDs(for: session.id)
+            let prompts = detached.liveAttentionSoundIDs(for: session.id, humanOnly: true)
+            for request in live.subtracting(prompts) where allowed?.contains(request) ?? true {
+                _ = queueAttentionSound(request, in: session, worker: nil, claim: claim)
+            }
+            return
+        }
+        guard session.hasOnlyCodexWorkerPermissions else { return }
+        for worker in session.permissionOnlyCodexWorkerIDs {
+            for request in liveWorkerAttentionSoundIDs(worker, root: session.id)
+                where allowed?.contains(request) ?? true {
+                _ = codexSubagents.queueAttentionSound(request, for: worker, claim: claim)
+            }
+        }
+    }
+
+    private func hasAttentionSound(_ requestID: UUID?, in session: AgentSession, allowLive: Bool) -> Bool {
+        if session.hasPendingAttentionSound(requestID, allowLive: allowLive) { return true }
+        if let detached = codexProvisionalWorkers[session.id], detached.detached {
+            return detached.worker.hasPendingAttentionSound(requestID, for: session.id, allowLive: allowLive,
+                                                            after: detached.ancestryCutoff)
+        }
+        guard session.agent == "codex" else { return false }
+        return session.waitingSubagentIDs.contains { worker in
+            hasHostedAttentionSound(requestID, worker: worker, root: session.id, allowLive: allowLive)
+        }
+    }
+
+    private func hasCarriedAttentionSound(_ requests: Set<UUID>, in session: AgentSession, claim: UUID) -> Bool {
+        requests.contains { request in
+            // Escalating from a worker review can already have queued this prompt's own sound.
+            let owner = attentionSoundClaim(in: session, among: [request])
+            return (owner == nil || owner == claim) && hasAttentionSound(request, in: session, allowLive: false)
+        }
+    }
+
+    private func hasHostedAttentionSound(_ requestID: UUID?, worker: String, root: String, allowLive: Bool) -> Bool {
+        codexSubagents.hasPendingAttentionSound(requestID, for: worker, allowLive: allowLive,
+                                               since: codexRequestCutoffs[root] ?? .distantPast,
+                                               after: codexWorkerCutoffs[root] ?? .distantPast)
+    }
+
+    private func liveWorkerAttentionSoundIDs(_ worker: String, root: String, after cutoff: Date = .distantPast,
+                                            humanOnly: Bool = false) -> Set<UUID> {
+        codexSubagents.liveAttentionSoundIDs(for: worker, since: codexRequestCutoffs[root] ?? .distantPast,
+                                            after: max(cutoff, codexWorkerCutoffs[root] ?? .distantPast),
+                                            humanOnly: humanOnly)
+    }
+
+    private func liveWorkerPermissionSoundIDs(in session: AgentSession) -> Set<UUID> {
+        // A prompt may briefly cover a permission on the same worker without answering it.
+        session.waitingSubagentIDs.reduce(into: []) { requests, worker in
+            let live = liveWorkerAttentionSoundIDs(worker, root: session.id)
+            let prompts = liveWorkerAttentionSoundIDs(worker, root: session.id, humanOnly: true)
+            requests.formUnion(live.subtracting(prompts))
+        }
+    }
+
+    func liveHumanAttentionSound(for session: AgentSession) -> AgentSession.AttentionSound? {
+        session.liveHumanAttentionSound(eligible: liveAttentionSoundIDs(in: session, humanOnly: true))
+    }
+
+    private func liveAttentionSoundIDs(in session: AgentSession, humanOnly: Bool = false) -> Set<UUID> {
+        let local = humanOnly ? session.liveHumanAttentionSoundIDs
+            : session.liveAttentionSoundIDs(since: .distantPast, after: .distantPast)
+        if let detached = codexProvisionalWorkers[session.id], detached.detached {
+            return local.union(detached.liveAttentionSoundIDs(for: session.id, humanOnly: humanOnly))
+        }
+        return session.waitingSubagentIDs.reduce(into: local) { requests, worker in
+            requests.formUnion(liveWorkerAttentionSoundIDs(worker, root: session.id, humanOnly: humanOnly))
+        }
+    }
+
+    /// A provisional row and its promoted worker record the same live hook in separate reducers.
+    private func rebuiltAttentionSoundIDs(from row: AgentSession, provisional: ProvisionalCodexWorker,
+                                          to rebuilt: Set<UUID>, events: [UUID: BriefActivity.Event]) -> [UUID: UUID] {
+        let source = provisional.detached ? provisional.briefRequests : (briefActivity[row.id]?.requests ?? [:])
+        let local = provisional.detached ? provisional.liveAttentionSoundIDs(for: row.id)
+            : row.liveAttentionSoundIDs(since: .distantPast, after: .distantPast)
+        let originalIDs = Dictionary(grouping: local) { source[$0]?.receiptOrder }
+        let rebuiltIDs = Dictionary(grouping: rebuilt) { events[$0]?.receiptOrder }
+        return originalIDs.reduce(into: [:]) { aliases, pair in
+            guard let order = pair.key, pair.value.count == 1, let before = pair.value.first,
+                  let matches = rebuiltIDs[order], matches.count == 1, let after = matches.first,
+                  before != after, source[before] == events[after] else { return }
+            aliases[before] = after
+        }
+    }
+
+    private func survivingAttentionSoundRequests(_ held: ProvisionalCodexWorker.HeldAttentionSound, root: String,
+                                                 after cutoff: Date, humanOnly: Bool = false) -> [String: Set<UUID>] {
+        held.workerRequests.reduce(into: [:]) { requests, worker in
+            let live = worker.value.intersection(liveWorkerAttentionSoundIDs(
+                worker.key, root: root, after: cutoff, humanOnly: humanOnly))
+            if !live.isEmpty { requests[worker.key] = live }
+        }
+    }
+
     func session(forQuestion id: QuestionIndex.Entry.ID) -> AgentSession? {
         guard let context = id.context, sessionContexts[id.sessionID] == context,
               let session = sessionForJump(id.sessionID),
               let request = session.questionRequests.first(where: { $0.id == id.requestID }),
               (0..<(request.wording?.count ?? 1)).contains(id.position) else { return nil }
         return session
+    }
+
+    private func updateDetachedAttentionSound(_ episode: AgentSession.AttentionSound.Episode,
+                                              in worker: ProvisionalCodexWorker, id: String, opening: Bool,
+                                              remapping: () -> [UUID: UUID] = { [:] }) {
+        episode.updateWorkerWaits(eligible: { humanOnly in
+            var live = worker.liveAttentionSoundIDs(for: id, humanOnly: humanOnly)
+            if let held = worker.heldAttentionSound, held.episode === episode {
+                live.formUnion(survivingAttentionSoundRequests(
+                    held, root: id, after: worker.ancestryCutoff, humanOnly: humanOnly).values.joined())
+            }
+            return live
+        }, opening: opening, remapping: remapping)
     }
 
     private struct QueuedCodexEvent {
@@ -359,12 +675,18 @@ final class SessionStore {
             let rollout: CodexRollout.SubagentMeta?
         }
 
+        struct HeldAttentionSound {
+            let episode: AgentSession.AttentionSound.Episode
+            var workerRequests: [String: Set<UUID>]
+        }
+
         struct Activity {
             let name: String
             let fields: [String: Any]
             let time: Date
             let snapshot: CodexWorkerRun.Snapshot?
             let replay: Bool
+            let openedLive: Bool
             let receipt: BriefReceipt?
 
             func openedRequests(_ current: [AgentSession.BriefRequest], replacing previous: [AgentSession.BriefRequest])
@@ -387,6 +709,8 @@ final class SessionStore {
         var announceAdd = false
         var liveReceipt = false
         var detachedSession: AgentSession?
+        var hasOnlySocketActivity = true
+        var heldAttentionSound: HeldAttentionSound?
         var ancestry: Ancestry?
         var ancestryCutoff = Date.distantPast
         var retriedMetadata = false
@@ -398,6 +722,10 @@ final class SessionStore {
             recentRequestEvents.merging(openQuestionEvents) { recent, _ in recent }
         }
 
+        func liveAttentionSoundIDs(for id: String, humanOnly: Bool = false) -> Set<UUID> {
+            worker.liveAttentionSoundIDs(for: id, since: .distantPast, after: ancestryCutoff, humanOnly: humanOnly)
+        }
+
         func pendingApproval(for id: String) -> CodexSubagents.Request? {
             guard let request = worker.request(for: id), request.time > ancestryCutoff else { return nil }
             return request
@@ -405,6 +733,7 @@ final class SessionStore {
 
         @discardableResult
         mutating func record(_ activity: Activity, id: String, after cutoff: Date = .distantPast) -> Bool {
+            if activity.receipt == nil { hasOnlySocketActivity = false }
             earliestActivity = min(earliestActivity, activity.time)
             latestActivity = max(latestActivity, activity.time)
             if activities.count == CodexRolloutBatch.eventLimit {
@@ -414,7 +743,8 @@ final class SessionStore {
             activities.append(activity)
             let previous = worker.trackedBriefRequests(for: id)
             let accepted = worker.record(activity.name, id: id, sessionID: id, event: activity.fields, meta: nil,
-                                         at: activity.time, snapshot: activity.snapshot, after: cutoff)
+                                         at: activity.time, snapshot: activity.snapshot, after: cutoff,
+                                         openedLive: activity.openedLive)
             if accepted {
                 let questions = Set(worker.questions(for: id).map(\.id))
                 openQuestionEvents = openQuestionEvents.filter { questions.contains($0.key) }
@@ -725,7 +1055,8 @@ final class SessionStore {
         }
         let snapshot = replay ? CodexWorkerRun.snapshot(in: event.envelope) : nil
         let activity = ProvisionalCodexWorker.Activity(name: name, fields: fields, time: time, snapshot: snapshot,
-                                                       replay: replay, receipt: event.source.briefReceipt)
+                                                       replay: replay, openedLive: isLiveAttentionSound(at: time, replay: replay),
+                                                       receipt: event.source.briefReceipt)
         provisional.record(activity, id: id)
         codexProvisionalWorkers[id] = provisional
         if let fallbackToken, !wasAwaiting, provisional.awaitingAnnouncement {
@@ -781,7 +1112,7 @@ final class SessionStore {
             let previous = codexSubagents.trackedBriefRequests(for: id)
             let accepted = codexSubagents.record(activity.name, id: id, sessionID: sessionHint ?? id,
                                                  event: activity.fields, meta: inferred, at: activity.time,
-                                                 snapshot: activity.snapshot, after: boundary)
+                                                 snapshot: activity.snapshot, after: boundary, openedLive: activity.openedLive)
             if accepted {
                 for request in activity.openedRequests(codexSubagents.trackedBriefRequests(for: id), replacing: previous) {
                     requestEvents[request.id] = request.event
@@ -800,7 +1131,36 @@ final class SessionStore {
                                                     after: max(boundary, replayEnd))
         }
         codexWorkerCutoffs[id] = nil
+        let wasWaiting = host.phase == .attention
         updateCodexSubagents(&host, among: roots, at: provisional.latestActivity)
+        let held = provisional.heldAttentionSound
+        let heldLive = held.map { Set(survivingAttentionSoundRequests($0, root: root, after: boundary).values.joined()) } ?? []
+        let visibleEpisode = visible ? row?.attentionSound?.episode : nil
+        let remapping = row.map {
+            rebuiltAttentionSoundIDs(from: $0, provisional: provisional,
+                                     to: liveWorkerAttentionSoundIDs(id, root: root), events: requestEvents)
+        } ?? [:]
+        let claims = provisional.detached ? provisional.worker.attentionSoundClaims(for: id)
+            : row?.attentionSoundClaims ?? [:]
+        for (request, claim) in claims {
+            _ = codexSubagents.queueAttentionSound(remapping[request] ?? request, for: id, claim: claim)
+        }
+        if let row, let episode = visibleEpisode {
+            let promoted = row.waitingSubagentIDs.union([id]).intersection(host.waitingSubagentIDs)
+            var live = held?.episode === episode ? heldLive : []
+            for worker in promoted {
+                live.formUnion(liveWorkerAttentionSoundIDs(worker, root: root))
+            }
+            if !live.isEmpty {
+                // An established host wait must not inherit a separate worker's chime.
+                host.receiveAttentionSound(from: episode, requests: wasWaiting ? live : nil, remapping: remapping,
+                                           eligible: { liveAttentionSoundIDs(in: host, humanOnly: $0) })
+            }
+        }
+        if let held, held.episode !== visibleEpisode, !heldLive.isEmpty {
+            host.receiveAttentionSound(from: held.episode, requests: wasWaiting ? heldLive : nil, remapping: remapping,
+                                       eligible: { liveAttentionSoundIDs(in: host, humanOnly: $0) })
+        }
         carryOpenedPullRequests(of: row ?? provisional.detachedSession, to: &host)
         sessions[root] = host
         mergeBriefRequests(requestEvents, for: host)
@@ -837,6 +1197,10 @@ final class SessionStore {
         let ts = time ?? Self.envelopeTime(envelope, fallback: receipt?.at ?? Date())
         let workerRun = replay ? CodexWorkerRun.snapshot(in: envelope) : nil
         let provider = envelope["agent"] as? String ?? "claude"
+        let canOpenAttention = Self.opensAttention(name, ev)
+        let confirmedOpening = receipt != nil && !provisionalRoot && canOpenAttention
+        let openedLive = isLiveAttentionSound(at: ts, replay: replay)
+        let openingAttention = openedLive && canOpenAttention
         // A pull request was opened whether or not the event still says anything about the session's
         // state, so its link is kept however this returns, late and worker events included.
         defer { noteOpenedPullRequests(ev, from: id, agent: provider, inferred: inferred, at: ts) }
@@ -856,15 +1220,23 @@ final class SessionStore {
                 if !replay, accepted { recordHookReceipt(envelope, fromWorker: true) }
                 return
             }
+            let legacyOpenedLive = isLiveAttentionSound(at: ts, replay: replay, openingIn: confirmedOpening ? id : nil)
             if !rolloutUnclassified, var session = sessions[id],
-               let accepted = session.applyLegacyCodexWorker(name, ev, at: ts) {
+               let accepted = session.applyLegacyCodexWorker(name, ev, at: ts, openedLive: legacyOpenedLive) {
                 guard ts > (codexWorkerCutoffs[id] ?? .distantPast) else { return }
                 let previous = sessions[id]
+                session.updatePromotedWorkerSounds(eligible: { liveAttentionSoundIDs(in: session, humanOnly: $0) },
+                                                   opening: legacyOpenedLive && canOpenAttention && accepted,
+                                                   workerPermissions: { liveWorkerPermissionSoundIDs(in: session) })
                 sessions[id] = session
-                if !replay, accepted {
+                if replay, accepted {
+                    replayedRows.insert(id)
+                } else if accepted {
                     recordBriefActivity(for: session, replacing: previous, at: ts, receipt: receipt)
                     recordHookReceipt(envelope, fromWorker: true)
-                    report(id, replacing: previous ?? session, at: ts)
+                    if !report(id, replacing: previous ?? session, at: ts) {
+                        reportLiveLocalAttentionSound(replacing: previous, at: ts)
+                    }
                 }
                 return
             }
@@ -926,11 +1298,16 @@ final class SessionStore {
         if let mainThreadPath { s.noteCodexMainThread(mainThreadPath) }
         // Sticky: a session the classifier command started stays one, whichever event says so first.
         if envelope["classifier"] as? Bool == true { s.classifierRun = true }
-        let suspended = replay ? nil : attentionAtResume(id: id, event: name, fields: ev, at: ts, session: s)
-        // The row keeps the time of the main thread's failure it shows, which tells whether that was this event.
-        let liveFailure = name == "StopFailure" && AgentSession.agentID(ev) == nil ? ts : nil
+        let suspended = replay ? nil : attentionAtResume(id: id, event: name, fields: ev, at: ts,
+                                                         session: s, openedLive: openedLive,
+                                                         openingAttention: openingAttention)
+        s.trackNotificationSoundClears(suspended != nil || endedSessions[id]?.suspended != nil)
+        let opensLiveWait = isLiveAttentionSound(at: ts, replay: replay, openingIn: confirmedOpening ? id : nil)
+        let opensLocalAttention = opensLiveWait && canOpenAttention
+        // Only the live event for this main-thread failure can announce a spooled copy.
+        let liveFailure = !replay && name == "StopFailure" && AgentSession.agentID(ev) == nil ? ts : nil
         if ts < s.updatedAt {
-            let applied = s.applyOvertakenAttention(name, ev, at: ts)
+            let applied = s.applyOvertakenAttention(name, ev, at: ts, openedLive: opensLiveWait)
             if name == "UserPromptSubmit" { s.noteLatePrompt(ev, at: ts) }
             let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
             if !replay, applied == .applied || recoveredAttention {
@@ -943,6 +1320,9 @@ final class SessionStore {
                 } else if RouteSnapshot(s, pin: tuiPins[id]) != oldRouteSnapshot {
                     bumpRoutingRevision(for: id)
                 }
+                s.updatePromotedWorkerSounds(eligible: { liveAttentionSoundIDs(in: s, humanOnly: $0) },
+                                             opening: opensLocalAttention && applied == .applied,
+                                             workerPermissions: { liveWorkerPermissionSoundIDs(in: s) })
                 sessions[id] = s
             }
             var joined: Set<String> = []
@@ -953,8 +1333,13 @@ final class SessionStore {
             if applied == .applied {
                 recordBriefActivity(for: s, replacing: previous, at: ts, receipt: receipt)
             }
-            if !replay, !recoveredAttention {
-                report(id, replacing: previous ?? s, at: ts, liveFailure: liveFailure, joined: joined)
+            if recoveredAttention, let suspended {
+                reportRecoveredAttentionSound(s, replacing: previous, suspended: suspended)
+            } else if !replay {
+                let reported = report(id, replacing: previous ?? s, at: ts, liveFailure: liveFailure, joined: joined)
+                if !reported, applied == .applied {
+                    reportLiveLocalAttentionSound(replacing: previous, at: ts)
+                }
             }
             return
         }
@@ -966,7 +1351,7 @@ final class SessionStore {
 
         if Self.applyHookIdentity(envelope, to: &s) { pidStarts[id] = Self.pidStart(envelope) }
 
-        s.apply(name, ev, at: ts)
+        s.apply(name, ev, at: ts, openedLive: opensLiveWait)
         // A failure spooled after the first read found no socket, and has not been heard.
         if replay, s.failedAt != previous?.failedAt, let failedAt = s.failedAt,
            failedAt <= watchingSince ?? .distantFuture {
@@ -975,7 +1360,10 @@ final class SessionStore {
         if replay, name == "Stop", AgentSession.agentID(ev) == nil { s.holdRestoredMainShells(stoppedAt: ts, now: clock()) }
         let recoveredAttention = suspended.map { s.restoreAttention($0, after: ts) } ?? false
         if s.agent == "codex" {
-            updateCodexSubagents(&s, among: codexRoots.union([id]), at: ts)
+            updateCodexSubagents(&s, among: codexRoots.union([id]), at: ts, openingAttention: opensLocalAttention)
+        } else {
+            s.updatePromotedWorkerSounds(eligible: { liveAttentionSoundIDs(in: s, humanOnly: $0) },
+                                         opening: opensLocalAttention)
         }
 
         if s.cwd != oldCwd {
@@ -1037,6 +1425,7 @@ final class SessionStore {
                             failed: isNewMainEvent ? outcome : nil, awaitingClassification: provisionalRoot)
         if replay {
             restored.insert(id)
+            replayedRows.insert(id)
         } else {
             restored.remove(id)
             recordHookReceipt(envelope, fromWorker: provisionalRoot)
@@ -1045,11 +1434,69 @@ final class SessionStore {
                         includeDetails: refreshTitleAndDetails, transcriptPath: ev["transcript_path"] as? String)
         readClaudeSubagentMeta(session: id, event: ev, retry: name == "SubagentStart" && !replay)
         let from = previous.map { s.reportedPhase(replacing: $0, liveFailure: liveFailure) } ?? old
-        if !replay, !recoveredAttention, from != s.phase { onTransition?(s, from) }
+        if recoveredAttention, let suspended {
+            reportRecoveredAttentionSound(s, replacing: previous, suspended: suspended)
+        } else if !replay, from != s.phase {
+            onTransition?(s, from)
+        }
         if escalated { onWorkerReviewEscalation?(s) }
+        if !replay, !recoveredAttention, from == s.phase, !escalated {
+            reportLiveLocalAttentionSound(replacing: previous, at: ts)
+        }
         // Process the phase change before onboarding presents its first-session peek.
         if !replay, isNew, !provisionalRoot { onAdd?(s) }
         if !replay { onLiveEvent?(s, name) }
+    }
+
+    private static func opensAttention(_ name: String, _ event: [String: Any]) -> Bool {
+        if name == "PermissionRequest" || name == "PreToolUse" { return true }
+        return name == "Notification" &&
+            ["permission_prompt", "elicitation_dialog"].contains(event["notification_type"] as? String ?? "")
+    }
+
+    private func isLiveAttentionSound(at time: Date, replay: Bool, openingIn row: String? = nil,
+                                      allowsDetachedWorker: Bool = false) -> Bool {
+        guard !replay else { return false }
+        if time > (watchingSince ?? .distantPast) { return true }
+        // A delayed socket opening can sound on a row that has no spool or suspended history.
+        guard let row, isLiveOnlyRow(row) else { return false }
+        guard let provisional = codexProvisionalWorkers[row] else { return true }
+        return allowsDetachedWorker && provisional.detached && provisional.hasOnlySocketActivity
+    }
+
+    private func isLiveOnlyRow(_ row: String) -> Bool {
+        return !replayedRows.contains(row) && endedSessions[row] == nil
+    }
+
+    private func reportRecoveredAttentionSound(_ session: AgentSession, replacing previous: AgentSession?,
+                                               suspended: AgentSession.SuspendedAttention) {
+        guard session.agent == "claude", session.phaseForDisplay == .attention,
+              !suspended.continuesLiveWait, previous?.liveHumanAttentionSoundIDs.isEmpty != false,
+              let sound = liveHumanAttentionSound(for: session)
+        else { return }
+        // A new live request only the suspended row saw has not had a chance to sound yet.
+        onLiveAttentionSound?(session, sound)
+    }
+
+    private func reportLiveLocalAttentionSound(replacing previous: AgentSession?, at time: Date) {
+        guard let previous, let current = sessions[previous.id] else { return }
+        let added = current.liveHumanAttentionSoundIDs.subtracting(previous.liveHumanAttentionSoundIDs)
+        guard !added.isEmpty else { return }
+        let live = liveAttentionSoundIDs(in: previous, humanOnly: true)
+        if live.isEmpty {
+            reportLiveAttentionSound(current, replacing: previous, at: time)
+        } else if current.agent == "codex", let claim = attentionSoundClaim(in: previous, among: live) {
+            for prompt in added { _ = queueAttentionSound(prompt, in: current, worker: nil, claim: claim) }
+        }
+    }
+
+    private func reportLiveAttentionSound(_ current: AgentSession, replacing previous: AgentSession, at time: Date) {
+        guard !restored.contains(previous.id) || time > (watchingSince ?? .distantPast),
+              current.phaseForDisplay == .attention,
+              previous.phaseForDisplay == .attention, !previous.hasOnlyCodexWorkerPermissions,
+              let sound = liveHumanAttentionSound(for: current)
+        else { return }
+        onLiveAttentionSound?(current, sound)
     }
 
     private func recordBriefActivity(for session: AgentSession, replacing previous: AgentSession?,
@@ -1125,8 +1572,13 @@ final class SessionStore {
         }
         guard var s = sessions[sessionID] else { return }
         let previous = s
-        guard s.dropAnsweredPermission(from: agentID, transcriptPath: transcriptPath, tool: tool, at: clock())
+        guard let answered = s.dropAnsweredPermission(from: agentID, transcriptPath: transcriptPath, tool: tool,
+                                                       at: clock())
         else { return }
+        endedSessions[sessionID]?.suspended?.suppressSound(forAnswered: answered)
+        s.updatePromotedWorkerSounds(eligible: { liveAttentionSoundIDs(in: s, humanOnly: $0) },
+                                     opening: false,
+                                     workerPermissions: { liveWorkerPermissionSoundIDs(in: s) })
         sessions[sessionID] = s
         report(sessionID, replacing: previous, at: clock())
     }
@@ -1209,14 +1661,17 @@ final class SessionStore {
 
     /// Keep following live hooks while a newer lifetime's SessionStart is still in flight.
     private func attentionAtResume(id: String, event: String, fields: [String: Any], at ts: Date,
-                                   session: AgentSession) -> AgentSession.SuspendedAttention? {
+                                   session: AgentSession, openedLive: Bool, openingAttention: Bool)
+        -> AgentSession.SuspendedAttention? {
         guard var ended = endedSessions[id] else { return nil }
         if clock() >= ended.suspendedUntil { ended.suspended = nil }
+        // Replay only updates the replacement. Its receipts can end a queued wait before the next live hook.
+        ended.suspended?.reconcileSound(with: session)
         if event == "SessionStart", fields["source"] as? String != "compact", ts >= session.lastSessionStartAt {
             endedSessions[id] = nil
             return ended.suspended
         }
-        ended.suspended?.observe(event, fields, at: ts)
+        ended.suspended?.observe(event, fields, at: ts, openedLive: openedLive, openingAttention: openingAttention)
         endedSessions[id] = ended
         return nil
     }
@@ -1277,8 +1732,16 @@ final class SessionStore {
         let boundary = max(provisional?.ancestryCutoff ?? .distantPast, localCutoff,
                            root.flatMap { codexWorkerCutoffs[$0] } ?? .distantPast)
         let visibleHost = root.flatMap { sessions[$0] }
+        let detaches = visibleHost == nil && (provisional != nil || !codexSubagents.knows(childID))
+        let socketHost = childID == id ? root : codexSubagents.root(for: id, among: roots)
+        let opensAttention = Self.opensAttention(name, ev)
+        let confirmedOpening = receipt != nil && (provisional == nil || detaches) && socketHost == root && opensAttention
+        let openingRow = visibleHost?.id ?? (detaches ? childID : nil)
+        let openedLive = isLiveAttentionSound(at: time, replay: replay,
+                                              openingIn: confirmedOpening ? openingRow : nil,
+                                              allowsDetachedWorker: detaches)
 
-        if visibleHost == nil, provisional != nil || !codexSubagents.knows(childID) {
+        if detaches {
             guard time > boundary,
                   childID != id || !CodexRollout.blocksUnclassifiedRootEvent(ev, sessionID: id, lookupPending: true)
             else { return false }
@@ -1289,7 +1752,7 @@ final class SessionStore {
             }
             candidate.ancestryCutoff = max(candidate.ancestryCutoff, boundary)
             let activity = ProvisionalCodexWorker.Activity(name: name, fields: ev, time: time, snapshot: snapshot,
-                                                           replay: replay, receipt: receipt)
+                                                           replay: replay, openedLive: openedLive, receipt: receipt)
             let previous = sessions[childID]
             let accepted = recordDetachedCodexWorker(candidate, activity: activity, id: childID,
                                                      envelope: envelope, after: boundary)
@@ -1320,10 +1783,52 @@ final class SessionStore {
             }
             removeSession(childID, deleteSpool: false)
         }
-        let accepted = codexSubagents.record(name, id: childID, sessionID: id, event: ev,
-                                             meta: meta, at: time, snapshot: snapshot, after: boundary)
+        let delayedDestination: String?
+        if !openedLive, opensAttention, receipt != nil, provisional == nil,
+           let socketHost, socketHost != root, rows[socketHost] != nil,
+           isLiveAttentionSound(at: time, replay: replay, openingIn: socketHost) {
+            delayedDestination = socketHost
+        } else {
+            delayedDestination = nil
+        }
+        let checkingOpening = opensAttention && (openedLive || delayedDestination != nil)
+        let previousWorkerHuman = checkingOpening ? codexSubagents.liveAttentionSoundIDs(
+            for: childID, since: .distantPast, after: .distantPast, humanOnly: true) : []
+        let originalHostHuman = checkingOpening ? root.flatMap { rows[$0] }.map {
+            liveAttentionSoundIDs(in: $0, humanOnly: true)
+        } ?? [] : []
+        func record(_ workers: inout CodexSubagents, openedLive: Bool) -> Bool {
+            workers.record(name, id: childID, sessionID: id, event: ev, meta: meta,
+                           at: time, snapshot: snapshot, after: boundary, openedLive: openedLive)
+        }
+        var openedAfterMove = false
+        if let delayedDestination {
+            // Rollout ancestry and older events can keep the worker on its prior host.
+            var moved = codexSubagents
+            if record(&moved, openedLive: true), moved.root(for: childID, among: codexRoots) == delayedDestination {
+                codexSubagents = moved
+                openedAfterMove = true
+            }
+        }
+        let accepted = openedAfterMove || record(&codexSubagents, openedLive: openedLive)
+        let opening = opensAttention && (openedLive || openedAfterMove)
+        if accepted, opening, visibleHost == nil { extendHeldWorkerAttentionSound(childID) }
         let rootID = codexSubagents.root(for: childID, among: codexRoots)
-        syncCodexSubagents(at: time, notifying: replay ? nil : rootID.flatMap { rows[$0] })
+        if accepted, replay, let rootID { replayedRows.insert(rootID) }
+        let before = rootID.flatMap { rows[$0] }
+        var hasNewHuman = false
+        if accepted, opening, let rootID, let before {
+            // A hook can put the worker on another row that was already waiting.
+            let previousHuman = rootID == root ? originalHostHuman : liveAttentionSoundIDs(in: before, humanOnly: true)
+            let added = liveWorkerAttentionSoundIDs(childID, root: rootID, humanOnly: true).subtracting(previousWorkerHuman)
+            hasNewHuman = previousHuman.isEmpty && !added.isEmpty
+            if !added.isEmpty, let claim = attentionSoundClaim(in: before, among: previousHuman) {
+                for prompt in added { _ = codexSubagents.queueAttentionSound(prompt, for: childID, claim: claim) }
+            }
+        }
+        syncCodexSubagents(at: time, notifying: replay ? nil : before,
+                           openingWorkerAttention: accepted && opening, soundNewHumanRequest: hasNewHuman,
+                           reportIndirectChanges: !replay)
         if accepted, let rootID, let session = sessions[rootID] {
             recordBriefActivity(for: session, replacing: visibleHost, at: time, receipt: receipt)
         }
@@ -1332,6 +1837,23 @@ final class SessionStore {
         }
         readCodexChildModel(childID, at: time)
         return accepted
+    }
+
+    private func extendHeldWorkerAttentionSound(_ child: String) {
+        let holdingParents = Set(codexProvisionalWorkers.compactMap { id, worker in
+            worker.heldAttentionSound == nil ? nil : id
+        })
+        guard !holdingParents.isEmpty, let id = codexSubagents.root(for: child, among: holdingParents),
+              var parent = codexProvisionalWorkers[id], var held = parent.heldAttentionSound else { return }
+        let live = liveWorkerAttentionSoundIDs(child, root: id, after: parent.ancestryCutoff)
+        // A newly opened request can carry the chime only while a held request is still pending.
+        let surviving = survivingAttentionSoundRequests(held, root: id, after: parent.ancestryCutoff)
+        guard !live.isEmpty, !surviving.isEmpty else { return }
+        held.workerRequests = surviving
+        held.workerRequests[child] = live
+        parent.heldAttentionSound = held
+        updateDetachedAttentionSound(held.episode, in: parent, id: id, opening: true)
+        codexProvisionalWorkers[id] = parent
     }
 
     private func adoptLegacyCodexWorker(_ id: String, under root: String, after cutoff: Date) {
@@ -1348,14 +1870,31 @@ final class SessionStore {
             retireDetachedCodexWorker(id, at: activity.time)
             return true
         }
-        var row = sessions[id] ?? detached.detachedSession ?? AgentSession(id: id, at: activity.time)
+        let previous = sessions[id]
+        var row = previous ?? detached.detachedSession ?? AgentSession(id: id, at: activity.time)
         if activity.time >= row.updatedAt {
             if Self.applyHookIdentity(envelope, to: &row, preserveTerminal: true) { pidStarts[id] = Self.pidStart(envelope) }
             if let cwd = activity.fields["cwd"] as? String, !cwd.isEmpty { row.cwd = cwd }
             if let model = activity.fields["model"] as? String, !model.isEmpty { row.model = model }
             row.updatedAt = activity.time
         }
-        showDetachedCodexApproval(&detached, id: id, row: row, notify: !activity.replay)
+        let opening = accepted && activity.openedLive && Self.opensAttention(activity.name, activity.fields)
+        let previousHuman = opening ? previous.map { liveAttentionSoundIDs(in: $0, humanOnly: true) } ?? [] : []
+        showDetachedCodexApproval(&detached, id: id, row: row, notify: !activity.replay, openingAttention: opening)
+        if provisional.detached, accepted,
+           let episode = detached.heldAttentionSound?.episode ?? detached.detachedSession?.attentionSound?.episode {
+            updateDetachedAttentionSound(episode, in: detached, id: id, opening: opening)
+        }
+        if opening, let previous, let current = sessions[id] {
+            if previousHuman.isEmpty {
+                reportLiveAttentionSound(current, replacing: previous, at: activity.time)
+            } else if let claim = attentionSoundClaim(in: previous, among: previousHuman) {
+                for prompt in liveAttentionSoundIDs(in: current, humanOnly: true).subtracting(previousHuman) {
+                    let owner = attentionSoundWorker(prompt, in: current)
+                    _ = queueAttentionSound(prompt, in: current, worker: owner, claim: claim)
+                }
+            }
+        }
         if codexRolloutBatches[id] == nil, !detached.retriedMetadata,
            let path = CodexRollout.transcriptPath(in: activity.fields) {
             readCodexChildMetadata(id, path: path, at: activity.time,
@@ -1378,8 +1917,29 @@ final class SessionStore {
     }
 
     private func showDetachedCodexApproval(_ worker: inout ProvisionalCodexWorker, id: String,
-                                            row session: AgentSession, notify: Bool) {
+                                           row session: AgentSession, notify: Bool, openingAttention: Bool = false) {
         let previous = sessions[id]
+        if !isLiveOnlyRow(id) { worker.hasOnlySocketActivity = false }
+        // A nested request can outlive its visible provisional row until the real root appears.
+        if sessionContexts[id] == worker.context, let previous, let episode = previous.attentionSound?.episode {
+            let live = previous.waitingSubagentIDs.compactMap { child -> (String, Set<UUID>)? in
+                let requests = liveWorkerAttentionSoundIDs(child, root: id, after: worker.ancestryCutoff)
+                return requests.isEmpty ? nil : (child, requests)
+            }
+            if !live.isEmpty {
+                worker.heldAttentionSound = ProvisionalCodexWorker.HeldAttentionSound(
+                    episode: episode, workerRequests: Dictionary(uniqueKeysWithValues: live))
+            }
+            if !worker.detached {
+                let remapping = rebuiltAttentionSoundIDs(from: previous, provisional: worker,
+                                                         to: worker.liveAttentionSoundIDs(for: id),
+                                                         events: worker.briefRequests)
+                for (request, claim) in previous.attentionSoundClaims {
+                    _ = worker.worker.queueAttentionSound(remapping[request] ?? request, for: id, claim: claim)
+                }
+                updateDetachedAttentionSound(episode, in: worker, id: id, opening: openingAttention) { remapping }
+            }
+        }
         var row = session
         let request = worker.pendingApproval(for: id)
         row.showDetachedWorkerRequest(request)
@@ -1526,20 +2086,40 @@ final class SessionStore {
     /// `before` is the row a live event or answer is about, as it was before any of it was applied.
     /// Returns the workers that joined a session.
     @discardableResult
-    private func syncCodexSubagents(at time: Date, notifying before: AgentSession? = nil) -> Set<String> {
+    private func syncCodexSubagents(at time: Date, notifying before: AgentSession? = nil,
+                                    openingWorkerAttention: Bool = false, soundNewHumanRequest: Bool = false,
+                                    reportIndirectChanges: Bool = false) -> Set<String> {
         let joined = adoptWaitingCodexWorkers()
         let roots = codexRoots
+        var endedWaits: [String] = []
+        var uncoveredFailures: [AgentSession] = []
         for (id, var session) in sessions where roots.contains(id) {
             let previous = session
-            updateCodexSubagents(&session, among: roots, at: time)
+            updateCodexSubagents(&session, among: roots, at: time,
+                                 openingAttention: openingWorkerAttention && id == before?.id)
             // A delayed start can correct elapsed time without changing the child's identity.
             guard session != previous || session.trackedBriefRequests != previous.trackedBriefRequests ||
                 !session.subagents.elementsEqual(previous.subagents, by: {
                 $0.startedAt == $1.startedAt
             }) else { continue }
             sessions[id] = session
+            guard reportIndirectChanges, id != before?.id else { continue }
+            // A worker permission can keep phone attention active while the Mac shows a failure.
+            if previous.phase == .attention, session.phase != .attention {
+                endedWaits.append(id)
+            }
+            if session.showsUnheardFailure, !previous.showsUnheardFailure {
+                uncoveredFailures.append(previous)
+            }
         }
-        if let before { report(before.id, replacing: before, at: time, joined: joined) }
+        if let before, !report(before.id, replacing: before, at: time, joined: joined),
+           soundNewHumanRequest, let current = sessions[before.id] {
+            reportLiveAttentionSound(current, replacing: before, at: time)
+        }
+        for id in endedWaits { onIndirectWorkerAttentionEnded?(id) }
+        for previous in uncoveredFailures {
+            report(previous.id, replacing: previous, at: time, joined: joined, localOnly: true)
+        }
         return joined
     }
 
@@ -1559,7 +2139,8 @@ final class SessionStore {
         return attempted.filter { codexProvisionalWorkers[$0] == nil }
     }
 
-    private func updateCodexSubagents(_ session: inout AgentSession, among roots: Set<String>, at time: Date) {
+    private func updateCodexSubagents(_ session: inout AgentSession, among roots: Set<String>, at time: Date,
+                                     openingAttention: Bool = false) {
         let boundary = codexWorkerCutoffs[session.id] ?? .distantPast
         let children = codexSubagents.children(of: session.id, among: roots, after: boundary)
         // A verified worker whose later read failed was filed by its path. Its requests follow it
@@ -1580,6 +2161,9 @@ final class SessionStore {
         }.map(\.id))
         session.replaceCodexSubagents(children, requests: requests, questions: questions,
                                       possiblyStaleWorkerIDs: possiblyStaleWorkerIDs, at: time)
+        session.updatePromotedWorkerSounds(eligible: { liveAttentionSoundIDs(in: session, humanOnly: $0) },
+                                             opening: openingAttention,
+                                             workerPermissions: { liveWorkerPermissionSoundIDs(in: session) })
     }
 
     private var codexRoots: Set<String> {
@@ -1741,16 +2325,21 @@ final class SessionStore {
 
     /// Reports what a change did to a row, however it came about, `previous` being the row before all of
     /// it: a new phase, or else a new alert within attention.
+    @discardableResult
     private func report(_ id: String, replacing previous: AgentSession, at time: Date, liveFailure: Date? = nil,
-                        joined: Set<String> = []) {
-        guard var session = sessions[id], reports(session, replacing: previous, joined: joined) else { return }
+                        joined: Set<String> = [], localOnly: Bool = false) -> Bool {
+        guard var session = sessions[id], reports(session, replacing: previous, joined: joined) else { return false }
         let from = session.reportedPhase(replacing: previous, liveFailure: liveFailure)
         if from != session.phase {
-            onTransition?(session, from)
+            let transition = localOnly ? onLocalTransition : onTransition
+            transition?(session, from)
         } else if session.noteWorkerReviewEscalation(from: previous, at: time) {
             sessions[id] = session
             onWorkerReviewEscalation?(session)
+        } else {
+            return false
         }
+        return true
     }
 
     /// Marks the row and the caller's copy, which the peek is timed from.
@@ -2495,6 +3084,10 @@ final class SessionStore {
         for (id, s) in sessions where !s.subagents.isEmpty {
             var next = s
             guard next.expireSubagents(now: now) else { continue }
+            if next.agent != "codex" {
+                next.updatePromotedWorkerSounds(eligible: { liveAttentionSoundIDs(in: next, humanOnly: $0) },
+                                               opening: false)
+            }
             sessions[id] = next
         }
     }
@@ -2688,6 +3281,7 @@ final class SessionStore {
         codexWorkerRollouts[id] = nil
         if !preserveDetachedWorker { codexProvisionalWorkers[id] = nil }
         restored.remove(id)
+        replayedRows.remove(id)
         tuiPins[id] = nil
         tuiMisses[id] = nil
         tuiSeenAt[id] = nil

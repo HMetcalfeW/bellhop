@@ -866,6 +866,13 @@ final class IslandController: NSObject {
             }
             self.transition(session, from: old)
         }
+        store.onLocalTransition = { [weak self] session, old in
+            self?.transition(session, from: old)
+        }
+        store.onIndirectWorkerAttentionEnded = { [weak self] id in
+            guard let phoneNotifications = self?.phoneNotifications else { return }
+            MainActor.assumeIsolated { phoneNotifications.sessionRemoved(id) }
+        }
         store.onWorkerReviewEscalation = { [weak self] session in
             guard let self else { return }
             // The raw phase stays `.attention`, so `transition` never hears this.
@@ -875,8 +882,15 @@ final class IslandController: NSObject {
                 if session.hasKnownFailure { return self.handOverKnownFailure(session) }
                 self.store.noteFailureAnnounced(&session)
             }
-            self.sounds.play(agent: session.agent, moment: failed ? .error : .attention)
+            if failed {
+                self.queueSessionSound(.error, for: session)
+            } else if let sound = self.store.liveHumanAttentionSound(for: session) {
+                self.queueSessionSound(.attention, for: session, attention: sound)
+            }
             self.presentSessionAlert(session, urgent: true)
+        }
+        store.onLiveAttentionSound = { [weak self] session, sound in
+            self?.queueSessionSound(.attention, for: session, attention: sound)
         }
         store.onAdd = { [weak self] session in self?.sessionAdded(session) }
         store.onReceipt = { [weak self] in
@@ -2079,6 +2093,32 @@ final class IslandController: NSObject {
         }
     }
 
+    private func queueSessionSound(_ moment: SoundMoment, for session: AgentSession,
+                                   attention target: AgentSession.AttentionSound? = nil,
+                                   repeatingFailureSince: Date? = nil) {
+        let (id, agent) = (session.id, session.agent)
+        let checksRequest = moment == .attention || repeatingFailureSince != nil
+        let attention = checksRequest
+            ? store.prepareAttentionSound(target, in: session, allowReplacement: repeatingFailureSince == nil) : nil
+        // Give hook callbacks already on main a chance to resolve a request before it rings.
+        // Put every session sound on the same queue to preserve their order.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let repeatingFailureSince {
+                guard let attention,
+                      let current = store.soundMomentForQueuedFailureRepeat(attention, in: id,
+                                                                           since: repeatingFailureSince)
+                else { return }
+                sounds.play(agent: agent, moment: current)
+            } else if checksRequest {
+                guard let attention, let current = store.soundMomentForQueuedAttention(attention, in: id) else { return }
+                sounds.play(agent: agent, moment: current)
+            } else {
+                sounds.play(agent: agent, moment: moment)
+            }
+        }
+    }
+
     func transition(_ s: AgentSession, from old: Phase) {
         let new = s.phase
         // A request that stayed open over a failure brings the same failure back when it clears.
@@ -2091,9 +2131,12 @@ final class IslandController: NSObject {
         }
         // A worker's permission over a failure keeps the Failed heading, so it sounds as that failure.
         let shown = s.phaseForDisplay
+        let repeatsFailure = shown == .error && s.hasKnownFailure
         var s = s
         if shown == .error { store.noteFailureAnnounced(&s) }
-        if let moment = SoundMoment(phase: shown, from: old) { sounds.play(agent: s.agent, moment: moment) }
+        if let moment = SoundMoment(phase: shown, from: old) {
+            queueSessionSound(moment, for: s, repeatingFailureSince: repeatsFailure ? s.peekAlertSince : nil)
+        }
         presentSessionAlert(s, urgent: new == .attention || new == .error)
     }
 

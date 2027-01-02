@@ -644,6 +644,26 @@ import Testing
         #expect(store.sessions["root"]?.attention == nil)
     }
 
+    @Test func workerAttentionSnapshotsKeepSoundEvidenceInMemory() throws {
+        var requests = ToolAttentionRequests<WorkerAttentionKind>()
+        requests.trackNotificationSoundClears(true)
+        requests.pending = [
+            PendingAttention(agentID: nil, attention: .permission, at: at(2), openedLive: true, soundClaim: UUID()),
+        ]
+
+        let data = try JSONEncoder().encode(requests)
+        let fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let pending = try #require((fields["pending"] as? [[String: Any]])?.first)
+        #expect(fields["notificationSoundEvidence"] == nil)
+        #expect(Set(pending.keys) == ["attention", "at"])
+
+        let decoded = try JSONDecoder().decode(ToolAttentionRequests<WorkerAttentionKind>.self, from: data)
+        let request = try #require(decoded.pending.first)
+        #expect(request.attention == .permission)
+        #expect(!request.openedLive)
+        #expect(request.soundClaim == nil)
+    }
+
     @Test func workerStateSavedWithoutTheNewerKeysStillLoadsItsRequest() throws {
         let h = try Harness()
         defer { h.clean() }

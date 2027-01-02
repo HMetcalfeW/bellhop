@@ -237,11 +237,24 @@ private let sampleActions: [SettingsAction] = [
             controller.set(.expanded, opener: .click)
         }
 
-        func transition(agent: String = "claude", to phase: Phase, from old: Phase) {
+        func transition(agent: String = "claude", to phase: Phase, from old: Phase) async {
             var s = AgentSession(id: "s", at: t0)
             s.agent = agent
             s.phase = phase
+            if phase == .attention {
+                let event = agentEnvelope("PermissionRequest", session: s.id, agent: agent,
+                                          extra: ["tool_name": "Bash", "tool_input": ["command": "pwd"]])
+                controller.store.ingest(event)
+                guard let recorded = controller.store.sessions[s.id] else {
+                    Issue.record("The attention fixture did not create a session")
+                    return
+                }
+                s = recorded
+            }
             controller.transition(s, from: old)
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
         }
 
         var played: [String] { output.plays.map { $0.url.lastPathComponent } }
@@ -313,32 +326,33 @@ private let sampleActions: [SettingsAction] = [
     // MARK: sound cutover
 
     @Test(arguments: [("claude", "Glass.aiff"), ("codex", "Ping.aiff"), ("gemini", "Submarine.aiff")])
-    func needsYouPlaysTheAgentsSound(agent: String, file: String) {
+    func needsYouPlaysTheAgentsSound(agent: String, file: String) async {
         let rig = Rig()
-        rig.transition(agent: agent, to: .attention, from: .working)
+        await rig.transition(agent: agent, to: .attention, from: .working)
         #expect(rig.played == [file])
     }
 
-    @Test func finishedPlaysQuieterThanNeedsYou() {
+    @Test func finishedPlaysQuieterThanNeedsYou() async throws {
         let rig = Rig()
-        rig.transition(to: .yourTurn, from: .working)
+        await rig.transition(to: .yourTurn, from: .working)
         rig.clock.t += 20
-        rig.transition(to: .attention, from: .working)
+        await rig.transition(to: .attention, from: .working)
         #expect(rig.played == ["Tink.aiff", "Glass.aiff"])
         let volumes = rig.output.plays.map(\.volume)
+        try #require(volumes.count == 2)
         #expect(volumes[0] < volumes[1])
     }
 
-    @Test func anErrorPlaysItsOwnSound() {
+    @Test func anErrorPlaysItsOwnSound() async {
         let rig = Rig()
-        rig.transition(agent: "codex", to: .error, from: .working)
+        await rig.transition(agent: "codex", to: .error, from: .working)
         #expect(rig.played == ["Sosumi.aiff"])
     }
 
     @Test(arguments: [(Phase.working, Phase.idle), (.yourTurn, .attention), (.idle, .yourTurn), (.working, .working)])
-    func transitionsThatAreNotMomentsAreSilent(new: Phase, old: Phase) {
+    func transitionsThatAreNotMomentsAreSilent(new: Phase, old: Phase) async {
         let rig = Rig()
-        rig.transition(to: new, from: old)
+        await rig.transition(to: new, from: old)
         #expect(rig.output.events.isEmpty)
     }
 
