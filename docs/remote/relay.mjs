@@ -563,6 +563,64 @@ export async function readData(pairing) {
   return sortData(pairing, await poll(pairing, pairing.topics.data));
 }
 
+// ---------- answers already started ----------
+
+const ANSWER_PREFIX = "bellhop-answer:";
+const ANSWER_KEEP_S = 86_400;
+
+// The answer this phone has started to send for each request. A failed publish may still have reached
+// the Mac, and its acknowledgement names the request, not the answer, so only that answer may be sent
+// again. localStorage, because it is synchronous and every tab reads it; the copy in memory holds the
+// rule in this page when storage throws or is missing. Never the request's text or a key.
+export function answerStore(storage = () => globalThis.localStorage, now = Date.now) {
+  const memory = new Map();
+  // Reaching for storage can itself throw.
+  const stored = (use, otherwise) => {
+    try {
+      return use(storage());
+    } catch {
+      return otherwise;
+    }
+  };
+  const keyOf = (pid, rid) => `${ANSWER_PREFIX}${pid}:${rid}`;
+  const read = (key) => memory.get(key) ?? stored((s) => JSON.parse(s.getItem(key)), null);
+  const keys = () => {
+    const saved = stored((s) => Array.from({ length: s.length }, (_, i) => s.key(i)), []);
+    return [...new Set([...memory.keys(), ...saved])].filter((key) => key.startsWith(ANSWER_PREFIX));
+  };
+  const drop = (key) => {
+    memory.delete(key);
+    stored((s) => s.removeItem(key));
+  };
+  const get = (pid, rid) => {
+    const key = keyOf(pid, rid);
+    const entry = read(key);
+    if (entry?.d !== "allow" && entry?.d !== "deny") return null;
+    // Kept, so that it holds even if storage stops answering.
+    memory.set(key, entry);
+    return entry.d;
+  };
+  return {
+    get,
+    set(pid, rid, d, exp) {
+      for (const key of keys()) {
+        if (now() / 1000 - read(key)?.exp > ANSWER_KEEP_S) drop(key);
+      }
+      // The first answer wins: it is the one that may already be on the Mac.
+      const had = get(pid, rid);
+      if (had && had !== d) return;
+      const key = keyOf(pid, rid);
+      memory.set(key, { d, exp });
+      stored((s) => s.setItem(key, JSON.stringify({ d, exp })));
+    },
+    forget(pid) {
+      for (const key of keys()) {
+        if (key.startsWith(keyOf(pid, ""))) drop(key);
+      }
+    },
+  };
+}
+
 // ---------- browser page ----------
 // Everything below runs only inside index.html. It uses textContent throughout, never innerHTML,
 // and toggles the `hidden` attribute and classes, because the CSP forbids inline style.
@@ -572,6 +630,7 @@ const STORE = "pairings";
 const READ_GATE_MS = 1500;
 const ACK_POLLS = 3;
 const ACK_INTERVAL_MS = 2000;
+const ANSWER_NAMES = { allow: "Approve", deny: "Deny" };
 
 function openDb() {
   return new Promise((resolve, reject) => {
@@ -634,7 +693,7 @@ export function showNtfySteps({ server, topics }, $, copy = (value) => navigator
 // The gates and replies of one request. Its buttons and status lines are shared with every other
 // request, so whatever runs later asks `current` before it touches them, and a tap is checked
 // against the gates itself: a disabled button is only what the person sees.
-export function showRequestScreen(req, $, { current, send, readAcks, later, sleep, now, frame }) {
+export function showRequestScreen(req, $, { current, send, readAcks, later, sleep, now, frame, pid, answers }) {
   const block = $("req-show");
   const approve = $("approve");
   const deny = $("deny");
@@ -651,14 +710,23 @@ export function showRequestScreen(req, $, { current, send, readAcks, later, slee
     expired = left === 0;
     return left;
   };
-  const may = (d, open = current() && !sent && secondsLeft() > 0) => open && (d !== "allow" || (atEnd && waited));
+  const isOpen = () => current() && !sent && secondsLeft() > 0;
+  // Read each time, so that an answer started in another tab counts.
+  const started = () => answers.get(pid, req.rid);
+  const may = (d, open = isOpen(), had = started()) =>
+    open && (had === null || had === d) && (d !== "allow" || (atEnd && waited));
   const refresh = () => {
     if (!current()) return;
-    // One look at the clock, so the two buttons cannot disagree about expiry.
-    const open = may("deny");
-    approve.disabled = !may("allow", open);
-    deny.disabled = !open;
+    // One look at the clock and the store, so the two buttons cannot disagree.
+    const open = isOpen();
+    const had = started();
+    approve.disabled = !may("allow", open, had);
+    deny.disabled = !may("deny", open, had);
     $("req-hint").hidden = atEnd;
+    // Only on an empty line: any other text here is newer than the record.
+    if (open && had && $("req-result").textContent === "") {
+      status(`You tapped ${ANSWER_NAMES[had]}. You can send it again. To change your answer, use your Mac.`);
+    }
   };
   const checkEnd = () => {
     atEnd = block.scrollTop + block.clientHeight >= block.scrollHeight - 2;
@@ -689,6 +757,8 @@ export function showRequestScreen(req, $, { current, send, readAcks, later, slee
     // The tap may be what finds the request expired, so the buttons are redrawn.
     if (!may(d)) return refresh();
     sent = true;
+    // Before the send: the page may be closed, or the reply arrive, before it returns.
+    answers.set(pid, req.rid, d, req.exp);
     refresh();
     status("Sending...");
     try {
@@ -696,7 +766,7 @@ export function showRequestScreen(req, $, { current, send, readAcks, later, slee
     } catch {
       sent = false;
       refresh();
-      status("Could not send. Try again.");
+      status(`Could not send. Tap ${ANSWER_NAMES[d]} to try again. To change your answer, use your Mac.`);
       return;
     }
     status("Sent. Waiting for your Mac...");
@@ -744,6 +814,7 @@ function boot() {
   };
   // Only the screen shown last may touch the page: each call retires the one before it.
   let screen = 0;
+  const answers = answerStore();
   const nextScreen = () => {
     const mine = ++screen;
     return () => mine === screen;
@@ -958,6 +1029,7 @@ function boot() {
   async function confirmForget(p) {
     if (!confirm("Forget this Mac? This phone will no longer be able to approve its requests.")) return;
     await forgetPairing(p.pid);
+    answers.forget(p.pid);
     start();
   }
 
@@ -1006,6 +1078,8 @@ function boot() {
       sleep,
       now: Date.now,
       frame: (fn) => requestAnimationFrame(fn),
+      pid: pairing.pid,
+      answers,
     });
   }
 
