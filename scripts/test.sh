@@ -10,6 +10,10 @@
 # this script, hang-guard.sh and Tests/TestOrphanGuard). A new stage belongs to `mac` unless it is proven on a
 # hosted Linux runner; scripts/test-test-entry.sh pins the groups.
 #
+# Every mode but `portable` first waits for one of two build slots shared by every session on the machine
+# (scripts/build-slot.py), and holds it until it exits. What it runs does not wait again. SIGKILL of this script
+# frees the slot while the build it started runs on.
+#
 # Exit status: 1 if a stage failed or a selected stage was not run (one failure does not stop the rest), 2 for
 # a usage error or a bad setting, 129, 130 or 143 for SIGHUP, SIGINT or SIGTERM.
 #
@@ -29,9 +33,11 @@
 #                                 gate.sh does; otherwise every stage gets throwaway ones, which keep a run
 #                                 away from the owner's real ~/.claude and ~/.codex
 #   BELLHOP_TEST_REAL_HOME        the caller's HOME, only for test-hook.sh to find a bundled Codex
+#   BELLHOP_BUILD_SLOTS=off       run without waiting for a build slot, as when GITHUB_ACTIONS is true
 #   Test seams: BELLHOP_TEST_SWIFT, _BLOCKING_LIST, _STAGE_DIR, _MOUNT, _DETACH and _RM
 set -euo pipefail
 cd "$(dirname "$0")/.."
+slot_command="scripts/test.sh${*:+ $*}"
 usage="Usage: scripts/test.sh [all|mac|portable|unit|hook|scripts] [--filter PATTERN, unit only] [--skip-runner-tests, mac and scripts only]"
 what="${1:-all}"
 [ $# -eq 0 ] || shift
@@ -77,8 +83,11 @@ case "$min_tests" in ''|*[!0-9]*) echo "BELLHOP_TEST_MIN_TESTS must be a number 
 # The blocking suites as one regex over Swift Testing's `Module.Suite/test()` ids. Each name must
 # follow a dot and be followed by a dot or a slash, so `Foo` never matches `FooBar`.
 blocking_list="${BELLHOP_TEST_BLOCKING_LIST:-scripts/blocking-test-suites.txt}"
-blocking_regex=""
-if [ "$run_swift" -eq 1 ] && [ ${#filter[@]} -eq 0 ]; then
+# Read before the wait for a build slot, so that a refusal is immediate, and again with the slot, because the
+# list may change during the wait.
+read_blocking_list() {
+  blocking_regex=""
+  [ "$run_swift" -eq 1 ] && [ ${#filter[@]} -eq 0 ] || return 0
   [ -r "$blocking_list" ] || { echo "cannot read the blocking suite list $blocking_list" >&2; exit 2; }
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"
@@ -91,7 +100,8 @@ if [ "$run_swift" -eq 1 ] && [ ${#filter[@]} -eq 0 ]; then
   done <"$blocking_list"
   [ -n "$blocking_regex" ] || { echo "$blocking_list names no suite, so pass B would run nothing" >&2; exit 2; }
   blocking_regex="\\.($blocking_regex)[./]"
-fi
+}
+read_blocking_list
 
 # One slot per swift test process: pass A and pass B, or the one focused run in slot 0.
 pass_n=0
@@ -104,6 +114,7 @@ pass_count=()
 fifo_dir=""
 guard_pid=""
 tee_pid=""
+slot_take_pid=""
 pending_sig=""
 tmp_home=""
 mount_cmd="${BELLHOP_TEST_MOUNT:-mount}"
@@ -157,6 +168,13 @@ remove_tmp_home() {
 # Signals the guard and waits for it (it stops its command first), then ends tee, so nothing still writes
 # to the temp files when they are removed.
 stop_guard() { # SIGNAL
+  # A wait for a build slot ends with TERM: a background job of a script ignores SIGINT. A TERM that comes
+  # before the job has become the new program is lost, so it is sent until the job is gone.
+  if [ -n "$slot_take_pid" ]; then
+    while kill -TERM "$slot_take_pid" 2>/dev/null; do sleep 0.1 || true; done
+    wait "$slot_take_pid" 2>/dev/null || true
+    slot_take_pid=""
+  fi
   if [ -n "$guard_pid" ]; then
     kill "-$1" "$guard_pid" 2>/dev/null || true
     wait "$guard_pid" 2>/dev/null || true
@@ -214,6 +232,19 @@ settle_signal() {
 }
 install_traps
 
+# Blocks until this run has a build slot, or needs none. The wait is in the background for the same reason as
+# the guard: bash holds a trap back while a foreground command runs.
+take_slot() {
+  hold_traps
+  # take inherits the whole environment on purpose: it needs PATH for python3 and reads the slot variables.
+  python3 -I scripts/build-slot.py take --for $$ --command "$slot_command" >/dev/null &
+  slot_take_pid=$!
+  settle_signal
+  wait "$slot_take_pid" || echo "build slots: not queueing, scripts/build-slot.py failed" >&2
+  slot_take_pid=""
+  export BELLHOP_BUILD_SLOT_HELD=1
+}
+
 if [ "${BELLHOP_TEST_HOMES_PROVIDED:-}" = 1 ]; then
   for var in HOME CFFIXED_USER_HOME BELLHOP_HOME CODEX_HOME; do
     [ -n "${!var:-}" ] || { echo "BELLHOP_TEST_HOMES_PROVIDED=1 needs $var set" >&2; exit 2; }
@@ -225,6 +256,9 @@ else
   mkdir -p "$tmp_home/bellhop" "$tmp_home/codex"
   export HOME="$tmp_home" CFFIXED_USER_HOME="$tmp_home" BELLHOP_HOME="$tmp_home/bellhop" CODEX_HOME="$tmp_home/codex"
 fi
+
+[ "$what" = portable ] || take_slot
+read_blocking_list
 
 failed=()
 summary=()
@@ -610,6 +644,7 @@ if [ "$run_mac" -eq 1 ]; then
   stage "gate" guarded_stage bash "$stages/test-gate.sh"
   stage "worktree" guarded_stage bash "$stages/test-worktree.sh"
   stage "install-main" guarded_stage bash "$stages/test-install-main.sh"
+  stage "build-slot" guarded_stage bash "$stages/test-build-slot.sh"
 fi
 if [ "$run_portable" -eq 1 ]; then
   stage "check-banned" guarded_stage bash "$stages/test-check-banned.sh"

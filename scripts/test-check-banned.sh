@@ -2,6 +2,8 @@
 # Tests scripts/check-banned.sh against throwaway git repos, plus one run over this repo's own tree: no
 # network and no user git config. Without git or perl it prints a counted SKIP, never a quiet pass.
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 for tool in git perl; do
@@ -25,6 +27,8 @@ stop_checks() {
   for ((try = 0; try <= 50; try++)); do
     still="" targets=""
     for pid in $checks; do
+      # Only a whole number above 1: -1 is every process, and a message bash 3.2 could not write lands here.
+      case "$pid" in ''|*[!0-9]*|0*|1) continue ;; esac
       if kill -0 -- "-$pid" 2>/dev/null; then
         still="$still $pid" targets="$targets -$pid"
       elif grep -qx "$pid" <<<"$(jobs -pr)"; then  # started, and not leading its group yet

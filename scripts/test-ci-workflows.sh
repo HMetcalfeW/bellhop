@@ -2,6 +2,8 @@
 # Tests of the GitHub workflows. The re-run step uses fixture API responses through a fake gh.
 #   scripts/test-ci-workflows.sh
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WF="$ROOT/.github/workflows"
@@ -2271,7 +2273,7 @@ check "dependabot watches github-actions weekly" bash -c "grep -q 'package-ecosy
 # installed shellcheck is the version the job pins (another version may report different warnings).
 extract_run "$LINT" "shellcheck" > "$TMP/lint-shellcheck.sh"
 check "lint shellcheck step checks every scripts/*.sh and the linked fakes at severity warning" \
-  grep -qxF 'shellcheck --severity=warning scripts/*.sh scripts/test-linked-fakes.bash scripts/test-fake-runner' "$TMP/lint-shellcheck.sh"
+  grep -qxF 'shellcheck --severity=warning scripts/*.sh scripts/signal-box.bash scripts/test-linked-fakes.bash scripts/test-fake-runner' "$TMP/lint-shellcheck.sh"
 check_not "lint shellcheck step exempts no script" grep -Eq 'continue|test-hook|exclude|--exclude|disable' "$TMP/lint-shellcheck.sh"
 pinned="$(sed -n 's/^ *SHELLCHECK_VERSION: //p' "$LINT")"
 have=""

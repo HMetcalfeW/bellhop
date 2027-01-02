@@ -2,6 +2,8 @@
 # Tests scripts/test.sh with a fake swift and fake stage scripts: no build, no real suite, no real homes.
 # --caller-env runs only caller_env_cases, as its own nested run does.
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 cd "$(dirname "$0")/.."
 only_caller_env=0
 case "${1:-}" in
@@ -17,19 +19,39 @@ unset GITHUB_ACTIONS FAKE_SWIFT_EVENTS \
       BELLHOP_TEST_STAGE_DIR BELLHOP_SWIFTPM_FLAGS FAKE_SWIFT_OUTPUT FAKE_SWIFT_EXIT FAKE_SWIFT_KILL FAKE_SWIFT_KILL_B FAKE_SWIFT_SILENT_B \
       FAKE_BUILD_FAILS FAKE_BUILD_SILENT FAKE_BUILD_KILL FAKE_FAIL_STAGE FAKE_SWIFT_NO_NEWLINE FAKE_SWIFT_SILENT FAKE_SILENT_STAGE FAKE_STAGE_KILL \
       FAKE_MKFIFO_SIGNAL FAKE_SWIFT_OUTPUT_B FAKE_SWIFT_EXIT_B FAKE_SWIFT_EVENTS_B BELLHOP_TEST_BLOCKING_LIST \
-      BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM FAKE_MOUNTS FAKE_DETACH_PLAIN_FAILS FAKE_DETACH_FAILS FAKE_RM_FAILS
+      BELLHOP_TEST_MOUNT BELLHOP_TEST_DETACH BELLHOP_TEST_RM FAKE_MOUNTS FAKE_DETACH_PLAIN_FAILS FAKE_DETACH_FAILS FAKE_RM_FAILS \
+      BELLHOP_BUILD_SLOT_HELD BELLHOP_BUILD_SLOTS BELLHOP_BUILD_SLOTS_REPORT_SECONDS BELLHOP_BUILD_SLOTS_NO_KQUEUE FAKE_SLOT_PROBE
 
 dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-test-entry.XXXXXXXX")"
 trap 'rm -rf "$dir"' EXIT
 dir="$(cd "$dir" && pwd)"
 fakes="$dir/fakes"
 mkdir -p "$fakes/stages" "$dir/tmp" "$dir/caller-home"
+# Every test.sh run here queues in this directory, never for the slots real runs share.
+export BELLHOP_BUILD_SLOTS_DIR="$dir/slots"
+# Under FAKE_SLOT_PROBE, the fake swift and stages log how many slots are held and what marker they got.
+cat > "$fakes/probe.py" <<'STUB'
+import fcntl, os, sys
+held = 0
+for name in ("slot-1", "slot-2"):
+    try:
+        fd = os.open(os.path.join(os.environ["BELLHOP_BUILD_SLOTS_DIR"], name), os.O_RDWR)
+    except OSError:
+        continue
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        held += 1
+    os.close(fd)
+print("%s|%d|%s" % (sys.argv[1], held, os.environ.get("BELLHOP_BUILD_SLOT_HELD", "UNSET")))
+STUB
 
 # Fake swift: logs its args and homes. FAKE_SWIFT_* and FAKE_BUILD_* set its output, exit status, silence and
 # the signal it sends test.sh. Pass B (--no-parallel) reads the _B variants and logs to test.args.B.
 cat > "$fakes/swift" <<'STUB'
 #!/bin/bash
 echo "$1|$*|$HOME|$BELLHOP_HOME" >> "$FAKE_DIR/swift.log"
+[ -z "${FAKE_SLOT_PROBE:-}" ] || python3 -I "$FAKE_DIR/fakes/probe.py" "swift-$1" >> "$FAKE_DIR/slot.log"
 case "$1" in
   test) pass=""
         for arg in "$@"; do [ "$arg" != --no-parallel ] || pass=_B; done
@@ -116,6 +138,7 @@ name="$(basename "$0")"
 echo "$name|$HOME|$BELLHOP_HOME|$CODEX_HOME|$CFFIXED_USER_HOME" >> "$FAKE_DIR/stages.log"
 echo "${BELLHOP_TEST_REAL_HOME-UNSET}" >> "$FAKE_DIR/realhome.log"
 echo "${TMPDIR-UNSET}" >> "$FAKE_DIR/stagetmp.log"
+[ -z "${FAKE_SLOT_PROBE:-}" ] || python3 -I "$FAKE_DIR/fakes/probe.py" "$name" >> "$FAKE_DIR/slot.log"
 if [ "${FAKE_SILENT_STAGE:-}" = "$name" ]; then
   echo $$ > "$FAKE_DIR/silent.pid"
   # The stage runs under the guard, so the signal goes to the first ancestor that is not the guard.
@@ -151,7 +174,7 @@ GOOD_B="Test run with 660 tests in 5 suites passed after 1.2 seconds."
 # run ARGS... : fresh state; runs test.sh with the fakes as a caller whose real HOME is
 # $dir/caller-home. Extra variables come from the environment of the call (FAKE_*, BELLHOP_*).
 run() {
-  rm -rf "$dir"/{swift.log,test.args,test.args.B,stages.log,realhome.log,stagetmp.log,detach.log,rm.log,silent.pid} "$dir/tmp" "$dir/caller-home"
+  rm -rf "$dir"/{swift.log,test.args,test.args.B,stages.log,realhome.log,stagetmp.log,detach.log,rm.log,silent.pid,slot.log} "$dir/tmp" "$dir/caller-home"
   mkdir -p "$dir/tmp" "$dir/caller-home"
   code=0
   out="$(env -u BELLHOP_TEST_MIN_TESTS -u BELLHOP_TEST_HOMES_PROVIDED -u BELLHOP_SWIFTPM_FLAGS -u BELLHOP_TEST_REAL_HOME \
@@ -202,12 +225,31 @@ hook_built_as() { test "$(grep '^build|' "$dir/swift.log" | cut -d'|' -f2)" = "$
 
 prov="$dir/provided-home"
 
+# Every probe of the last run saw exactly one slot held, and the marker.
+# shellcheck disable=SC2329
+one_slot_throughout() { [ -s "$dir/slot.log" ] && ! grep -qv '|1|1$' "$dir/slot.log"; }
+# The holder goes just after test.sh does, so wait for it. The cap only bounds a broken run.
+# shellcheck disable=SC2329
+slot_released() {
+  local end=$((SECONDS + 120))
+  until [ "$(python3 -I "$fakes/probe.py" x | cut -d'|' -f2)" = 0 ]; do
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 0.05
+  done
+}
+slot_checks() { # MODE
+  check "$1 holds one build slot throughout" one_slot_throughout
+  check "$1 releases the slot" slot_released
+}
+
 # Cases whose result can depend on the caller's environment. The nested run at the end fills it with another
 # test.sh's variables and runs only these, so between them they must read every variable it sets.
 caller_env_cases() {
   local caller="$dir/caller-home" rm_flag
-  run
+  FAKE_SLOT_PROBE=1 run
   read_test_flags
+  check "the run holds one build slot, and what it runs is told so" one_slot_throughout
+  check "the slot is released after the run" slot_released
   check "all green exits 0" test "$code" -eq 0
   check "the Swift tests get extra flags only where the framework needs them" flags_match_toolchain
   check "all green says so" has "all stages passed"
@@ -986,9 +1028,10 @@ check "mac keeps test-entry" grep -qx 'test-test-entry.sh' <<<"$mac_ran"
 check "mac keeps hang-guard" grep -qx 'test-hang-guard.sh' <<<"$mac_ran"
 check "mac keeps worktree" grep -qx 'test-worktree.sh' <<<"$mac_ran"
 check "mac keeps install-main" grep -qx 'test-install-main.sh' <<<"$mac_ran"
-run portable
+FAKE_SLOT_PROBE=1 run portable
 portable_ran="$(ran_stages)"
 check "portable exits 0" test "$code" -eq 0
+check "portable takes no slot" test "$(cut -d'|' -f2,3 "$dir/slot.log" | sort -u)" = "0|UNSET"
 check "portable says all stages passed" has "all stages passed"
 check "portable runs exactly the three portable stages" ran_exactly "$portable_stages"
 check "portable runs each once" test "$(stage_count)" -eq 3
@@ -1025,7 +1068,8 @@ FAKE_FAIL_STAGE=test-hook.sh run mac --skip-runner-tests
 check "a failing stage still fails a run that skips" test "$code" -eq 1
 check "a skipped stage is not named as failed" grep -qx 'FAILED: hook' <<<"$out"
 for group in all mac; do
-  run "$group"
+  FAKE_SLOT_PROBE=1 run "$group"
+  slot_checks "$group"
   check "$group without the option skips nothing" lacks "SKIPPED"
   check "$group without the option runs test-entry and hang-guard" test "$(ran_stages | grep -cxF -e "test-test-entry.sh" -e "test-hang-guard.sh")" -eq 2
 done
@@ -1045,12 +1089,33 @@ check "the stages mac and portable ran, together, are every test script on disk"
 # The hosted workflow splits `mac` into `unit` and `scripts`: a stage in neither never runs there, one in both
 # runs twice. stage_rows reads the reported names, so the Swift stage and hook build count too.
 stage_rows() { sed -n 's/^== \(.*\): [A-Z ]*[ ][(].*$/\1/p' <<<"$out"; }
+# Which runs take a slot: each one that does Swift or release work, and no other. The whole-group runs above and
+# below check theirs too.
+for mode in hook "unit --filter Foo"; do
+  # shellcheck disable=SC2086  # the mode is words
+  FAKE_SLOT_PROBE=1 run $mode
+  check "$mode exits 0 with the queue on" test "$code" -eq 0
+  slot_checks "$mode"
+done
+FAKE_SLOT_PROBE=1 FAKE_FAIL_STAGE=test-hook.sh run hook
+check "a failing run keeps exit 1 with a slot" test "$code" -eq 1
+check "a failing run releases the slot" slot_released
+RUN_ENV=("BELLHOP_BUILD_SLOTS_DIR=$dir/unused-slots")
+for bad in bogus "unit extra" "hook --filter x"; do
+  # shellcheck disable=SC2086  # the mode is words
+  run $bad
+  check "'$bad' is a usage error that never queues" test "$code$([ -e "$dir/unused-slots" ] && echo ,queued)" = 2
+done
+RUN_ENV=()
+
 run mac
+check "mac runs the build-slot stage" ran test-build-slot.sh
 mac_rows="$(stage_rows)"
 split_rows=""
 for group in unit scripts; do
-  run "$group"
+  FAKE_SLOT_PROBE=1 run "$group"
   check "$group exits 0" test "$code" -eq 0
+  slot_checks "$group"
   check "$group says all stages passed" has "all stages passed"
   check "$group leaves no temp file or temp home" leftovers_none
   case "$group" in
@@ -1094,7 +1159,7 @@ BELLHOP_TEST_REAL_HOME=/somewhere/else BELLHOP_TEST_HOMES_PROVIDED=1 \
   HOME="$dir/nested-home" CFFIXED_USER_HOME="$dir/nested-home" BELLHOP_HOME="$dir/nested-home/bellhop" \
   CODEX_HOME="$dir/nested-home/codex" BELLHOP_TEST_MIN_TESTS=1 BELLHOP_TEST_SWIFT=/usr/bin/false \
   BELLHOP_TEST_STAGE_DIR=/nowhere BELLHOP_TEST_MOUNT=/usr/bin/false BELLHOP_TEST_DETACH=/usr/bin/false \
-  BELLHOP_TEST_RM=/usr/bin/false FAKE_MOUNTS=1 FAKE_RM_FAILS=1 BELLHOP_SWIFTPM_FLAGS=--bogus FAKE_FAIL_STAGE=test-hook.sh \
+  BELLHOP_TEST_RM=/usr/bin/false BELLHOP_BUILD_SLOT_HELD=1 BELLHOP_BUILD_SLOTS=off FAKE_MOUNTS=1 FAKE_RM_FAILS=1 BELLHOP_SWIFTPM_FLAGS=--bogus FAKE_FAIL_STAGE=test-hook.sh \
   bash "$0" --caller-env 2>&1 | tee "$dir/nested.log" | while IFS= read -r _; do printf .; done || nested=$?
 echo
 code=$nested; out="$(grep -v '^ok' "$dir/nested.log" | tail -n 14 || true)" # a passing nested run prints only ok lines

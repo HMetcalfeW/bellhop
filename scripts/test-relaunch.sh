@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Tests scripts/relaunch.sh against fake pgrep, ps, kill and open, then against throwaway
-# processes under a made-up name. Never touches the real app.
+# processes under a made-up name, and what `scripts/demo.sh clear` stops. Never touches the real app.
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 cd "$(dirname "$0")/.."
 SCRIPT="$PWD/scripts/relaunch.sh"
 # shellcheck source=/dev/null
@@ -40,6 +42,7 @@ case "$FAKE_MODE" in
 esac
 [ "$alive" -eq 1 ] && echo 1001
 [ -n "${FAKE_RENDER:-}" ] && echo 2002
+[ -z "${FAKE_EXTRA:-}" ] || printf '%s\n' $FAKE_EXTRA
 [ "$alive" -eq 1 ] || [ -n "${FAKE_RENDER:-}" ]
 STUB
 # ps: only `ps -ww -o args= -p PID`; prints the command line recorded for PID, or fails like ps
@@ -85,6 +88,7 @@ run() {
   echo "/work/.build/release/bellhop-fake --snapshot /work/shots" > "$dir/args.2002"
   code=0
   out="$(PATH="$fakes:$PATH" FAKE_DIR="$dir" FAKE_MODE="$mode" FAKE_OPEN_FAILS="$fails" \
+    FAKE_EXTRA="${FAKE_EXTRA:-}" \
     FAKE_RENDER="${FAKE_RENDER:-}" FAKE_KILL_FAILS="${FAKE_KILL_FAILS:-}" BELLHOP_KILL="$fakes/kill" \
     BELLHOP_UID=4242 \
     BELLHOP_PROC=bellhop-fake BELLHOP_OPEN="$fakes/open" BELLHOP_POLL=0.01 \
@@ -110,6 +114,20 @@ run exits_after_2 0 stop
 check "stop lists islands for the user and exact name" grep -qx -- '-u 4242 -x bellhop-fake' "$dir/pgrep.log"
 check "stop signals the island by pid" test "$(kills)" = "-TERM 1001"
 check "stop never kills by name" test ! -e "$dir/pkill.log"
+
+FAKE_EXTRA='0 1 -1 007 12x ignored' run exits_after_2 0 stop
+check "stop never probes or signals 0, 1, -1 or a word" test "$(kills)" = "-TERM 1001"
+
+# The list signal_islands loops over is captured too, so it is filtered where it is signalled.
+# shellcheck disable=SC2329  # the stubs are called by the function under test
+signalled_for() {
+  ( eval "$(sed -n '/^signal_islands() {/,/^}/p' "$SCRIPT")"
+    islands() { printf '%s\n' "$@"; printf '%s\n' 0 1 -1 007 12x ignored 1001; }
+    record() { printf '%s;' "$*"; }
+    # shellcheck disable=SC2034  # read by the function under test
+    KILL=record; signal_islands TERM )
+}
+check "only whole numbers above 1 are signalled from the island list" test "$(signalled_for)" = "-TERM 1001;"
 
 run exits_after_3 0 stop
 check "stop waits for slow exit" test "$code" -eq 0 -a "$(polls)" -ge 4
@@ -214,6 +232,20 @@ check "real stop ends the island" test "$island_status" -eq 143
 check "real stop spares the snapshot render" kill -0 "$render"
 kill -KILL "$render"
 { wait "$render" || true; } 2>/dev/null
+
+/bin/sleep 60 &
+sleeper=$!
+tail -f /dev/null &
+bystander=$!
+spawned+=("$sleeper" "$bystander")
+printf '%s\n' 1 ignored 12x "$bystander" "$sleeper" >"$dir/bellhop-demo.pids"
+code=0
+out="$(TMPDIR="$dir" BELLHOP_HOOK=/bin/cat bash scripts/demo.sh clear 2>&1)" || code=$?
+check "demo clear succeeds" test "$code" -eq 0
+check "demo clear leaves a process that is not one of its sleepers" kill -0 "$bystander"
+ended=0
+{ wait "$sleeper" || ended=$?; } 2>/dev/null
+check "demo clear stops its sleeper" test "$ended" -eq 143
 
 [ "$fail" -eq 0 ] && echo "relaunch tests passed"
 exit "$fail"

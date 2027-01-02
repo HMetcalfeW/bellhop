@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# shellcheck source=scripts/signal-box.bash
+. "$(dirname "$0")/signal-box.bash"
 cd "$(dirname "$0")/.."
 
 test_dir="$(mktemp -d "${TMPDIR:-/tmp}/bellhop-release-tests.XXXXXXXX")"

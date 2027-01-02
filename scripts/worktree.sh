@@ -12,7 +12,10 @@
 # branches are kept.
 set -euo pipefail
 
-main="$(cd -P "$(git rev-parse --path-format=absolute --git-common-dir)/.." && pwd -P)"
+common="$(git rev-parse --path-format=absolute --git-common-dir)"
+main="$(cd -P "$common/.." && pwd -P)"
+# A git hook is given these, and they would make `git -C` answer for the hook's checkout everywhere.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_PREFIX
 root="${BELLHOP_WORKTREES:-$main-worktrees}"
 case "$root" in /*) ;; *) root="$PWD/$root" ;; esac
 patches="$root/_removed-patches"
@@ -30,41 +33,63 @@ canonical_path() {
   printf '%s\n' "$p"
 }
 
-# Directories some process has as its cwd. Non-zero if lsof fails or lists nothing (it should at least see
-# itself), so callers fail closed instead of treating an error as idle.
+# Leaves in $cwds the directories some process has as its cwd. Non-zero, with $cwds empty, if lsof fails or lists
+# nothing (it should at least see itself), so callers fail closed instead of treating an error as idle. Not
+# printed for the caller to capture: bash 3.2 can fail that printf with "Interrupted system call".
 active_cwds() {
-  local raw cwds
-  raw="$(lsof -nP -d cwd -Fn 2>/dev/null)" || return 1
-  cwds="$(printf '%s\n' "$raw" | sed -n 's/^n//p')"
-  [ -n "$cwds" ] || return 1
-  printf '%s\n' "$cwds"
+  cwds="$(lsof -nP -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')" && [ -n "$cwds" ] || { cwds=""; return 1; }
 }
 
-# is_active PATH: 0 if a process has cwd at or under PATH (resolved physically),
-# 1 if lsof succeeded and no process matched, 2 if lsof/awk failed or PATH could not be resolved.
-is_active() {
-  local target cwds rc=0
-  target="$(canonical_path "$1")" || return 2
-  cwds="$(active_cwds)" || return 2
-  TARGET_PATH="$target" awk 'BEGIN { p = ENVIRON["TARGET_PATH"] } $0 == p || index($0, p "/") == 1 { f = 1 } END { exit !f }' <<<"$cwds" || rc=$?
-  case "$rc" in
-    0|1) return "$rc" ;;
+# cwd_match PATH CWDS: 0 if a line of CWDS is at or under PATH (resolved physically), 1 if none is, 2 if that
+# could not be settled.
+cwd_match() {
+  local target said
+  [ -n "$2" ] || return 2
+  target="$(canonical_path "$1")" && [ -n "$target" ] || return 2
+  # Idle is a word awk says, never an exit status: a command that fails before awk runs has one too. CWDS goes
+  # in the environment, which cannot arrive cut short and needs no temporary file.
+  said="$(CWDS="$2" TARGET_PATH="$target" awk 'BEGIN {
+    p = ENVIRON["TARGET_PATH"]
+    n = split(ENVIRON["CWDS"], cwd, "\n")
+    for (i = 1; i <= n; i++) if (cwd[i] == p || index(cwd[i], p "/") == 1) { print "busy"; exit }
+    print "idle"
+  }')" || return 2
+  case "$said" in
+    busy) return 0 ;;
+    idle) return 1 ;;
     *) return 2 ;;
   esac
 }
 
-# landed_commit COMMIT: true when merging COMMIT into origin/main would change nothing
-# (its content is on main, including through a squash merge).
+# is_active PATH: cwd_match against a snapshot taken now; 2 if lsof fails.
+is_active() {
+  local cwds
+  active_cwds || return 2
+  cwd_match "$1" "$cwds"
+}
+
+# landed_commit COMMIT: 0 when merging COMMIT into origin/main would change nothing (its content is on main,
+# including through a squash merge), 1 when it would not, 2 when git gave no answer.
 landed_commit() {
-  local tree main_tree
-  tree="$(git -C "$main" merge-tree --write-tree origin/main "$1" 2>/dev/null | head -n 1)" || return 1
-  main_tree="$(git -C "$main" rev-parse --verify --quiet 'origin/main^{tree}')" || return 1
-  [ -n "$tree" ] && [ "$tree" = "$main_tree" ]
+  local tree main_tree rc=0 base_rc=0
+  tree="$(git -C "$main" merge-tree --write-tree origin/main "$1" 2>/dev/null)" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    # merge-tree refuses unrelated histories, which is an answer.
+    git -C "$main" merge-base origin/main "$1" >/dev/null 2>&1 || base_rc=$?
+    [ "$base_rc" = 1 ] && return 1
+    return 2
+  fi
+  main_tree="$(git -C "$main" rev-parse --verify --quiet 'origin/main^{tree}')" || return 2
+  [ "$rc" = 0 ] && [ "$tree" = "$main_tree" ]
 }
 landed() {
-  local head
-  head="$(git -C "$1" rev-parse --verify --quiet HEAD)" || return 1
-  landed_commit "$head"
+  local head rc=0
+  head="$(git -C "$1" rev-parse --verify --quiet HEAD)" || rc=$?
+  case "$rc" in
+    0) landed_commit "$head" ;;
+    1) return 1 ;;
+    *) return 2 ;;
+  esac
 }
 # HEAD survives removal if a local branch or remote-tracking ref holds it, or its content is on origin/main.
 # The worktree's own branch does not count: its unpushed commits are the work.
@@ -85,13 +110,19 @@ cmd_new() {
   echo "Created $root/$1 on $2 at $(git -C "$root/$1" rev-parse --short HEAD)"
 }
 
+# patch_diff WORKTREE ARG: a diff that plain `git apply` takes, whatever diff program, text filter, colour, prefix or
+# context the user has configured.
+patch_diff() {
+  git -C "$1" diff --binary --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ -U3 "$2"
+}
+
 cmd_role() {
   [ $# -eq 2 ] || die "Usage: scripts/worktree.sh role NAME ROLE"
   local src="$root/$1" dst="$root/$1-$2"
   [ -d "$src" ] || die "No worktree $src"
   git -C "$main" worktree add --detach "$dst" "$(git -C "$src" rev-parse HEAD)"
   if ! git -C "$src" diff --cached --quiet; then
-    git -C "$src" diff --cached --binary | git -C "$dst" apply --index
+    patch_diff "$src" --cached | git -C "$dst" apply --index
     echo "Carried the staged diff of $1"
   fi
   echo "Created $dst (detached). Remove it when the $2 role is done: scripts/worktree.sh clean $1-$2 --apply"
@@ -99,34 +130,67 @@ cmd_role() {
 
 cmd_list() {
   git -C "$main" fetch --quiet origin main || echo "(fetch failed; 'landed' uses the last fetched origin/main)" >&2
-  local path phys flags active_rc
-  git -C "$main" worktree list --porcelain | sed -n 's/^worktree //p' | while IFS= read -r path; do
-    phys="$(canonical_path "$path" || printf '%s\n' "$path")"
-    [ "$phys" = "$main" ] && continue
-    if [ ! -d "$path" ]; then printf '%-60s prunable\n' "$path"; continue; fi
-    flags=""
-    [ -n "$(git -C "$phys" status --porcelain)" ] && flags+=" dirty"
-    active_rc=0
-    is_active "$phys" || active_rc=$?
-    case "$active_rc" in
-      0) flags+=" ACTIVE" ;;
-      1) ;;
-      *) flags+=" lsof-err" ;;
-    esac
-    landed "$phys" && flags+=" landed"
-    printf '%-60s %s %-32s%s\n' "$path" "$(git -C "$phys" rev-parse --short HEAD)" \
-      "$(git -C "$phys" symbolic-ref --short -q HEAD || echo '(detached)')" "$flags"
-  done
+  local path phys flags active_rc landed_rc cwds own changes sha branch ok failed
+  # One snapshot, taken before any row: the git commands of a row run inside the worktree and would count.
+  active_cwds || true
+  # The loop relies on set -e, which bash turns off under `||`, `&&`, `if` or `!`: never put it under one.
+  git -C "$main" worktree list --porcelain | sed -n 's/^worktree //p' | {
+    failed=0
+    while IFS= read -r path; do
+      phys="$(canonical_path "$path")" || phys=""
+      # git -C "" would read the current directory.
+      if [ -z "$phys" ]; then
+        printf '%-60s %s %-32s%s\n' "$path" "" "(detached)" " lsof-err"
+        echo "Could not resolve path: $path" >&2
+        failed=1
+        continue
+      fi
+      # The same folder, not the same text, here and below: a path can be spelled in another case.
+      [ "$phys" -ef "$main" ] && continue
+      if [ ! -d "$path" ]; then printf '%-60s prunable\n' "$path"; continue; fi
+      flags="" sha="" branch="(detached)" ok=1
+      active_rc=0
+      cwd_match "$phys" "$cwds" || active_rc=$?
+      case "$active_rc" in
+        0) flags=" ACTIVE" ;;
+        1) ;;
+        *) flags=" lsof-err" ;;
+      esac
+      # A folder that is no longer this repo's worktree gets a bare row: git would answer for what was put there,
+      # or for any checkout that holds the folder.
+      own=""
+      if [ -f "$phys/.git" ]; then
+        own="$(git -C "$phys" rev-parse --path-format=absolute --git-common-dir)" || ok=0
+      fi
+      if [ "$own" -ef "$common" ]; then
+        changes="$(git -C "$phys" status --porcelain)" || ok=0
+        [ -z "$changes" ] || flags=" dirty$flags"
+        landed_rc=0
+        landed "$phys" || landed_rc=$?
+        case "$landed_rc" in
+          0) flags+=" landed" ;;
+          1) ;;
+          *) ok=0 ;;
+        esac
+        # Status 1 is an answer from both: no commit yet, and a detached HEAD.
+        sha="$(git -C "$phys" rev-parse --short --verify --quiet HEAD)" || [ $? = 1 ] || ok=0
+        branch="$(git -C "$phys" symbolic-ref --short -q HEAD)" || { [ $? = 1 ] || ok=0; branch="(detached)"; }
+      fi
+      printf '%-60s %s %-32s%s\n' "$path" "$sha" "$branch" "$flags"
+      [ "$ok" = 1 ] || { echo "Could not read all of $path; its row is incomplete." >&2; failed=1; }
+    done
+    [ "$failed" = 0 ]
+  }
 }
 
-# clean_one PATH SAVE APPLY: refuses the main checkout, install-main, an unregistered or locked worktree, one
+# clean_one PATH SAVE APPLY DRY_CWDS: refuses the main checkout, install-main, an unregistered or locked worktree, one
 # with a running process or untracked files, and a HEAD that safe_head rejects. Local changes need SAVE=1.
 # Runs in a subshell, so `die` ends only this worktree's clean. Runs under `||`, where set -e is off, so every
-# step that can fail ends in `|| die`.
+# step that can fail ends in `|| die`. DRY_CWDS is the dry run's shared snapshot, unused when APPLY is 1.
 clean_one() {
-  local path="$1" save="$2" apply="$3" phys rec stamp wip active_rc untracked tracked_dirty
+  local path="$1" save="$2" apply="$3" dry_cwds="$4" phys rec stamp wip active_rc untracked tracked_dirty
   phys="$(canonical_path "$path")" || die "Could not resolve path: $path"
-  [ "$phys" != "$main" ] && [ "$(basename "$phys")" != install-main ] && [ "$(basename "$path")" != install-main ] || die "Never cleaned: $path"
+  ! [ "$phys" -ef "$main" ] && [ "$(basename "$phys")" != install-main ] && [ "$(basename "$path")" != install-main ] || die "Never cleaned: $path"
   rec="$(git -C "$main" worktree list --porcelain | TARGET_WT="worktree $phys" awk 'BEGIN { p = ENVIRON["TARGET_WT"] } $0==p{f=1} f&&/^$/{exit} f')"
   if [ -z "$rec" ] && [ "$phys" != "$path" ]; then
     rec="$(git -C "$main" worktree list --porcelain | TARGET_WT="worktree $path" awk 'BEGIN { p = ENVIRON["TARGET_WT"] } $0==p{f=1} f&&/^$/{exit} f')"
@@ -136,7 +200,10 @@ clean_one() {
     *$'\n'locked$'\n'*|*$'\n'locked\ *) die "Locked: $path" ;;
   esac
   active_rc=0
-  is_active "$phys" || active_rc=$?
+  # A dry run removes nothing, so its names can share a snapshot. A removal needs a look taken for it.
+  if [ "$apply" = 0 ]; then cwd_match "$phys" "$dry_cwds" || active_rc=$?
+  else is_active "$phys" || active_rc=$?
+  fi
   case "$active_rc" in
     0) die "A process is running in $path (an agent session?). Leave it." ;;
     1) ;;
@@ -155,7 +222,7 @@ $(printf '%s\n' "$untracked" | head -n 20)"
     stamp="$(basename "$phys")-$(date +%Y%m%d-%H%M%S)"
     if [ "$apply" = 1 ]; then
       mkdir -p "$patches" || die "Could not create $patches"
-      git -C "$phys" diff --binary HEAD >"$patches/$stamp.patch" || die "Could not save the patch for $path"
+      patch_diff "$phys" HEAD >"$patches/$stamp.patch" || die "Could not save the patch for $path"
       [ -s "$patches/$stamp.patch" ] || die "The patch for $path is empty; not removing it"
       git -C "$phys" rev-parse HEAD >"$patches/$stamp.base" || die "Could not save the base for $path"
       echo "Saved $patches/$stamp.patch (base in .base)"
@@ -185,10 +252,11 @@ cmd_clean() {
     die "Worktree removal is denied inside the Codex sandbox. Run the dry run here; hand '--apply' to a host session."
   fi
   git -C "$main" fetch --quiet origin main
-  local failed=0 path
+  local failed=0 path cwds=""
+  if [ "$apply" = 0 ]; then active_cwds || true; fi
   for n in "${names[@]}"; do
     case "$n" in /*) path="$n" ;; *) path="$root/$n" ;; esac
-    ( clean_one "$path" "$save" "$apply" ) || failed=$((failed + 1))
+    ( clean_one "$path" "$save" "$apply" "$cwds" ) || failed=$((failed + 1))
   done
   [ "$apply" = 0 ] || git -C "$main" worktree prune
   [ "$failed" = 0 ] || die "$failed of ${#names[@]} not cleaned; see above."
